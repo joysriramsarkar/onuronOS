@@ -143,12 +143,12 @@ pub fn t(pal: Palette) -> T {
 }
 
 /// Active palette tokens, boosted when `high_contrast` accessibility mode is on.
-pub fn tp(p: &FramePainter) -> T {
-    let base = t(p.palette);
-    if !p.high_contrast {
+pub fn tokens(pal: Palette, high_contrast: bool) -> T {
+    let base = t(pal);
+    if !high_contrast {
         return base;
     }
-    if p.palette.is_dark() {
+    if pal.is_dark() {
         T {
             bg: 0x000000,
             card: 0x0A0C14,
@@ -181,6 +181,11 @@ pub fn tp(p: &FramePainter) -> T {
     }
 }
 
+/// Active palette tokens, boosted when `high_contrast` accessibility mode is on.
+pub fn tp(p: &FramePainter) -> T {
+    tokens(p.palette, p.high_contrast)
+}
+
 // ─── Primitives ─────────────────────────────────────────────────────────────
 
 /// Stroked polyline with round joints (approximates a vector stroke).
@@ -202,11 +207,15 @@ pub fn circle(p: &mut FramePainter, cx: f32, cy: f32, r: f32, w: f32, color: u32
     draw_circle_outline_aa(p, cx, cy, r, w, color);
 }
 
-pub fn disc(p: &mut FramePainter, cx: f32, cy: f32, r: f32, color: u32) {
-    let x0 = (cx - r).floor() as i16;
-    let x1 = (cx + r).ceil() as i16;
-    let y0 = (cy - r).floor() as i16;
-    let y1 = (cy + r).ceil() as i16;
+pub fn disc_alpha(p: &mut FramePainter, cx: f32, cy: f32, r: f32, color: u32, alpha: u8) {
+    if alpha == 0 || r <= 0.0 {
+        return;
+    }
+    let x0 = (cx - r).floor().max(0.0) as i16;
+    let x1 = (cx + r).ceil().min((SW - 1) as f32) as i16;
+    let y0 = (cy - r).floor().max(0.0) as i16;
+    let y1 = (cy + r).ceil().min((SH - 1) as f32) as i16;
+    let a_f = alpha as f32;
     for y in y0..=y1 {
         for x in x0..=x1 {
             let dx = x as f32 + 0.5 - cx;
@@ -214,10 +223,14 @@ pub fn disc(p: &mut FramePainter, cx: f32, cy: f32, r: f32, color: u32) {
             let d = (dx * dx + dy * dy).sqrt();
             let cov = (r - d).clamp(0.0, 1.0);
             if cov > 0.0 {
-                p.blend_px(x, y, color, (cov * 255.0) as u8);
+                p.blend_px(x, y, color, (cov * a_f) as u8);
             }
         }
     }
+}
+
+pub fn disc(p: &mut FramePainter, cx: f32, cy: f32, r: f32, color: u32) {
+    disc_alpha(p, cx, cy, r, color, 255);
 }
 
 /// Elliptical arc sampled into a polyline.
@@ -1548,4 +1561,209 @@ pub fn gesture_bar(p: &mut FramePainter, state: &SimState) {
     rrb(p, cx - 4, cy, 12, 12, 3, th.med);
     rrb(p, cx + 1, cy + 4, 12, 12, 3, th.med);
     p.register_button(x + w as i16 - 52, y, 52, h, "gesture:recents");
+}
+
+// ─── HarmonyOS-style Particle Dispersion ────────────────────────────────────
+
+/// Single dot emitted when a card or list row dissolves on delete/dismiss.
+#[derive(Clone, Debug)]
+pub struct DissolveParticle {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub initial_radius: f32,
+    pub color: u32,
+    pub life: u16,
+    pub max_life: u16,
+}
+
+/// Deterministic emitter managing active dissolve bursts over the framebuffer.
+#[derive(Clone, Debug)]
+pub struct ParticleEmitter {
+    particles: Vec<DissolveParticle>,
+    seed: u32,
+}
+
+impl Default for ParticleEmitter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ParticleEmitter {
+    const MAX_PARTICLES: usize = 360;
+
+    /// Create an empty deterministic particle emitter.
+    pub fn new() -> Self {
+        Self {
+            particles: Vec::new(),
+            seed: 0x51A7_E023,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.particles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.particles.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.particles.clear();
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        // Xorshift32: deterministic, fast, zero external RNG dependency.
+        let mut x = self.seed;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.seed = if x == 0 { 0x9E37_79B9 } else { x };
+        self.seed
+    }
+
+    fn rand_f32(&mut self) -> f32 {
+        (self.next_u32() & 0x00FF_FFFF) as f32 / 16_777_216.0
+    }
+
+    /// Spawn ~48-78 sampled particles across `(x, y, w, h)` using `th`'s
+    /// `card`, `tile`, `accent`, and `text` tokens.
+    pub fn spawn_rect(&mut self, x: i16, y: i16, w: u16, h: u16, th: T) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let area = (w as u32) * (h as u32);
+        let target = (area / 1550).clamp(48, 76) as usize;
+        let aspect = (w as f32 / h as f32).max(0.2);
+        let rows = ((target as f32 / aspect).sqrt().round() as usize).clamp(4, 14);
+        let mut cols = ((target + rows / 2) / rows).clamp(4, 16);
+        while cols * rows < 45 {
+            cols += 1;
+        }
+        while cols * rows > 80 && cols > 1 {
+            cols -= 1;
+        }
+
+        let palette_swatches = [
+            th.tile, th.accent, th.text, th.card, th.tile, th.text, th.accent, th.tile,
+        ];
+        let cx = x as f32 + w as f32 * 0.5;
+        let cy = y as f32 + h as f32 * 0.5;
+
+        for r in 0..rows {
+            for c in 0..cols {
+                let u = (c as f32 + 0.15 + 0.70 * self.rand_f32()) / cols as f32;
+                let v = (r as f32 + 0.15 + 0.70 * self.rand_f32()) / rows as f32;
+                let px = x as f32 + u * w as f32;
+                let py = y as f32 + v * h as f32;
+
+                let dx = px - cx;
+                let dy = py - cy;
+                let dist = (dx * dx + dy * dy).sqrt().max(1.0);
+                let nx = dx / dist;
+                let ny = dy / dist;
+
+                let speed = 1.4 + 1.8 * self.rand_f32();
+                let jx = (self.rand_f32() - 0.5) * 0.7;
+                let jy = (self.rand_f32() - 0.5) * 0.5;
+                let upward = 0.65 + 0.75 * self.rand_f32();
+                let vx = nx * speed + jx;
+                let vy = ny * speed * 0.75 - upward + jy;
+
+                let initial_radius = 2.0 + 1.8 * self.rand_f32();
+                let max_life = 27 + (self.next_u32() % 8) as u16; // 27..=34 frames
+                let color = palette_swatches[(self.next_u32() as usize) % palette_swatches.len()];
+
+                self.particles.push(DissolveParticle {
+                    x: px,
+                    y: py,
+                    vx,
+                    vy,
+                    initial_radius,
+                    color,
+                    life: max_life,
+                    max_life,
+                });
+            }
+        }
+
+        if self.particles.len() > Self::MAX_PARTICLES {
+            let excess = self.particles.len() - Self::MAX_PARTICLES;
+            self.particles.drain(0..excess);
+        }
+    }
+
+    /// Advance particle positions, apply drag, and reap expired particles.
+    pub fn tick(&mut self) {
+        for pt in &mut self.particles {
+            pt.x += pt.vx;
+            pt.y += pt.vy;
+            pt.vx *= 0.92;
+            pt.vy = pt.vy * 0.92 - 0.018;
+            pt.life = pt.life.saturating_sub(1);
+        }
+        self.particles.retain(|pt| pt.life > 0);
+    }
+
+    /// Paint active particles as alpha-blended shrinking circles.
+    pub fn render(&self, p: &mut FramePainter) {
+        for pt in &self.particles {
+            if pt.life == 0 || pt.max_life == 0 {
+                continue;
+            }
+            let frac = pt.life as f32 / pt.max_life as f32;
+            let smooth = frac * frac * (3.0 - 2.0 * frac);
+            let alpha = (smooth * 230.0).clamp(0.0, 255.0) as u8;
+            let radius = pt.initial_radius * (0.25 + 0.75 * frac);
+            disc_alpha(p, pt.x, pt.y, radius, pt.color, alpha);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn particle_emitter_spawns_and_decays_to_zero() {
+        let mut emitter = ParticleEmitter::new();
+        assert!(emitter.is_empty());
+
+        emitter.spawn_rect(16, 446, CARD_W, 68, tokens(Palette::Dark, false));
+        let spawned = emitter.len();
+        assert!(
+            (45..=80).contains(&spawned),
+            "expected 45..=80 particles for card row, got {}",
+            spawned
+        );
+
+        // Mid-dissolve check (~6 frames in) must still have active particles.
+        for _ in 0..6 {
+            emitter.tick();
+        }
+        assert!(emitter.len() > 0);
+
+        // Finish out 40 total ticks and verify complete decay.
+        for _ in 0..34 {
+            emitter.tick();
+        }
+        assert_eq!(emitter.len(), 0);
+        assert!(emitter.is_empty());
+    }
+
+    #[test]
+    fn particle_emitter_handles_recents_and_empty_rect() {
+        let mut emitter = ParticleEmitter::new();
+        emitter.spawn_rect(60, 90, 0, 470, tokens(Palette::Light, false));
+        assert!(emitter.is_empty());
+
+        emitter.spawn_rect(60, 90, 268, 470, tokens(Palette::Amoled, false));
+        assert!((45..=80).contains(&emitter.len()));
+        for _ in 0..40 {
+            emitter.tick();
+        }
+        assert!(emitter.is_empty());
+    }
 }

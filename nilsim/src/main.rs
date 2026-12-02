@@ -157,6 +157,7 @@ enum Screen {
     AppCamera,
     AppMusic,
     AppDrawer,
+    AppServices,
     Oobe(u8),
 }
 
@@ -1513,6 +1514,18 @@ struct SimState {
     /// `tick_recents_anim` once per frame; resets whenever the screen is
     /// anything other than Recents so every entry animates.
     pub(crate) recents_anim: f32,
+    /// Continuous horizontal rail position (px), springing toward
+    /// `recents_scroll_offset as f32 * 286.0` in `tick_recents_anim`.
+    pub(crate) recents_rail_x: f32,
+    /// Live finger-follow horizontal drag offset on Recents.
+    pub(crate) recents_drag_dx: f32,
+    /// Live finger-follow vertical lift offset on the dragged Recents card.
+    pub(crate) recents_drag_dy: f32,
+    /// Index of the Recents card currently being dragged, if any.
+    pub(crate) recents_drag_idx: Option<usize>,
+    /// Vertical scroll inertia velocity (px/frame) for scrollable lists,
+    /// decaying by `*= 0.86` per frame.
+    pub(crate) scroll_vel_y: f32,
 
     // NilZar Browser State
     browser_url: String,
@@ -1582,6 +1595,14 @@ struct SimState {
     pub(crate) browser_pending_nav: Option<String>,
     pub(crate) search_query: String,
     pub(crate) search_focused: bool,
+    pub(crate) service_upi_uri: String,
+    pub(crate) service_intent_status: String,
+    pub(crate) service_psp_registered: bool,
+    pub(crate) softbus_handoff_status: String,
+    pub(crate) navic_fix_summary: String,
+    pub(crate) passkey_enrolled: bool,
+    pub(crate) locale_code: String,
+    pub(crate) particles: ui::ParticleEmitter,
 }
 
 impl SimState {
@@ -2226,6 +2247,11 @@ impl SimState {
             // Settled by default: headless paints (export, walkthrough) render
             // the finished frame; the live loop resets it off-screen.
             recents_anim: 1.0,
+            recents_rail_x: 0.0,
+            recents_drag_dx: 0.0,
+            recents_drag_dy: 0.0,
+            recents_drag_idx: None,
+            scroll_vel_y: 0.0,
 
             browser_url: "https://google.com".into(),
             browser_url_input: "https://google.com".into(),
@@ -2295,8 +2321,9 @@ impl SimState {
             rotation_lock: false,
             airplane: false,
             softbus_peers: vec![
-                ("ডিভাইস ক".into(), "পাঠান".into()),
-                ("ডিভাইস খ".into(), "সংযুক্ত করুন".into()),
+                ("ল্যাপটপ · ডেস্ক".into(), "প্রস্তুত".into()),
+                ("ট্যাবলেট · নীল".into(), "প্রস্তুত".into()),
+                ("স্মার্ট টিভি".into(), "অডিও/স্ক্রিন".into()),
             ],
             clipboard_sync: true,
             nilpkg_filter: 0,
@@ -2323,6 +2350,18 @@ impl SimState {
             browser_pending_nav: None,
             search_query: String::new(),
             search_focused: false,
+            service_upi_uri: "upi://pay?pa=onuron@npci&pn=Onuron%20Store&am=199.00&cu=INR".into(),
+            service_intent_status: "প্রস্তুত · NPCI UPI যাচাইকরণ".into(),
+            service_psp_registered: false,
+            softbus_handoff_status: if nilbus_client::SoftBusClient::is_daemon_active() {
+                "সক্রিয় · mDNS + QUIC".into()
+            } else {
+                "অফলাইন · সিমুলেটেড তালিকা [SIMULATED]".into()
+            },
+            navic_fix_summary: "NavIC (IRNSS) + GPS [SIMULATED]".into(),
+            passkey_enrolled: false,
+            locale_code: "bn-IN".into(),
+            particles: ui::ParticleEmitter::new(),
         }
     }
 
@@ -2352,11 +2391,36 @@ impl SimState {
     /// zero, so every entry into Recents animates. Headless paints
     /// (export, selftest walkthrough) see the settled value directly.
     pub(crate) fn tick_recents_anim(&mut self) {
+        let max_offset = self.recent_apps.len().saturating_sub(1);
+        let target_x = self.recents_scroll_offset.min(max_offset) as f32 * 286.0;
         if self.screen == Screen::Recents {
             self.recents_anim = (self.recents_anim + 0.075).min(1.0);
+            if self.recents_drag_dx == 0.0 {
+                let diff = target_x - self.recents_rail_x;
+                if diff.abs() < 0.35 {
+                    self.recents_rail_x = target_x;
+                } else {
+                    self.recents_rail_x += diff * 0.24;
+                }
+            }
         } else {
             self.recents_anim = 0.0;
+            self.recents_rail_x = target_x;
+            self.recents_drag_dx = 0.0;
+            self.recents_drag_dy = 0.0;
+            self.recents_drag_idx = None;
         }
+    }
+
+    /// Spawn a HarmonyOS-style particle dispersion burst across `(x, y, w, h)`.
+    pub(crate) fn emit_dissolve(&mut self, x: i16, y: i16, w: u16, h: u16) {
+        let th = ui::tokens(self.palette(), self.high_contrast);
+        self.particles.spawn_rect(x, y, w, h, th);
+    }
+
+    /// Advance active delete-dissolve particles by one frame.
+    pub(crate) fn tick_particles(&mut self) {
+        self.particles.tick();
     }
 
     /// Short-lived on-screen confirmation used by actions that have no
@@ -2595,6 +2659,7 @@ impl SimState {
             "encrypt_data": self.encrypt_data,
             "lock_notifications": self.lock_notifications,
             "lang": self.lang,
+            "locale_code": self.locale_code,
             "keyboard_layout": self.keyboard_layout,
             "secondary_keyboard": self.secondary_keyboard,
             "clipboard_sync": self.clipboard_sync,
@@ -2670,6 +2735,7 @@ impl SimState {
         self.encrypt_data = b("encrypt_data", self.encrypt_data);
         self.lock_notifications = b("lock_notifications", self.lock_notifications);
         self.lang = u("lang", self.lang as u64) as u8;
+        self.locale_code = s("locale_code", &self.locale_code);
         self.keyboard_layout = s("keyboard_layout", &self.keyboard_layout);
         self.secondary_keyboard = s("secondary_keyboard", &self.secondary_keyboard);
         self.clipboard_sync = b("clipboard_sync", self.clipboard_sync);
@@ -8293,7 +8359,7 @@ fn export_ui(
         ("music", Screen::AppMusic),
         ("browser", Screen::AppBrowser),
         ("camera", Screen::AppCamera),
-        ("music", Screen::AppMusic),
+        ("services", Screen::AppServices),
         ("app_drawer", Screen::AppDrawer),
         ("terminal", Screen::AppTerminal),
         ("memories", Screen::AppMemories),
@@ -8358,6 +8424,7 @@ fn paint_screen(mut painter: &mut FramePainter, state: &SimState) {
         Screen::AppCamera => apps::render_app_camera(&mut painter, &state),
         Screen::AppMusic => apps::render_app_music(&mut painter, &state),
         Screen::AppDrawer => screens::render_app_drawer(&mut painter, &state),
+        Screen::AppServices => apps::render_app_services(&mut painter, &state),
         Screen::ControlCenter => screens::render_control_center(&mut painter, &state),
         Screen::NanoEditor => render_nano_editor(&mut painter, &state),
         Screen::InCall => render_in_call(&mut painter, &state),
@@ -8410,6 +8477,8 @@ fn paint_screen(mut painter: &mut FramePainter, state: &SimState) {
         8,
         "gesture:home",
     );
+
+    state.particles.render(&mut painter);
 
     if state.toast_ticks > 0 && !state.toast_msg.is_empty() {
         let th = get_theme(state.palette());
@@ -9678,7 +9747,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut buffer: Vec<u32> = vec![COLOR_BG; SCREEN_WIDTH * SCREEN_HEIGHT];
 
     let mut window = Window::new(
-        "OnuronOS 1.7 — Mobile Simulator",
+        "OnuronOS 2.0 — নীল-শাঁখা · HarmonyUX",
         SCREEN_WIDTH,
         SCREEN_HEIGHT,
         WindowOptions {
@@ -10085,13 +10154,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("UI dumps written to {}", out_dir.display());
         return Ok(());
     }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LiveDragKind {
+        None,
+        ControlPullDown,
+        ControlPullUp,
+        DrawerPullUp,
+        DrawerPullDown,
+    }
+
     let mut was_mouse_down = false;
     let mut volume_synced = state.volume_level;
     let mut drag_start: Option<(f32, f32)> = None;
     let mut last_drag_y: Option<f32> = None;
-    // A recents card pressed on mouse-down, opened on mouse-up if it was a
-    // tap; a drag scrolls the rail instead.
-    let mut pending_recents_tap: Option<String> = None;
+    // Taps on draggable/scrollable surfaces are deferred to mouse-up so
+    // swipe/scroll drags win cleanly without accidental clicks.
+    let mut pending_tap: Option<(String, i16)> = None;
+    let mut active_slider_drag = false;
+
+    let mut last_painted_screen = state.screen.clone();
+    let mut prev_display_raw: Vec<u32> = Vec::new();
+    let mut active_transition: Option<ScreenTransition> = None;
+    let mut composited_buf: Vec<u32> = vec![COLOR_BG; SCREEN_WIDTH * SCREEN_HEIGHT];
+    let mut control_return_screen: Screen = Screen::Home;
+    let mut control_backdrop_raw: Vec<u32> = Vec::new();
+    let mut overlay_preview_buf: Vec<u32> = vec![COLOR_BG; SCREEN_WIDTH * SCREEN_HEIGHT];
+    let mut overlay_preview_screen: Option<Screen> = None;
+    let mut suppress_next_auto_transition = false;
+    let mut live_drag_kind = LiveDragKind::None;
+    let mut live_drag_progress: f32 = 0.0;
 
     println!(
         "[OK] Simulator running at {}x{} with Onuron OS & Alap Engine.",
@@ -10681,9 +10772,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             state.mem_toast -= 1;
         }
 
-        // Recents entry reveal: rises/grows the cards in with a staggered
-        // ease-out (see `tick_recents_anim`).
+        // Recents entry reveal + rail spring physics
         state.tick_recents_anim();
+        state.tick_particles();
+
+        // Scrollable list inertia momentum (decays *= 0.86 per frame when released)
+        let mouse_down = window.get_mouse_down(MouseButton::Left);
+        let is_scrollable = matches!(
+            state.screen,
+            Screen::AppSettings
+                | Screen::AppFiles
+                | Screen::AppNotes
+                | Screen::AppNilPkg
+                | Screen::AppAndroid
+                | Screen::AppSoftBus
+                | Screen::AppMessages
+        );
+        if !mouse_down {
+            if is_scrollable && state.scroll_vel_y.abs() > 0.25 {
+                let next = (state.scroll_y as f32 + state.scroll_vel_y).clamp(0.0, 4000.0);
+                state.scroll_y = next.round() as i16;
+                if next <= 0.0 || next >= 4000.0 {
+                    state.scroll_vel_y = 0.0;
+                } else {
+                    state.scroll_vel_y *= 0.86;
+                }
+            } else {
+                state.scroll_vel_y = 0.0;
+            }
+        }
+
+        // Capture previous frame whenever state.screen changes to drive smooth
+        // 14-frame quintic-out transitions.
+        if state.screen != last_painted_screen {
+            state.scroll_vel_y = 0.0;
+            if state.screen == Screen::ControlCenter && last_painted_screen != Screen::ControlCenter
+            {
+                control_return_screen = last_painted_screen.clone();
+                if !prev_display_raw.is_empty() {
+                    control_backdrop_raw = prev_display_raw.clone();
+                }
+            }
+            if suppress_next_auto_transition {
+                suppress_next_auto_transition = false;
+            } else if !prev_display_raw.is_empty() {
+                let kind = TransitionKind::classify(&last_painted_screen, &state.screen);
+                active_transition =
+                    Some(ScreenTransition::new(kind, prev_display_raw.clone(), 0.0));
+            }
+            last_painted_screen = state.screen.clone();
+        }
 
         // 4. Render Frame to Buffer (Deep Space Obsidian Navy Backdrop)
         let th_bg = get_theme(state.palette()).bg;
@@ -10701,28 +10839,155 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let buttons = painter.buttons.clone();
 
-        // 5. Process Mouse Touch Interactions
-        let mouse_down = window.get_mouse_down(MouseButton::Left);
+        // 5. Process Mouse Touch Interactions (mapped from present_w x present_h to logical 390x796)
+        let logical_mouse = window
+            .get_mouse_pos(MouseMode::Pass)
+            .map(|(mx, my)| present_to_logical(mx, my, present_w, present_h));
+
+        if mouse_down && !was_mouse_down {
+            if let Some((mx, my)) = logical_mouse {
+                drag_start = Some((mx, my));
+                last_drag_y = Some(my);
+                pending_tap = None;
+                active_slider_drag = false;
+                live_drag_kind = LiveDragKind::None;
+                live_drag_progress = 0.0;
+                state.scroll_vel_y = 0.0;
+                let px = mx as i16;
+                let py = my as i16;
+
+                if apps::drag_slider(&mut state, px, py) {
+                    active_slider_drag = true;
+                } else {
+                    if state.screen == Screen::Recents {
+                        state.recents_drag_dx = 0.0;
+                        state.recents_drag_dy = 0.0;
+                        state.recents_drag_idx = None;
+                    }
+                    let defer_tap = state.screen == Screen::Recents
+                        || is_scrollable
+                        || matches!(
+                            state.screen,
+                            Screen::Home | Screen::AppDrawer | Screen::ControlCenter
+                        )
+                        || (my < 48.0
+                            && !matches!(state.screen, Screen::Lockscreen | Screen::Oobe(_)))
+                        || (my >= (SCREEN_HEIGHT as f32 - 32.0)
+                            && !matches!(state.screen, Screen::Lockscreen | Screen::Oobe(_)));
+
+                    if let Some(btn) = buttons.iter().find(|b| b.contains(px, py)) {
+                        let id = &btn.id;
+                        if state.screen == Screen::Recents {
+                            if let Some(app_id) = id.strip_prefix("rec:") {
+                                state.recents_drag_idx = state
+                                    .recent_apps
+                                    .iter()
+                                    .position(|(aid, _, _, _)| aid == app_id);
+                            }
+                            pending_tap = Some((id.clone(), px));
+                        } else if defer_tap {
+                            pending_tap = Some((id.clone(), px));
+                        } else {
+                            // One dispatcher serves the live window and the
+                            // headless selftest walkthrough alike (see `shell_tap`).
+                            let handled = shell_tap(&mut state, id, px, &mut wv);
+                            if handled && std::env::var("ONURON_TRACE").is_ok() {
+                                println!(
+                                    "[trace] click {} -> {} page_open={} url={}",
+                                    id,
+                                    screen_tag(&state.screen),
+                                    state.browser_page_open,
+                                    state.browser_url
+                                );
+                            }
+                        }
+                    }
+                    if state.screen == Screen::Recents
+                        && state.recents_drag_idx.is_none()
+                        && (90.0..=560.0).contains(&my)
+                        && !state.recent_apps.is_empty()
+                    {
+                        let rel = (mx - 60.0 + state.recents_rail_x) / 286.0;
+                        let idx = rel.floor() as isize;
+                        if idx >= 0 && (idx as usize) < state.recent_apps.len() {
+                            let card_local_x =
+                                (mx - 60.0 + state.recents_rail_x) - idx as f32 * 286.0;
+                            if (0.0..=268.0).contains(&card_local_x) {
+                                state.recents_drag_idx = Some(idx as usize);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if mouse_down {
-            if let Some((mx, my)) = window.get_mouse_pos(MouseMode::Pass) {
-                // Continuous slider drags on the redesigned settings screens.
-                let consumed_slider = apps::drag_slider(&mut state, mx as i16, my as i16);
-                if !consumed_slider {
-                    let scrollable = matches!(
+            if let Some((mx, my)) = logical_mouse {
+                if active_slider_drag {
+                    let _ = apps::drag_slider(&mut state, mx as i16, my as i16);
+                } else if let Some((sx, sy)) = drag_start {
+                    let dx = mx - sx;
+                    let dy = my - sy;
+                    if state.screen == Screen::Recents {
+                        if dy < -12.0
+                            && dy.abs() > dx.abs()
+                            && state.recents_drag_idx.is_some()
+                            && state.recents_drag_dx.abs() < 24.0
+                        {
+                            state.recents_drag_dy = dy;
+                            state.recents_drag_dx = 0.0;
+                        } else {
+                            state.recents_drag_dy = 0.0;
+                            let max_rail = recent_max_scroll(&state) as f32 * 286.0;
+                            let raw_rail = state.recents_rail_x - dx;
+                            let clamped_dx = if raw_rail < 0.0 {
+                                state.recents_rail_x - raw_rail * 0.35
+                            } else if raw_rail > max_rail {
+                                state.recents_rail_x - (max_rail + (raw_rail - max_rail) * 0.35)
+                            } else {
+                                dx
+                            };
+                            state.recents_drag_dx = clamped_dx;
+                        }
+                    } else if !matches!(
                         state.screen,
-                        Screen::AppSettings
-                            | Screen::AppFiles
-                            | Screen::AppNotes
-                            | Screen::AppNilPkg
-                            | Screen::AppAndroid
-                            | Screen::AppSoftBus
-                            | Screen::AppMessages
-                    );
-                    if scrollable {
+                        Screen::Lockscreen | Screen::Oobe(_) | Screen::ControlCenter
+                    ) && sy < 48.0
+                        && dy > 8.0
+                        && dy.abs() > dx.abs()
+                    {
+                        live_drag_kind = LiveDragKind::ControlPullDown;
+                        live_drag_progress = (dy / 360.0).clamp(0.0, 1.0);
+                    } else if state.screen == Screen::ControlCenter
+                        && dy < -10.0
+                        && dy.abs() > dx.abs()
+                    {
+                        live_drag_kind = LiveDragKind::ControlPullUp;
+                        live_drag_progress = ((-dy) / 360.0).clamp(0.0, 1.0);
+                    } else if state.screen == Screen::Home
+                        && sy >= 48.0
+                        && sy < (SCREEN_HEIGHT as f32 - 32.0)
+                        && dy < -12.0
+                        && dy.abs() > dx.abs()
+                    {
+                        live_drag_kind = LiveDragKind::DrawerPullUp;
+                        live_drag_progress = ((-dy) / 320.0).clamp(0.0, 1.0);
+                    } else if state.screen == Screen::AppDrawer
+                        && sy >= 48.0
+                        && sy < (SCREEN_HEIGHT as f32 - 32.0)
+                        && dy > 12.0
+                        && dy.abs() > dx.abs()
+                    {
+                        live_drag_kind = LiveDragKind::DrawerPullDown;
+                        live_drag_progress = (dy / 320.0).clamp(0.0, 1.0);
+                    } else if is_scrollable {
                         if let Some(ly) = last_drag_y {
-                            let dy = (my - ly).round() as i16;
-                            if dy != 0 {
-                                state.scroll_y = (state.scroll_y - dy).clamp(0, 4000);
+                            let step_dy = my - ly;
+                            if step_dy.abs() > 0.01 {
+                                state.scroll_y =
+                                    (state.scroll_y as f32 - step_dy).round().clamp(0.0, 4000.0)
+                                        as i16;
+                                state.scroll_vel_y = state.scroll_vel_y * 0.35 + (-step_dy) * 0.65;
                             }
                         }
                     }
@@ -10759,116 +11024,264 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        if mouse_down && !was_mouse_down {
-            if let Some((mx, my)) = window.get_mouse_pos(MouseMode::Pass) {
-                drag_start = Some((mx, my));
-                pending_recents_tap = None;
-                let px = mx as i16;
-                let py = my as i16;
 
-                if let Some(btn) = buttons.iter().find(|b| b.contains(px, py)) {
-                    let id = &btn.id;
-
-                    if state.screen == Screen::Recents && id.starts_with("rec:") {
-                        // Defer to mouse-up so the drag gesture can win.
-                        pending_recents_tap = Some(id.clone());
-                    } else {
-                        // One dispatcher serves the live window and the
-                        // headless selftest walkthrough alike (see `shell_tap`).
-                        let handled = shell_tap(&mut state, id, px, &mut wv);
-                        if handled && std::env::var("ONURON_TRACE").is_ok() {
-                            println!(
-                                "[trace] click {} -> {} page_open={} url={}",
-                                id,
-                                screen_tag(&state.screen),
-                                state.browser_page_open,
-                                state.browser_url
-                            );
-                        }
-                    }
-                }
-            }
-        }
         if !mouse_down && was_mouse_down {
             last_drag_y = None;
-            if let Some((mx, my)) = window.get_mouse_pos(MouseMode::Pass) {
+            active_slider_drag = false;
+            if let Some((mx, my)) = logical_mouse {
                 if let Some((sx, sy)) = drag_start.take() {
                     let dx = mx - sx;
                     let dy = my - sy;
-                    if let Some(id) = pending_recents_tap.take() {
-                        // Tap (pointer stayed put) opens the card; anything
-                        // larger is a rail drag and opens nothing.
-                        if dx.abs() < 30.0 && dy.abs() < 30.0 {
-                            apps::handle_action(&mut state, &id);
-                        } else {
-                            let max_sc = recent_max_scroll(&state);
-                            if dx < -25.0 {
-                                state.recents_scroll_offset =
-                                    (state.recents_scroll_offset + 1).min(max_sc);
-                            } else if dx > 25.0 {
-                                state.recents_scroll_offset =
-                                    state.recents_scroll_offset.saturating_sub(1);
-                            } else if dy < -20.0 {
-                                state.recents_scroll_offset =
-                                    (state.recents_scroll_offset + 1).min(max_sc);
-                            } else if dy > 20.0 {
-                                state.recents_scroll_offset =
-                                    state.recents_scroll_offset.saturating_sub(1);
+                    let pending = pending_tap.take();
+                    let was_live_drag = live_drag_kind;
+                    let drag_prog = live_drag_progress;
+                    live_drag_kind = LiveDragKind::None;
+                    live_drag_progress = 0.0;
+
+                    match was_live_drag {
+                        LiveDragKind::ControlPullDown => {
+                            if dy > 75.0 {
+                                control_return_screen = state.screen.clone();
+                                control_backdrop_raw = buffer.clone();
+                                suppress_next_auto_transition = true;
+                                state.screen = Screen::ControlCenter;
+                                active_transition = Some(ScreenTransition::new(
+                                    TransitionKind::ControlOpen,
+                                    buffer.clone(),
+                                    drag_prog,
+                                ));
+                            } else if overlay_preview_buf.len() == SCREEN_WIDTH * SCREEN_HEIGHT {
+                                active_transition = Some(ScreenTransition::new(
+                                    TransitionKind::ControlClose,
+                                    overlay_preview_buf.clone(),
+                                    1.0 - drag_prog,
+                                ));
                             }
                         }
-                    } else if state.screen == Screen::ControlCenter && dy < -40.0 {
-                        state.screen = Screen::Home;
-                    } else if !matches!(state.screen, Screen::Lockscreen | Screen::Oobe(_))
-                        && sy < 44.0
-                        && dy > 44.0
-                    {
-                        state.screen = Screen::ControlCenter;
-                    } else if state.screen == Screen::Home {
-                        if dx < -25.0 {
-                            state.home_page = 1; // Swiped Left -> Page 2
-                        } else if dx > 25.0 {
-                            state.home_page = 0; // Swiped Right -> Page 1
-                        } else if dy < -44.0 {
-                            state.home_page = 1; // Swiped Up -> App Drawer
-                        } else if dy > 44.0 && state.home_page == 1 {
-                            state.home_page = 0; // Swiped Down on Drawer -> Home Widgets
-                        }
-                    } else if state.screen == Screen::AppMemories {
-                        if dx < -20.0 {
-                            if state.mem_view == 1 {
-                                state.mem_idx = (state.mem_idx + 1) % memories::MEMORIES_COUNT;
+                        LiveDragKind::ControlPullUp => {
+                            if dy < -65.0 {
+                                let dest = if matches!(
+                                    control_return_screen,
+                                    Screen::ControlCenter | Screen::Lockscreen | Screen::Oobe(_)
+                                ) {
+                                    Screen::Home
+                                } else {
+                                    control_return_screen.clone()
+                                };
+                                suppress_next_auto_transition = true;
+                                state.screen = dest;
+                                state.scroll_y = 0;
+                                active_transition = Some(ScreenTransition::new(
+                                    TransitionKind::ControlClose,
+                                    buffer.clone(),
+                                    drag_prog,
+                                ));
                             } else {
-                                state.mem_rail_offset =
-                                    (state.mem_rail_offset + 1) % memories::MEMORIES_COUNT;
-                            }
-                        } else if dx > 20.0 {
-                            if state.mem_view == 1 {
-                                state.mem_idx = (state.mem_idx + memories::MEMORIES_COUNT - 1)
-                                    % memories::MEMORIES_COUNT;
-                            } else {
-                                state.mem_rail_offset =
-                                    (state.mem_rail_offset + memories::MEMORIES_COUNT - 1)
-                                        % memories::MEMORIES_COUNT;
+                                let bg = if control_backdrop_raw.len()
+                                    == SCREEN_WIDTH * SCREEN_HEIGHT
+                                {
+                                    control_backdrop_raw.clone()
+                                } else {
+                                    overlay_preview_buf.clone()
+                                };
+                                if bg.len() == SCREEN_WIDTH * SCREEN_HEIGHT {
+                                    active_transition = Some(ScreenTransition::new(
+                                        TransitionKind::ControlOpen,
+                                        bg,
+                                        1.0 - drag_prog,
+                                    ));
+                                }
                             }
                         }
-                    } else if state.screen == Screen::Recents {
-                        let max_sc = recent_max_scroll(&state);
-                        if dy < -20.0 || dx < -25.0 {
-                            state.recents_scroll_offset =
-                                (state.recents_scroll_offset + 1).min(max_sc);
-                        } else if dy > 20.0 || dx > 25.0 {
-                            state.recents_scroll_offset =
-                                state.recents_scroll_offset.saturating_sub(1);
+                        LiveDragKind::DrawerPullUp => {
+                            if dy < -55.0 {
+                                suppress_next_auto_transition = true;
+                                state.screen = Screen::AppDrawer;
+                                state.scroll_y = 0;
+                                active_transition = Some(ScreenTransition::new(
+                                    TransitionKind::DrawerOpen,
+                                    buffer.clone(),
+                                    drag_prog,
+                                ));
+                            } else if overlay_preview_buf.len() == SCREEN_WIDTH * SCREEN_HEIGHT {
+                                active_transition = Some(ScreenTransition::new(
+                                    TransitionKind::DrawerClose,
+                                    overlay_preview_buf.clone(),
+                                    1.0 - drag_prog,
+                                ));
+                            }
                         }
-                    } else if state.screen == Screen::AppPhone
-                        && state.phone_tab == 2
-                        && !state.phone_saving_contact
-                    {
-                        let max_sc = state.phone_contacts.len().saturating_sub(8);
-                        if dy < -20.0 {
-                            state.phone_scroll_offset = (state.phone_scroll_offset + 1).min(max_sc);
-                        } else if dy > 20.0 {
-                            state.phone_scroll_offset = state.phone_scroll_offset.saturating_sub(1);
+                        LiveDragKind::DrawerPullDown => {
+                            if dy > 55.0 {
+                                suppress_next_auto_transition = true;
+                                state.screen = Screen::Home;
+                                state.scroll_y = 0;
+                                active_transition = Some(ScreenTransition::new(
+                                    TransitionKind::DrawerClose,
+                                    buffer.clone(),
+                                    drag_prog,
+                                ));
+                            } else if overlay_preview_buf.len() == SCREEN_WIDTH * SCREEN_HEIGHT {
+                                active_transition = Some(ScreenTransition::new(
+                                    TransitionKind::DrawerOpen,
+                                    overlay_preview_buf.clone(),
+                                    1.0 - drag_prog,
+                                ));
+                            }
+                        }
+                        LiveDragKind::None => {
+                            // Bottom gesture-bar swipe-up & horizontal bottom-pill quick switch
+                            if !matches!(state.screen, Screen::Lockscreen | Screen::Oobe(_))
+                                && sy >= (SCREEN_HEIGHT as f32 - 28.0)
+                                && dy < -28.0
+                                && dy.abs() > dx.abs()
+                            {
+                                if dy < -85.0 {
+                                    state.screen = Screen::Recents;
+                                } else {
+                                    state.screen = Screen::Home;
+                                    state.scroll_y = 0;
+                                    state.search_focused = false;
+                                }
+                            } else if !matches!(state.screen, Screen::Lockscreen | Screen::Oobe(_))
+                                && sy >= (SCREEN_HEIGHT as f32 - 32.0)
+                                && dx.abs() > 35.0
+                                && dx.abs() >= dy.abs()
+                            {
+                                let step = if dx < 0.0 { 1 } else { -1 };
+                                if quick_switch_recent(&mut state, step) {
+                                    suppress_next_auto_transition = true;
+                                    let kind = if step > 0 {
+                                        TransitionKind::PushSlide
+                                    } else {
+                                        TransitionKind::PopSlide
+                                    };
+                                    active_transition = Some(ScreenTransition::new(
+                                        kind,
+                                        buffer.clone(),
+                                        0.0,
+                                    ));
+                                }
+                            } else if state.screen == Screen::Recents {
+                                if state.recents_drag_dy < -65.0
+                                    || (dy < -65.0
+                                        && dy.abs() > dx.abs()
+                                        && state.recents_drag_idx.is_some())
+                                {
+                                    let target_idx = state.recents_drag_idx.or_else(|| {
+                                        if state.recent_apps.is_empty() {
+                                            None
+                                        } else {
+                                            Some(
+                                                state
+                                                    .recents_scroll_offset
+                                                    .min(state.recent_apps.len() - 1),
+                                            )
+                                        }
+                                    });
+                                    if let Some(idx) = target_idx {
+                                        if idx < state.recent_apps.len() {
+                                            let rail_x =
+                                                state.recents_rail_x - state.recents_drag_dx;
+                                            let card_x = (60.0 - rail_x + idx as f32 * 286.0)
+                                                .round()
+                                                as i16;
+                                            let card_y =
+                                                (90.0 + state.recents_drag_dy).round() as i16;
+                                            state.emit_dissolve(card_x, card_y, 268, 470);
+                                            state.recent_apps.remove(idx);
+                                            let max_sc = recent_max_scroll(&state);
+                                            state.recents_scroll_offset =
+                                                state.recents_scroll_offset.min(max_sc);
+                                        }
+                                    }
+                                } else if dx.abs() < 14.0 && dy.abs() < 14.0 {
+                                    if let Some((id, px)) = pending {
+                                        let _ = shell_tap(&mut state, &id, px, &mut wv);
+                                    }
+                                } else {
+                                    let max_sc = recent_max_scroll(&state);
+                                    let effective_x =
+                                        (state.recents_rail_x - state.recents_drag_dx).max(0.0);
+                                    let mut target_idx = (effective_x / 286.0).round() as usize;
+                                    if dx < -35.0 && target_idx <= state.recents_scroll_offset {
+                                        target_idx = (state.recents_scroll_offset + 1).min(max_sc);
+                                    } else if dx > 35.0 && target_idx >= state.recents_scroll_offset
+                                    {
+                                        target_idx = state.recents_scroll_offset.saturating_sub(1);
+                                    }
+                                    state.recents_scroll_offset = target_idx.min(max_sc);
+                                    state.recents_rail_x -= state.recents_drag_dx;
+                                }
+                                state.recents_drag_dx = 0.0;
+                                state.recents_drag_dy = 0.0;
+                                state.recents_drag_idx = None;
+                            } else if dx.abs() < 14.0 && dy.abs() < 14.0 {
+                                if let Some((id, px)) = pending {
+                                    let handled = shell_tap(&mut state, &id, px, &mut wv);
+                                    if handled && std::env::var("ONURON_TRACE").is_ok() {
+                                        println!(
+                                            "[trace] click {} -> {} page_open={} url={}",
+                                            id,
+                                            screen_tag(&state.screen),
+                                            state.browser_page_open,
+                                            state.browser_url
+                                        );
+                                    }
+                                }
+                            } else if state.screen == Screen::ControlCenter && dy < -40.0 {
+                                state.screen = Screen::Home;
+                            } else if !matches!(state.screen, Screen::Lockscreen | Screen::Oobe(_))
+                                && sy < 48.0
+                                && dy > 44.0
+                            {
+                                state.screen = Screen::ControlCenter;
+                            } else if state.screen == Screen::Home {
+                                if dx < -25.0 {
+                                    state.home_page = 1; // Swiped Left -> Page 2
+                                } else if dx > 25.0 {
+                                    state.home_page = 0; // Swiped Right -> Page 1
+                                } else if dy < -44.0 {
+                                    state.screen = Screen::AppDrawer;
+                                    state.scroll_y = 0;
+                                }
+                            } else if state.screen == Screen::AppDrawer && dy > 44.0 {
+                                state.screen = Screen::Home;
+                                state.scroll_y = 0;
+                            } else if state.screen == Screen::AppMemories {
+                                if dx < -20.0 {
+                                    if state.mem_view == 1 {
+                                        state.mem_idx =
+                                            (state.mem_idx + 1) % memories::MEMORIES_COUNT;
+                                    } else {
+                                        state.mem_rail_offset =
+                                            (state.mem_rail_offset + 1) % memories::MEMORIES_COUNT;
+                                    }
+                                } else if dx > 20.0 {
+                                    if state.mem_view == 1 {
+                                        state.mem_idx = (state.mem_idx + memories::MEMORIES_COUNT
+                                            - 1)
+                                            % memories::MEMORIES_COUNT;
+                                    } else {
+                                        state.mem_rail_offset = (state.mem_rail_offset
+                                            + memories::MEMORIES_COUNT
+                                            - 1)
+                                            % memories::MEMORIES_COUNT;
+                                    }
+                                }
+                            } else if state.screen == Screen::AppPhone
+                                && state.phone_tab == 2
+                                && !state.phone_saving_contact
+                            {
+                                let max_sc = state.phone_contacts.len().saturating_sub(8);
+                                if dy < -20.0 {
+                                    state.phone_scroll_offset =
+                                        (state.phone_scroll_offset + 1).min(max_sc);
+                                } else if dy > 20.0 {
+                                    state.phone_scroll_offset =
+                                        state.phone_scroll_offset.saturating_sub(1);
+                                }
+                            }
                         }
                     }
                 }
@@ -11011,13 +11424,123 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        apply_theme_and_brightness(&mut buffer, state.dark_mode, state.brightness_level);
+        // 6. Composite active screen transition or live finger-follow drag
+        if state.screen != last_painted_screen {
+            if prev_display_raw.len() == SCREEN_WIDTH * SCREEN_HEIGHT {
+                composited_buf.copy_from_slice(&prev_display_raw);
+            } else {
+                composited_buf.copy_from_slice(&buffer);
+            }
+        } else if live_drag_kind != LiveDragKind::None {
+            let target_overlay = match live_drag_kind {
+                LiveDragKind::ControlPullDown => Screen::ControlCenter,
+                LiveDragKind::ControlPullUp => {
+                    if matches!(
+                        control_return_screen,
+                        Screen::ControlCenter | Screen::Lockscreen | Screen::Oobe(_)
+                    ) {
+                        Screen::Home
+                    } else {
+                        control_return_screen.clone()
+                    }
+                }
+                LiveDragKind::DrawerPullUp => Screen::AppDrawer,
+                LiveDragKind::DrawerPullDown => Screen::Home,
+                LiveDragKind::None => unreachable!(),
+            };
+            let use_cached_backdrop = live_drag_kind == LiveDragKind::ControlPullUp
+                && control_backdrop_raw.len() == SCREEN_WIDTH * SCREEN_HEIGHT;
+            if !use_cached_backdrop && overlay_preview_screen.as_ref() != Some(&target_overlay) {
+                let saved_scroll = state.scroll_y;
+                let saved_screen = state.screen.clone();
+                state.screen = target_overlay.clone();
+                state.scroll_y = 0;
+                overlay_preview_buf.fill(get_theme(state.palette()).bg);
+                {
+                    let mut op = FramePainter::new(
+                        &mut overlay_preview_buf,
+                        SCREEN_WIDTH,
+                        SCREEN_HEIGHT,
+                        &fonts,
+                        state.palette(),
+                    );
+                    paint_screen(&mut op, &state);
+                }
+                state.screen = saved_screen;
+                state.scroll_y = saved_scroll;
+                overlay_preview_screen = Some(target_overlay);
+            }
+            match live_drag_kind {
+                LiveDragKind::ControlPullDown => composite_transition(
+                    TransitionKind::ControlOpen,
+                    &buffer,
+                    &overlay_preview_buf,
+                    &mut composited_buf,
+                    live_drag_progress,
+                ),
+                LiveDragKind::ControlPullUp => {
+                    let bg = if use_cached_backdrop {
+                        &control_backdrop_raw
+                    } else {
+                        &overlay_preview_buf
+                    };
+                    composite_transition(
+                        TransitionKind::ControlClose,
+                        &buffer,
+                        bg,
+                        &mut composited_buf,
+                        live_drag_progress,
+                    );
+                }
+                LiveDragKind::DrawerPullUp => composite_transition(
+                    TransitionKind::DrawerOpen,
+                    &buffer,
+                    &overlay_preview_buf,
+                    &mut composited_buf,
+                    live_drag_progress,
+                ),
+                LiveDragKind::DrawerPullDown => composite_transition(
+                    TransitionKind::DrawerClose,
+                    &buffer,
+                    &overlay_preview_buf,
+                    &mut composited_buf,
+                    live_drag_progress,
+                ),
+                LiveDragKind::None => {}
+            }
+        } else {
+            overlay_preview_screen = None;
+            if let Some(ref mut tr) = active_transition {
+                if let Some(t) = tr.advance_and_progress() {
+                    composite_transition(
+                        tr.kind,
+                        &tr.prev_frame,
+                        &buffer,
+                        &mut composited_buf,
+                        t,
+                    );
+                } else {
+                    composited_buf.copy_from_slice(&buffer);
+                    active_transition = None;
+                }
+            } else {
+                composited_buf.copy_from_slice(&buffer);
+            }
+        }
+
+        if prev_display_raw.len() != composited_buf.len() {
+            prev_display_raw = composited_buf.clone();
+        } else {
+            prev_display_raw.copy_from_slice(&composited_buf);
+        }
+
+        apply_theme_and_brightness(&mut composited_buf, state.dark_mode, state.brightness_level);
 
         if present_w == SCREEN_WIDTH && present_h == SCREEN_HEIGHT {
-            window.update_with_buffer(&buffer, SCREEN_WIDTH, SCREEN_HEIGHT)?;
+            window.update_with_buffer(&composited_buf, SCREEN_WIDTH, SCREEN_HEIGHT)?;
         } else {
             let scaled = rescale_to(
-                &buffer,
+                &composited_buf,
                 SCREEN_WIDTH,
                 SCREEN_HEIGHT,
                 present_w,
@@ -11059,8 +11582,10 @@ fn run_selftest() -> i32 {
         .join("Documents")
         .join("notes.json");
     let prefs_path = storage.join("etc").join("prefs.json");
+    let sms_path = storage.join("var").join("sms_threads.json");
     let notes_before = fs::read(&notes_path).ok();
     let prefs_before = fs::read(&prefs_path).ok();
+    let sms_before = fs::read(&sms_path).ok();
 
     let mut st = SimState::new();
     st.load_prefs();
@@ -11337,6 +11862,49 @@ fn run_selftest() -> i32 {
         reveal_reset && st.recents_anim == 1.0 && frames > 0 && frames < 100,
     );
 
+    // HarmonyOS-style particle dispersion on delete/dismiss actions.
+    st.particles.clear();
+    if st.notifications.is_empty() {
+        st.notifications.push(Notif {
+            app: "বার্তা".into(),
+            title: "পার্টিকেল পরীক্ষা".into(),
+            time: "এখন".into(),
+            icon: "chat".into(),
+        });
+    }
+    apps_mod_handle(&mut st, "notif:dismiss:0");
+    let notif_spawned = !st.particles.is_empty();
+    for _ in 0..40 {
+        st.tick_particles();
+    }
+    let notif_cleared = st.particles.is_empty();
+
+    st.record_recent_app("dissolve_test", "পরীক্ষা", "test", 0x123456);
+    apps_mod_handle(&mut st, "rec_close:dissolve_test");
+    let rec_spawned = !st.particles.is_empty();
+    for _ in 0..40 {
+        st.tick_particles();
+    }
+    let rec_cleared = st.particles.is_empty();
+
+    let note_target = st.notes.first().map(|n| n.id).unwrap_or(1);
+    apps_mod_handle(&mut st, &format!("note:del:{}", note_target));
+    let note_spawned = !st.particles.is_empty() && !st.notes.iter().any(|n| n.id == note_target);
+    for _ in 0..40 {
+        st.tick_particles();
+    }
+    let note_cleared = st.particles.is_empty();
+
+    check(
+        "particle dispersion spawns on notif:dismiss:0, rec_close, note:del and clears",
+        notif_spawned
+            && notif_cleared
+            && rec_spawned
+            && rec_cleared
+            && note_spawned
+            && note_cleared,
+    );
+
     // Preference round-trip
     st.brightness_level = 42;
     st.ring_vol = 33;
@@ -11407,6 +11975,7 @@ fn run_selftest() -> i32 {
             Screen::AppBrowser,
             Screen::AppCamera,
             Screen::AppMusic,
+            Screen::AppServices,
             Screen::AppMemories,
             Screen::NanoEditor,
         ];
@@ -11448,8 +12017,6 @@ fn run_selftest() -> i32 {
     // ─── Live flows through the real dispatcher ───────────────────────
     {
         let mut wv = WebViewCtx::headless();
-        let sms_path = st.storage_root.join("var").join("sms_threads.json");
-        let sms_before = fs::read(&sms_path).ok();
         // The dialer contact-save flow really persists; capture the store so
         // repeat runs (and the user's simulated data) stay untouched.
         let contacts_path = st.storage_root.join("var").join("contacts.json");
@@ -11523,15 +12090,31 @@ fn run_selftest() -> i32 {
                 });
         check("dialer contact save flow", dlg_up && contact_saved);
 
+        // HarmonyOS-style Indian & Global Services Hub + Super Device flow
+        apps_mod_handle(&mut fl, "app:services");
+        let on_services = fl.screen == Screen::AppServices;
+        fl.service_psp_registered = false;
+        apps_mod_handle(&mut fl, "svc:upi_dispatch");
+        let upi_no_psp = fl.service_intent_status.contains("কোনো PSP");
+        apps_mod_handle(&mut fl, "svc:toggle_psp");
+        apps_mod_handle(&mut fl, "svc:upi_dispatch");
+        let upi_routed = fl.service_intent_status.contains("রাউটেড");
+        apps_mod_handle(&mut fl, "svc:navic_probe");
+        let navic_ok = fl.navic_fix_summary.contains("NavIC")
+            && fl.navic_fix_summary.contains("[SIMULATED]");
+        apps_mod_handle(&mut fl, "svc:emergency_112");
+        let erss_ok = fl.screen == Screen::AppPhone && fl.dial_number == "112";
+        apps_mod_handle(&mut fl, "softbus:quick0");
+        let handoff_ok = !fl.softbus_handoff_status.is_empty();
+        fl.locale_code = "bn-IN".into();
+        apps_mod_handle(&mut fl, "opt:lang");
+        let locale_ok = fl.locale_code == "hi-IN";
+        check(
+            "Services Hub (UPI intent, NavIC NMEA, 112 ERSS, SoftBus handoff, Hindi locale)",
+            on_services && upi_no_psp && upi_routed && navic_ok && erss_ok && handoff_ok && locale_ok,
+        );
+
         // Restore the stores the flow checks touched.
-        match sms_before {
-            Some(b) => {
-                let _ = fs::write(&sms_path, b);
-            }
-            None => {
-                let _ = fs::remove_file(&sms_path);
-            }
-        }
         match contacts_before {
             Some(b) => {
                 let _ = fs::write(&contacts_path, b);
@@ -11543,6 +12126,14 @@ fn run_selftest() -> i32 {
     }
 
     // Restore user data touched by the test
+    match sms_before {
+        Some(b) => {
+            let _ = fs::write(&sms_path, b);
+        }
+        None => {
+            let _ = fs::remove_file(&sms_path);
+        }
+    }
     match notes_before {
         Some(b) => {
             let _ = fs::write(&notes_path, b);
@@ -11607,6 +12198,7 @@ fn screen_tag(s: &Screen) -> &'static str {
         Screen::AppCamera => "camera",
         Screen::AppMusic => "music",
         Screen::AppDrawer => "drawer",
+        Screen::AppServices => "services",
         Screen::Oobe(_) => "oobe",
     }
 }
@@ -11631,6 +12223,400 @@ fn digit_index(d: char) -> usize {
         '0' => 10,
         _ => 99,
     }
+}
+
+/// Reverses the exact aspect-ratio letterbox of `rescale_to` so mouse
+/// coordinates in `present_w x present_h` map back to logical `390x796` space.
+fn present_to_logical(mx: f32, my: f32, present_w: usize, present_h: usize) -> (f32, f32) {
+    if present_w == 0 || present_h == 0 {
+        return (mx, my);
+    }
+    let sw = SCREEN_WIDTH as f32;
+    let sh = SCREEN_HEIGHT as f32;
+    let s = (present_w as f32 / sw).min(present_h as f32 / sh);
+    if s <= 0.0 {
+        return (mx, my);
+    }
+    let vw = (sw * s).round() as usize;
+    let vh = (sh * s).round() as usize;
+    let ox = (present_w.saturating_sub(vw) / 2) as f32;
+    let oy = (present_h.saturating_sub(vh) / 2) as f32;
+    ((mx - ox) / s, (my - oy) / s)
+}
+
+/// Quintic-out easing curve (`1 - (1 - t)^5`) for smooth phone transitions.
+fn quintic_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(5)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransitionKind {
+    ZoomOpen,
+    ZoomClose,
+    ControlOpen,
+    ControlClose,
+    DrawerOpen,
+    DrawerClose,
+    PushSlide,
+    PopSlide,
+    UnlockUp,
+    CrossFade,
+}
+
+impl TransitionKind {
+    fn is_app_like(s: &Screen) -> bool {
+        matches!(
+            s,
+            Screen::AppPhone
+                | Screen::AppMessages
+                | Screen::AppFiles
+                | Screen::AppSettings
+                | Screen::AppNilPkg
+                | Screen::AppSoftBus
+                | Screen::AppAndroid
+                | Screen::AppTerminal
+                | Screen::AppNotes
+                | Screen::AppCalculator
+                | Screen::AppBrowser
+                | Screen::AppMemories
+                | Screen::AppCamera
+                | Screen::AppMusic
+                | Screen::AppServices
+                | Screen::NanoEditor
+                | Screen::InCall
+        )
+    }
+
+    fn is_settings_sub(s: &Screen) -> bool {
+        matches!(
+            s,
+            Screen::SettingsWifi
+                | Screen::SettingsBluetooth
+                | Screen::SettingsDisplay
+                | Screen::SettingsSound
+                | Screen::SettingsSecurity
+                | Screen::SettingsBattery
+                | Screen::SettingsStorage
+                | Screen::SettingsLanguage
+                | Screen::SettingsAccessibility
+                | Screen::SettingsVpn
+                | Screen::SettingsBackup
+                | Screen::SettingsUpdate
+                | Screen::SettingsAbout
+        )
+    }
+
+    fn classify(from: &Screen, to: &Screen) -> Self {
+        if *from == Screen::Lockscreen && *to == Screen::Home {
+            return TransitionKind::UnlockUp;
+        }
+        if *to == Screen::ControlCenter && *from != Screen::ControlCenter {
+            return TransitionKind::ControlOpen;
+        }
+        if *from == Screen::ControlCenter && *to != Screen::ControlCenter {
+            return TransitionKind::ControlClose;
+        }
+        if *to == Screen::AppDrawer && *from != Screen::AppDrawer {
+            return TransitionKind::DrawerOpen;
+        }
+        if *from == Screen::AppDrawer && *to != Screen::AppDrawer {
+            if Self::is_app_like(to) || Self::is_settings_sub(to) {
+                return TransitionKind::ZoomOpen;
+            }
+            return TransitionKind::DrawerClose;
+        }
+        if (*from == Screen::SettingsStorage && *to == Screen::SettingsBackup)
+            || (*from == Screen::AppSettings && Self::is_settings_sub(to))
+            || (*from == Screen::AppTerminal && *to == Screen::NanoEditor)
+            || (*from == Screen::AppPhone && *to == Screen::InCall)
+        {
+            return TransitionKind::PushSlide;
+        }
+        if (*from == Screen::SettingsBackup && *to == Screen::SettingsStorage)
+            || (Self::is_settings_sub(from) && *to == Screen::AppSettings)
+            || (*from == Screen::NanoEditor && *to == Screen::AppTerminal)
+            || (*from == Screen::InCall && *to == Screen::AppPhone)
+        {
+            return TransitionKind::PopSlide;
+        }
+        if (*from == Screen::Home || *from == Screen::Recents)
+            && (Self::is_app_like(to) || Self::is_settings_sub(to))
+        {
+            return TransitionKind::ZoomOpen;
+        }
+        if (Self::is_app_like(from) || Self::is_settings_sub(from)) && *to == Screen::Home {
+            return TransitionKind::ZoomClose;
+        }
+        TransitionKind::CrossFade
+    }
+}
+
+struct ScreenTransition {
+    kind: TransitionKind,
+    prev_frame: Vec<u32>,
+    frame: u8,
+    total_frames: u8,
+    start_progress: f32,
+}
+
+impl ScreenTransition {
+    fn new(kind: TransitionKind, prev_frame: Vec<u32>, start_progress: f32) -> Self {
+        let sp = start_progress.clamp(0.0, 0.99);
+        let total_frames = if sp > 0.0 {
+            ((1.0 - sp) * 14.0).ceil().clamp(4.0, 14.0) as u8
+        } else {
+            14
+        };
+        Self {
+            kind,
+            prev_frame,
+            frame: 0,
+            total_frames,
+            start_progress: sp,
+        }
+    }
+
+    fn advance_and_progress(&mut self) -> Option<f32> {
+        self.frame = self.frame.saturating_add(1);
+        if self.frame >= self.total_frames {
+            return None;
+        }
+        let raw = self.frame as f32 / self.total_frames as f32;
+        let eased = quintic_out(raw);
+        Some((self.start_progress + (1.0 - self.start_progress) * eased).clamp(0.0, 1.0))
+    }
+}
+
+#[inline(always)]
+fn dim_px(px: u32, mul_256: u32) -> u32 {
+    let r = (((px >> 16) & 0xFF) * mul_256) >> 8;
+    let g = (((px >> 8) & 0xFF) * mul_256) >> 8;
+    let b = ((px & 0xFF) * mul_256) >> 8;
+    (r << 16) | (g << 8) | b
+}
+
+#[inline(always)]
+fn mix_px(bg: u32, fg: u32, alpha_256: u32) -> u32 {
+    if alpha_256 == 0 {
+        return bg;
+    }
+    if alpha_256 >= 256 {
+        return fg;
+    }
+    let inv = 256 - alpha_256;
+    let r = (((bg >> 16) & 0xFF) * inv + ((fg >> 16) & 0xFF) * alpha_256) >> 8;
+    let g = (((bg >> 8) & 0xFF) * inv + ((fg >> 8) & 0xFF) * alpha_256) >> 8;
+    let b = ((bg & 0xFF) * inv + (fg & 0xFF) * alpha_256) >> 8;
+    (r << 16) | (g << 8) | b
+}
+
+fn composite_zoom_layer(
+    bg_buf: &[u32],
+    fg_buf: &[u32],
+    out: &mut [u32],
+    bg_dim_256: u32,
+    scale: f32,
+    alpha_256: u32,
+) {
+    let sw = SCREEN_WIDTH as i32;
+    let sh = SCREEN_HEIGHT as i32;
+    let cx = sw / 2;
+    let cy = sh / 2;
+    let inv_fp = ((1.0 / scale.max(0.1)) * 65536.0).round() as i32;
+    for y in 0..sh {
+        let sy_fp = (cy << 16) + (y - cy) * inv_fp;
+        let sy = sy_fp >> 16;
+        let row = y as usize * SCREEN_WIDTH;
+        if sy >= 0 && sy < sh {
+            let src_row = sy as usize * SCREEN_WIDTH;
+            for x in 0..sw {
+                let bg = dim_px(bg_buf[row + x as usize], bg_dim_256);
+                let sx_fp = (cx << 16) + (x - cx) * inv_fp;
+                let sx = sx_fp >> 16;
+                if sx >= 0 && sx < sw {
+                    let fg = fg_buf[src_row + sx as usize];
+                    out[row + x as usize] = mix_px(bg, fg, alpha_256);
+                } else {
+                    out[row + x as usize] = bg;
+                }
+            }
+        } else {
+            for x in 0..SCREEN_WIDTH {
+                out[row + x] = dim_px(bg_buf[row + x], bg_dim_256);
+            }
+        }
+    }
+}
+
+fn composite_vertical_layer(
+    bg_buf: &[u32],
+    fg_buf: &[u32],
+    out: &mut [u32],
+    bg_dim_256: u32,
+    offset_y: i32,
+    alpha_256: u32,
+) {
+    let sh = SCREEN_HEIGHT as i32;
+    for y in 0..sh {
+        let row = y as usize * SCREEN_WIDTH;
+        let src_y = y - offset_y;
+        if src_y >= 0 && src_y < sh {
+            let src_row = src_y as usize * SCREEN_WIDTH;
+            for x in 0..SCREEN_WIDTH {
+                let bg = dim_px(bg_buf[row + x], bg_dim_256);
+                out[row + x] = mix_px(bg, fg_buf[src_row + x], alpha_256);
+            }
+        } else {
+            for x in 0..SCREEN_WIDTH {
+                out[row + x] = dim_px(bg_buf[row + x], bg_dim_256);
+            }
+        }
+    }
+}
+
+fn composite_transition(
+    kind: TransitionKind,
+    prev: &[u32],
+    curr: &[u32],
+    out: &mut [u32],
+    t: f32,
+) {
+    let n = SCREEN_WIDTH * SCREEN_HEIGHT;
+    if prev.len() < n || curr.len() < n || out.len() < n {
+        let len = out.len().min(curr.len());
+        out[..len].copy_from_slice(&curr[..len]);
+        return;
+    }
+    let t = t.clamp(0.0, 1.0);
+    match kind {
+        TransitionKind::ZoomOpen => {
+            let bg_dim = ((1.0 - 0.38 * t) * 256.0).round() as u32;
+            let scale = 0.84 + 0.16 * t;
+            let alpha = ((t * 1.35).clamp(0.0, 1.0) * 256.0).round() as u32;
+            composite_zoom_layer(prev, curr, out, bg_dim, scale, alpha);
+        }
+        TransitionKind::ZoomClose => {
+            let bg_dim = ((0.62 + 0.38 * t) * 256.0).round() as u32;
+            let scale = 1.0 - 0.12 * t;
+            let alpha = ((1.0 - t).powf(0.85).clamp(0.0, 1.0) * 256.0).round() as u32;
+            composite_zoom_layer(curr, prev, out, bg_dim, scale, alpha);
+        }
+        TransitionKind::ControlOpen => {
+            let bg_dim = ((1.0 - 0.45 * t) * 256.0).round() as u32;
+            let offset_y = -((1.0 - t) * SCREEN_HEIGHT as f32).round() as i32;
+            let alpha = ((0.35 + 0.65 * t).clamp(0.0, 1.0) * 256.0).round() as u32;
+            composite_vertical_layer(prev, curr, out, bg_dim, offset_y, alpha);
+        }
+        TransitionKind::ControlClose => {
+            let bg_dim = ((0.55 + 0.45 * t) * 256.0).round() as u32;
+            let offset_y = -(t * SCREEN_HEIGHT as f32).round() as i32;
+            let alpha = ((1.0 - t * 0.65).clamp(0.0, 1.0) * 256.0).round() as u32;
+            composite_vertical_layer(curr, prev, out, bg_dim, offset_y, alpha);
+        }
+        TransitionKind::DrawerOpen => {
+            let bg_dim = ((1.0 - 0.42 * t) * 256.0).round() as u32;
+            let offset_y = ((1.0 - t) * (SCREEN_HEIGHT as f32 * 0.72)).round() as i32;
+            let alpha = ((t * 1.25).clamp(0.0, 1.0) * 256.0).round() as u32;
+            composite_vertical_layer(prev, curr, out, bg_dim, offset_y, alpha);
+        }
+        TransitionKind::DrawerClose => {
+            let bg_dim = ((0.58 + 0.42 * t) * 256.0).round() as u32;
+            let offset_y = (t * (SCREEN_HEIGHT as f32 * 0.72)).round() as i32;
+            let alpha = ((1.0 - t * 1.2).clamp(0.0, 1.0) * 256.0).round() as u32;
+            composite_vertical_layer(curr, prev, out, bg_dim, offset_y, alpha);
+        }
+        TransitionKind::PushSlide => {
+            let sw = SCREEN_WIDTH as i32;
+            let curr_x = ((1.0 - t) * sw as f32).round() as i32;
+            let para_x = -(t * (sw as f32 * 0.28)).round() as i32;
+            let bg_dim = ((1.0 - 0.35 * t) * 256.0).round() as u32;
+            for y in 0..SCREEN_HEIGHT {
+                let row = y * SCREEN_WIDTH;
+                for x in 0..sw {
+                    if x >= curr_x {
+                        let sx = (x - curr_x).clamp(0, sw - 1) as usize;
+                        out[row + x as usize] = curr[row + sx];
+                    } else {
+                        let px = (x - para_x).clamp(0, sw - 1) as usize;
+                        let mut bg = dim_px(prev[row + px], bg_dim);
+                        let dist = curr_x - x;
+                        if dist <= 6 {
+                            bg = dim_px(bg, (180 + dist as u32 * 12).min(256));
+                        }
+                        out[row + x as usize] = bg;
+                    }
+                }
+            }
+        }
+        TransitionKind::PopSlide => {
+            let sw = SCREEN_WIDTH as i32;
+            let prev_x = (t * sw as f32).round() as i32;
+            let para_x = -((1.0 - t) * (sw as f32 * 0.28)).round() as i32;
+            let bg_dim = ((0.65 + 0.35 * t) * 256.0).round() as u32;
+            for y in 0..SCREEN_HEIGHT {
+                let row = y * SCREEN_WIDTH;
+                for x in 0..sw {
+                    if x >= prev_x {
+                        let sx = (x - prev_x).clamp(0, sw - 1) as usize;
+                        out[row + x as usize] = prev[row + sx];
+                    } else {
+                        let px = (x - para_x).clamp(0, sw - 1) as usize;
+                        let mut bg = dim_px(curr[row + px], bg_dim);
+                        let dist = prev_x - x;
+                        if dist <= 6 {
+                            bg = dim_px(bg, (180 + dist as u32 * 12).min(256));
+                        }
+                        out[row + x as usize] = bg;
+                    }
+                }
+            }
+        }
+        TransitionKind::UnlockUp => {
+            let bg_dim = ((0.60 + 0.40 * t) * 256.0).round() as u32;
+            let offset_y = -(t * (SCREEN_HEIGHT as f32 * 0.55)).round() as i32;
+            let alpha = ((1.0 - t * 1.25).clamp(0.0, 1.0) * 256.0).round() as u32;
+            composite_vertical_layer(curr, prev, out, bg_dim, offset_y, alpha);
+        }
+        TransitionKind::CrossFade => {
+            let alpha = (t * 256.0).round() as u32;
+            for i in 0..n {
+                out[i] = mix_px(prev[i], curr[i], alpha);
+            }
+        }
+    }
+}
+
+/// Switches to the previous or next app in `state.recent_apps` for the
+/// horizontal bottom-pill quick-switch gesture.
+fn quick_switch_recent(state: &mut SimState, step: i32) -> bool {
+    if state.recent_apps.is_empty() {
+        return false;
+    }
+    let len = state.recent_apps.len();
+    let resolve = |raw_id: &str| -> Option<Screen> {
+        let clean = raw_id.strip_prefix("app_").unwrap_or(raw_id);
+        let mapped = if clean == "calc" { "calculator" } else { clean };
+        apps::native_app_screen(mapped)
+    };
+    let cur_idx = state
+        .recent_apps
+        .iter()
+        .position(|(id, _, _, _)| resolve(id).as_ref() == Some(&state.screen));
+    let next_idx = match cur_idx {
+        Some(idx) => ((idx as i32 + step).rem_euclid(len as i32)) as usize,
+        None => 0,
+    };
+    let target_id = state.recent_apps[next_idx].0.clone();
+    if let Some(scr) = resolve(&target_id) {
+        if scr != state.screen {
+            state.screen = scr;
+            state.scroll_y = 0;
+            state.search_focused = false;
+            return true;
+        }
+    }
+    false
 }
 
 /// Letterboxed bilinear resample of the logical canvas onto the window surface.
@@ -11737,5 +12723,140 @@ mod tests {
         );
         assert!(resolved.starts_with(&root));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_particle_emitter_renders_alpha_blended_dots() {
+        let fonts = FontEngine::load();
+        let mut buf = vec![0x0B0F22u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        let mut emitter = ui::ParticleEmitter::new();
+        emitter.spawn_rect(16, 446, ui::CARD_W, 68, ui::tokens(ui::Palette::Dark, false));
+        for _ in 0..6 {
+            emitter.tick();
+        }
+        assert!(!emitter.is_empty());
+        {
+            let mut painter =
+                FramePainter::new(&mut buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, ui::Palette::Dark);
+            emitter.render(&mut painter);
+        }
+        let changed = buf.iter().filter(|&&px| px != 0x0B0F22).count();
+        assert!(changed > 50, "expected rendered particle pixels, got {}", changed);
+    }
+
+    #[test]
+    fn test_present_to_logical_reverses_letterbox() {
+        // 1:1 identity
+        let (lx, ly) = present_to_logical(195.0, 398.0, SCREEN_WIDTH, SCREEN_HEIGHT);
+        assert!((lx - 195.0).abs() < 1e-4 && (ly - 398.0).abs() < 1e-4);
+
+        // 2x HiDPI window
+        let (lx, ly) = present_to_logical(390.0, 796.0, SCREEN_WIDTH * 2, SCREEN_HEIGHT * 2);
+        assert!((lx - 195.0).abs() < 1e-4 && (ly - 398.0).abs() < 1e-4);
+
+        // Wide letterboxed window: 600x796 -> s=1.0, ox=105, oy=0
+        let (lx, ly) = present_to_logical(105.0 + 42.0, 200.0, 600, SCREEN_HEIGHT);
+        assert!((lx - 42.0).abs() < 1e-4 && (ly - 200.0).abs() < 1e-4);
+
+        // Short scaled window: 390x600 -> center (195, 300) maps back to (195, 398)
+        let (lx, ly) = present_to_logical(195.0, 300.0, SCREEN_WIDTH, 600);
+        assert!((lx - 195.0).abs() < 0.25 && (ly - 398.0).abs() < 0.25);
+    }
+
+    #[test]
+    fn test_transition_classification_and_quintic_easing() {
+        assert_eq!(
+            TransitionKind::classify(&Screen::Home, &Screen::AppPhone),
+            TransitionKind::ZoomOpen
+        );
+        assert_eq!(
+            TransitionKind::classify(&Screen::AppPhone, &Screen::Home),
+            TransitionKind::ZoomClose
+        );
+        assert_eq!(
+            TransitionKind::classify(&Screen::Home, &Screen::ControlCenter),
+            TransitionKind::ControlOpen
+        );
+        assert_eq!(
+            TransitionKind::classify(&Screen::ControlCenter, &Screen::Home),
+            TransitionKind::ControlClose
+        );
+        assert_eq!(
+            TransitionKind::classify(&Screen::Home, &Screen::AppDrawer),
+            TransitionKind::DrawerOpen
+        );
+        assert_eq!(
+            TransitionKind::classify(&Screen::AppDrawer, &Screen::Home),
+            TransitionKind::DrawerClose
+        );
+        assert_eq!(
+            TransitionKind::classify(&Screen::AppSettings, &Screen::SettingsWifi),
+            TransitionKind::PushSlide
+        );
+        assert_eq!(
+            TransitionKind::classify(&Screen::SettingsStorage, &Screen::SettingsBackup),
+            TransitionKind::PushSlide
+        );
+        assert_eq!(
+            TransitionKind::classify(&Screen::SettingsBackup, &Screen::SettingsStorage),
+            TransitionKind::PopSlide
+        );
+        assert_eq!(
+            TransitionKind::classify(&Screen::Lockscreen, &Screen::Home),
+            TransitionKind::UnlockUp
+        );
+
+        assert_eq!(quintic_out(0.0), 0.0);
+        assert_eq!(quintic_out(1.0), 1.0);
+        assert!(quintic_out(0.5) > 0.9);
+
+        let prev = vec![0x112233u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        let curr = vec![0x445566u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        let mut out = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        for kind in [
+            TransitionKind::ZoomOpen,
+            TransitionKind::ZoomClose,
+            TransitionKind::ControlOpen,
+            TransitionKind::ControlClose,
+            TransitionKind::DrawerOpen,
+            TransitionKind::DrawerClose,
+            TransitionKind::PushSlide,
+            TransitionKind::PopSlide,
+            TransitionKind::UnlockUp,
+            TransitionKind::CrossFade,
+        ] {
+            composite_transition(kind, &prev, &curr, &mut out, 0.0);
+            assert_eq!(out[0], prev[0], "t=0 mismatch for {:?}", kind);
+            composite_transition(kind, &prev, &curr, &mut out, 1.0);
+            assert_eq!(out[0], curr[0], "t=1 mismatch for {:?}", kind);
+        }
+    }
+
+    #[test]
+    fn test_recents_rail_x_spring_settles_to_target() {
+        let mut st = SimState::new();
+        st.screen = Screen::Recents;
+        st.recents_scroll_offset = 2;
+        st.recents_rail_x = 0.0;
+        st.recents_drag_dx = 0.0;
+
+        for _ in 0..40 {
+            st.tick_recents_anim();
+        }
+        assert!(
+            (st.recents_rail_x - 572.0).abs() < 0.5,
+            "expected recents_rail_x to settle near 572.0, got {}",
+            st.recents_rail_x
+        );
+
+        // Switching away resets drag deltas cleanly.
+        st.recents_drag_dx = 45.0;
+        st.recents_drag_dy = -20.0;
+        st.recents_drag_idx = Some(1);
+        st.screen = Screen::Home;
+        st.tick_recents_anim();
+        assert_eq!(st.recents_drag_dx, 0.0);
+        assert_eq!(st.recents_drag_dy, 0.0);
+        assert_eq!(st.recents_drag_idx, None);
     }
 }

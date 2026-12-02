@@ -83,16 +83,17 @@ evidence = ["apps/lockscreen/src/main.rs", "runtime/nilauth/"]
 simulated = false
 
 [[entries]]
-name = "Shell Design System (OnuronOS 1.7)"
+name = "Shell Design System (OnuronOS 2.0 / HarmonyUX)"
 tier = "functional-prototype"
-details = "Sampled dark/light tokens, measured 390x796 metrics, vector icon set and shared widgets; 38 shell screens implemented in the simulator, validated by headless export and a 30-check behaviour selftest whose walkthrough paints every screen and presses all 665 registered controls through the exact interactive dispatcher (`shell_tap`), plus live dial/call/SMS/contact flows; wired into CI"
-evidence = ["nilsim/src/ui.rs", "nilsim/src/screens.rs", "nilsim/src/apps.rs", "nilsim/src/main.rs", "docs/ui-design-spec.md", "docs/adr/0010-shell-design-system.md"]
+details = "Sampled 2.0 \"নীল-শাঁখা\" 4-theme tokens (Light/Dark/AMOLED/Auto), measured 390x796 metrics, vector icon set, HarmonyUX live Service Cards, floating bottom dock, split Control Center, Super Device Hub, and Indian & Global Services Hub (`AppServices`); 39 shell screens covered in the simulator walkthrough (702 registered controls via `shell_tap`, 32-check selftest) and 37 screens x 3 palettes exported headlessly; not yet validated on physical display hardware"
+evidence = ["nilsim/src/ui.rs", "nilsim/src/screens.rs", "nilsim/src/apps.rs", "nilsim/src/main.rs", "docs/ui-design-spec.md", "docs/design/ui-2.0.md", "docs/design/harmony-ux.md", "docs/adr/0010-shell-design-system.md", "docs/adr/0011-shell-visual-language-2.md", "docs/adr/0012-four-themes-recents-tap.md", "docs/adr/0013-openharmony-inspired-shell-and-services.md"]
+simulated = false
 
 [[entries]]
 name = "Home Launcher"
 tier = "functional-prototype"
-details = "4-column native grid, live clock/date, live package/note status pill, Android launcher section, status-bar entry points, app drawer for the remaining native apps"
-evidence = ["apps/launcher/src/main.rs", "nilsim/src/screens.rs", "nilsim/src/ui.rs"]
+details = "HarmonyUX live Service Cards (Super Device + Services Hub), 4-column native grid (12 core tiles), separated Android Compatibility shelf, live battery/storage/package telemetry strip, floating 4-item bottom dock, and app drawer for remaining native apps"
+evidence = ["apps/launcher/src/main.rs", "nilsim/src/screens.rs", "nilsim/src/ui.rs", "docs/design/harmony-ux.md"]
 simulated = false
 
 [[entries]]
@@ -154,10 +155,17 @@ evidence = ["runtime/nilrt/src/seccomp.rs"]
 simulated = false
 
 [[entries]]
+name = "URI Intent & Deep-Link Router (nilrt)"
+tier = "functional-prototype"
+details = "Canonical URI parser & deterministic router for `upi://pay` (NPCI spec: VPA, bounded decimal amount, 3-char currency, 4-digit MCC), `tel:`, `sms:`, `mailto:`, `geo:`, `https://`, and `onuron://service/...`; fails closed as `NoHandler` for `upi://pay` until an explicit `.nilax` or Android-container PSP handler is registered (no live NPCI/bank settlement backend)"
+evidence = ["runtime/nilrt/src/intent.rs", "runtime/nilrt/src/lib.rs", "nilsim/src/apps.rs"]
+simulated = false
+
+[[entries]]
 name = "SoftBus Distributed Mesh"
 tier = "functional-prototype"
-details = "Real mDNS-SD peer discovery + Quinn QUIC/TLS 1.3 transport; UI peer list is simulated [SIMULATED]"
-evidence = ["softbus/src/", "runtime/nilbus-client/"]
+details = "Real mDNS-SD peer discovery + Quinn QUIC/TLS 1.3 transport; typed Super Device peer capability profiles (`SoftBusPeerProfile`, `SoftBusDeviceKind`, `SoftBusCapability`) and continuity handoff (`SoftBusHandoffEnvelope`/`SoftBusHandoffAck`) over `nilprotocol` (`0x0B01`–`0x0B05`) with local paired-peer persistence; `list_super_device_peers()` sets `is_simulated = true`, `send_handoff_envelope()` fails closed, and the UI marks offline peers/handoffs [SIMULATED]"
+evidence = ["softbus/src/", "runtime/nilbus-client/src/lib.rs", "protocol/src/lib.rs", "nilsim/src/apps.rs"]
 simulated = true
 ui_screens = ["softbus"]
 
@@ -234,8 +242,8 @@ simulated = false
 [[entries]]
 name = "Cellular Telephony Daemon (telephonyd)"
 tier = "functional-prototype"
-details = "Modem detection via sysfs & dev nodes (/dev/ttyUSB*, /dev/cdc-wdm*), SIM state management, VoLTE registration, call lifecycle, SMS store; call layer simulated when modem hardware is absent [SIMULATED]"
-evidence = ["services/telephonyd/"]
+details = "Modem detection via sysfs & dev nodes (/dev/ttyUSB*, /dev/cdc-wdm*), SIM state management, VoLTE registration, call lifecycle, SMS store; Indian ERSS (`112`, `100`, `101`, `102`, `108`, etc.) & global (`911`, `999`, `110`, `119`, `000`, `111`) emergency classifier with lockscreen/no-SIM bypass routing; OASIS CAP 1.2 XML/JSON & 3GPP TS 23.041 cell-broadcast parser (NDMA Sachet area/expiry/dedup atomic store, `AT+CSCB?`, IPC `0x0410..=0x0415`); `ServiceStatusPayload.is_simulated` & emergency routing report simulated baseband when modem hardware is absent [SIMULATED]"
+evidence = ["services/telephonyd/src/main.rs", "services/telephonyd/src/emergency.rs", "services/telephonyd/src/cell_broadcast.rs"]
 simulated = true
 
 [[entries]]
@@ -366,3 +374,24 @@ tier = "experimental"
 details = "Windows-only WebView2 (Evergreen Chromium) embed used by the desktop simulator host; not part of the mobile native platform and never built on Linux/ARM [SIMULATED]"
 evidence = ["nilsim/src/nilbrowser.rs"]
 simulated = true
+
+[[entries]]
+name = "Indic Multi-Script Phonetic IME (nilimed)"
+tier = "functional-prototype"
+details = "Rule-based phonetic transliteration engine supporting Bengali (`bn`), Hindi/Devanagari (`hi`), and English (`en`) pass-through over `nilprotocol` (`ImeTransliterate` / `ImeTransliterateLang`); `nilsim` region settings cycle `bn-IN`/`hi-IN`/`en-IN`/`en-US`"
+evidence = ["services/nilimed/src/engine.rs", "services/nilimed/src/main.rs", "protocol/src/lib.rs"]
+simulated = false
+
+[[entries]]
+name = "Biometric & Passkey Auth (authd)"
+tier = "functional-prototype"
+details = "Salted SHA-256 fingerprint template matching with lockout policy plus Ed25519 + SHA-256 FIDO2/WebAuthn-style passkey store (`PasskeyStore`) with per-RP assertion signing, monotonic `sign_count`, and strict verification; no physical fingerprint sensor devfs node validated in container"
+evidence = ["services/authd/src/main.rs", "services/authd/src/passkey.rs"]
+simulated = false
+
+[[entries]]
+name = "GNSS & Indian NavIC NMEA Parser (nilhal)"
+tier = "functional-prototype"
+details = "NMEA-0183 parser (`$GPGGA`/`$GNGGA`/`$GIGGA`, `$GPRMC`/`$GNRMC`/`$GIRMC`, `$G*GSV`) with XOR checksum verification and Indian NavIC/IRNSS (`GI` talker ID) detection; `GnssFix::default()` reports `is_simulated = true` without hardware, `nilsim` NavIC probe labels output [SIMULATED], and no physical GNSS receiver has been validated"
+evidence = ["runtime/nilhal/src/gnss.rs", "runtime/nilhal/src/lib.rs", "nilsim/src/apps.rs"]
+simulated = false

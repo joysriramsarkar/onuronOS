@@ -2,6 +2,7 @@
 // Supports Mode 1 (QEMU/Simulator), Mode 2 (Android Hosted S25), and Mode 3 (Linux / Native ARM64).
 
 pub mod backends;
+pub mod gnss;
 pub mod traits;
 
 pub use backends::{android, fake, linux, qemu, BackendType};
