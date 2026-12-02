@@ -57,12 +57,10 @@ pub fn update(state: &mut ClockState, ev: Ev) {
             state.stopwatch_accumulated = 0.0;
             state.stopwatch_elapsed_secs = 0.0;
         }
-        Ev::Tick(_) => {
-            if state.stopwatch_running {
-                let now = get_current_epoch_secs();
-                if let Some(start) = state.stopwatch_start {
-                    state.stopwatch_elapsed_secs = state.stopwatch_accumulated + (now - start);
-                }
+        Ev::Tick(_) if state.stopwatch_running => {
+            let now = get_current_epoch_secs();
+            if let Some(start) = state.stopwatch_start {
+                state.stopwatch_elapsed_secs = state.stopwatch_accumulated + (now - start);
             }
         }
         _ => {}

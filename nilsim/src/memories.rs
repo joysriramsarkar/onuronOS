@@ -178,13 +178,13 @@ fn tabs(p: &mut FramePainter, s: &SimState) {
     p.fill_rect(0, TABS_Y, APP_W as u16, (APP_H - TABS_Y) as u16, SURFACE);
     p.fill_rect(0, TABS_Y, APP_W as u16, 1, BORDER);
     let labels = ["ছবি", "অ্যালবাম", "খোঁজ"];
-    for i in 0..3usize {
+    for (i, label) in labels.iter().enumerate() {
         let x = i as i16 * TAB_W;
         if i == s.mem_tab {
             p.fill_rounded_rect(x + 8, TABS_Y + 7, (TAB_W - 16) as u16, 30, 10, ACCENT_SOFT);
         }
         let color = if i == s.mem_tab { ACCENT } else { MUTED };
-        center_text(p, x + TAB_W / 2, TABS_Y + 15, 9.6, labels[i], color);
+        center_text(p, x + TAB_W / 2, TABS_Y + 15, 9.6, label, color);
         p.register_button(
             x,
             TABS_Y,
@@ -370,7 +370,7 @@ fn search(p: &mut FramePainter, s: &SimState) {
 
     let cols = [16i16, 138, 260];
     for (i, &idx) in filtered_indices.iter().take(9).enumerate() {
-        let col = (i % 3) as usize;
+        let col = i % 3;
         let row = (i / 3) as i16;
         let x = cols[col];
         let y = 186 + row * 124;

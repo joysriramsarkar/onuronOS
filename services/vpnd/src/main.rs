@@ -202,6 +202,12 @@ pub struct VpnService {
     pub state: Arc<Mutex<VpnDaemonState>>,
 }
 
+impl Default for VpnService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl VpnService {
     pub fn new() -> Self {
         Self {

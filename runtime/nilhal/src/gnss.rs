@@ -56,7 +56,12 @@ pub fn verify_nmea_checksum(sentence: &str) -> bool {
     let Some((data, csum_hex)) = body.split_once('*') else {
         return false;
     };
-    if csum_hex.len() != 2 {
+    if data.is_empty()
+        || data.contains('$')
+        || data.contains('*')
+        || csum_hex.len() != 2
+        || !csum_hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return false;
     }
     let Ok(expected) = u8::from_str_radix(csum_hex, 16) else {
@@ -66,18 +71,38 @@ pub fn verify_nmea_checksum(sentence: &str) -> bool {
     actual == expected
 }
 
-fn parse_nmea_coord(raw: &str, hemi: &str) -> Option<f64> {
-    if raw.is_empty() || hemi.is_empty() {
+fn parse_nmea_coord(raw: &str, hemi: &str, is_lat: bool) -> Option<f64> {
+    if raw.is_empty() || hemi.is_empty() || !raw.is_ascii() {
         return None;
     }
-    let dot = raw.find('.')?;
-    if dot < 3 {
+    let valid_hemi = if is_lat {
+        matches!(hemi, "N" | "S")
+    } else {
+        matches!(hemi, "E" | "W")
+    };
+    if !valid_hemi {
         return None;
     }
-    let deg_len = dot - 2;
-    let deg: f64 = raw[..deg_len].parse().ok()?;
+    let (whole, frac) = raw.split_once('.')?;
+    if whole.len() < 3
+        || whole.len() > 5
+        || frac.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let deg_len = whole.len() - 2;
+    let deg: f64 = whole[..deg_len].parse().ok()?;
     let min: f64 = raw[deg_len..].parse().ok()?;
+    if min >= 60.0 {
+        return None;
+    }
+    let max_deg = if is_lat { 90.0 } else { 180.0 };
     let mut decimal = deg + min / 60.0;
+    if !decimal.is_finite() || decimal > max_deg {
+        return None;
+    }
     if matches!(hemi, "S" | "W") {
         decimal = -decimal;
     }
@@ -109,9 +134,12 @@ pub fn parse_nmea_stream(lines: &[&str]) -> GnssFix {
         if !verify_nmea_checksum(trimmed) {
             continue;
         }
-        let body = &trimmed[1..trimmed.find('*').unwrap()];
+        let Some(star) = trimmed.find('*') else {
+            continue;
+        };
+        let body = &trimmed[1..star];
         let fields: Vec<&str> = body.split(',').collect();
-        if fields.is_empty() || fields[0].len() < 5 {
+        if fields.is_empty() || !fields[0].is_ascii() || fields[0].len() < 5 {
             continue;
         }
         let talker = &fields[0][..2];
@@ -124,34 +152,45 @@ pub fn parse_nmea_stream(lines: &[&str]) -> GnssFix {
         }
 
         match msg {
-            "GGA" if fields.len() >= 10 => {
+            "GGA" if fields.len() >= 7 => {
                 let quality: u8 = fields[6].parse().unwrap_or(0);
                 if quality > 0 {
                     if let (Some(lat), Some(lon)) = (
-                        parse_nmea_coord(fields[2], fields[3]),
-                        parse_nmea_coord(fields[4], fields[5]),
+                        parse_nmea_coord(fields[2], fields[3], true),
+                        parse_nmea_coord(fields[4], fields[5], false),
                     ) {
                         fix.valid = true;
                         fix.latitude = lat;
                         fix.longitude = lon;
-                        fix.satellites_used = fields[7].parse().unwrap_or(0);
-                        fix.hdop = fields[8].parse().unwrap_or(99.9);
-                        fix.altitude_m = fields[9].parse().unwrap_or(0.0);
+                        fix.satellites_used =
+                            fields.get(7).and_then(|s| s.parse().ok()).unwrap_or(0);
+                        fix.hdop = fields
+                            .get(8)
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                            .unwrap_or(99.9);
+                        fix.altitude_m = fields
+                            .get(9)
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.0);
                     }
                 }
             }
-            "RMC" if fields.len() >= 8 => {
-                if fields[2] == "A" {
-                    if let (Some(lat), Some(lon)) = (
-                        parse_nmea_coord(fields[3], fields[4]),
-                        parse_nmea_coord(fields[5], fields[6]),
-                    ) {
-                        fix.valid = true;
-                        fix.latitude = lat;
-                        fix.longitude = lon;
-                        let knots: f32 = fields[7].parse().unwrap_or(0.0);
-                        fix.speed_kmh = knots * 1.852;
-                    }
+            "RMC" if fields.len() >= 7 && fields[2] == "A" => {
+                if let (Some(lat), Some(lon)) = (
+                    parse_nmea_coord(fields[3], fields[4], true),
+                    parse_nmea_coord(fields[5], fields[6], false),
+                ) {
+                    fix.valid = true;
+                    fix.latitude = lat;
+                    fix.longitude = lon;
+                    let knots = fields
+                        .get(7)
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .unwrap_or(0.0);
+                    fix.speed_kmh = knots * 1.852;
                 }
             }
             _ => {}
@@ -188,5 +227,75 @@ mod tests {
         assert!((fix.speed_kmh - 18.52).abs() < 0.1);
         assert!(fix.constellations.contains(&Constellation::NavIC));
         assert!(fix.constellations.contains(&Constellation::MultiGnss));
+    }
+
+    #[test]
+    fn rejects_malformed_and_empty_lat_lon_even_with_active_status() {
+        let empty_gga = with_checksum("GPGGA,123519,,,,,1,08,1.0,15.0,M,0.0,M,,");
+        let bad_hemi_gga =
+            with_checksum("GPGGA,123519,2234.3560,E,08821.8340,N,1,08,1.0,15.0,M,0.0,M,,");
+        let out_of_range_rmc =
+            with_checksum("GPRMC,123519,A,9500.0000,N,18500.0000,E,5.0,084.4,021226,0.0,W");
+        let bad_min_rmc =
+            with_checksum("GPRMC,123519,A,2275.0000,S,08821.8340,W,5.0,084.4,021226,0.0,W");
+        let signed_coord = with_checksum("GPRMC,123519,A,-2234.3560,N,08821.8340,E,1.0");
+
+        let fix = parse_nmea_stream(&[
+            &empty_gga,
+            &bad_hemi_gga,
+            &out_of_range_rmc,
+            &bad_min_rmc,
+            &signed_coord,
+        ]);
+        assert!(!fix.valid);
+        assert!(!fix.is_simulated);
+        assert_eq!(fix.satellites_used, 0);
+        assert_eq!(fix.latitude, 0.0);
+        assert_eq!(fix.longitude, 0.0);
+    }
+
+    #[test]
+    fn handles_partial_satellite_hdop_and_truncated_fields_safely() {
+        // Truncated GGA without altitude/HDOP/sats, followed by partial GSV satellite tuples
+        let truncated_gga = with_checksum("GIGGA,123519,2836.8340,N,07712.5400,E,1");
+        let partial_sats_gga =
+            with_checksum("GPGGA,123520,2836.8340,N,07712.5400,E,1,,NaN,bad,M");
+        let partial_gsv = with_checksum("GIGSV,1,1,04,01,55");
+        let truncated_rmc = with_checksum("GNRMC,123520,A,2836.8340,S,07712.5400,W");
+
+        let fix1 = parse_nmea_stream(&[&truncated_gga, &partial_gsv]);
+        assert!(fix1.valid);
+        assert!(fix1.navic_active);
+        assert_eq!(fix1.satellites_used, 0);
+        assert_eq!(fix1.hdop, 99.9);
+        assert_eq!(fix1.altitude_m, 0.0);
+
+        let fix2 = parse_nmea_stream(&[&partial_sats_gga, &truncated_rmc]);
+        assert!(fix2.valid);
+        assert!(fix2.latitude < 0.0);
+        assert!(fix2.longitude < 0.0);
+        assert_eq!(fix2.satellites_used, 0);
+        assert!(fix2.hdop.is_finite());
+        assert_eq!(fix2.hdop, 99.9);
+        assert_eq!(fix2.altitude_m, 0.0);
+        assert_eq!(fix2.speed_kmh, 0.0);
+    }
+
+    #[test]
+    fn checksum_and_utf8_edge_cases_never_panic() {
+        assert!(!verify_nmea_checksum(""));
+        assert!(!verify_nmea_checksum("$*00"));
+        assert!(!verify_nmea_checksum("$GPGGA,1*+A"));
+        assert!(!verify_nmea_checksum("$GPGGA$1*00"));
+
+        let utf8_talker = with_checksum("ééGGA,123519,2234.3560,N,08821.8340,E,1,04,1.0,10.0");
+        let fix_talker = parse_nmea_stream(&[&utf8_talker]);
+        assert!(!fix_talker.valid);
+        assert!(fix_talker.constellations.is_empty());
+
+        let utf8_coord = with_checksum("GPGGA,123519,é234.3560,N,08821.8340,E,1,04,1.0,10.0");
+        let fix_coord = parse_nmea_stream(&[&utf8_coord]);
+        assert!(!fix_coord.valid);
+        assert_eq!(fix_coord.constellations, vec![Constellation::Gps]);
     }
 }

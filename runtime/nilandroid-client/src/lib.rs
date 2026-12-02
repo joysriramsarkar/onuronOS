@@ -9,8 +9,6 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 
-use nilprotocol::{Frame, MessageType};
-
 pub const ANDROID_SOCK: &str = "/run/nilos/android.sock";
 
 /// Extension message types; must match `services/nilandroidd/src/main.rs`.

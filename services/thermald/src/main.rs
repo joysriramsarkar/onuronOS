@@ -87,7 +87,7 @@ pub fn read_hottest_zone(base: &Path) -> Option<(String, i32)> {
         let Some(temp_c) = read_zone_temp(&path.join("temp")) else {
             continue;
         };
-        if hottest.as_ref().map_or(true, |(_, prev)| temp_c > *prev) {
+        if hottest.as_ref().is_none_or(|(_, prev)| temp_c > *prev) {
             hottest = Some((name, temp_c));
         }
     }

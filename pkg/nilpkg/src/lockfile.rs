@@ -61,6 +61,7 @@ fn open_locked(path: &Path) -> Result<File, String> {
     match OpenOptions::new()
         .write(true)
         .create(true)
+        .truncate(false)
         .share_mode(0)
         .open(path)
     {
@@ -75,6 +76,7 @@ fn open_locked(path: &Path) -> Result<File, String> {
     OpenOptions::new()
         .write(true)
         .create(true)
+        .truncate(false)
         .open(path)
         .map_err(|e| format!("Could not open lock file {}: {e}", path.display()))
 }

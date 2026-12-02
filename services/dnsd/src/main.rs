@@ -183,8 +183,8 @@ pub fn validate_dns_domain(domain: &str) -> Result<(), String> {
     for label in t.split('.') {
         if label.is_empty()
             || label.len() > 63
-            || label.bytes().next().map_or(false, |b| b == b'-')
-            || label.bytes().last().map_or(false, |b| b == b'-')
+            || label.bytes().next() == Some(b'-')
+            || label.bytes().last() == Some(b'-')
         {
             return Err(format!("malformed domain label: {:?}", label));
         }
@@ -201,6 +201,12 @@ pub struct DnsResolverState {
 
 pub struct DnsService {
     pub state: Arc<Mutex<DnsResolverState>>,
+}
+
+impl Default for DnsService {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DnsService {

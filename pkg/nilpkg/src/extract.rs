@@ -342,10 +342,11 @@ pub fn extract_archive(archive: &Path, dest: &Path) -> Result<(), String> {
     let mut tar_magic = [0u8; 5];
     if let Ok(mut f) = File::open(archive) {
         use std::io::Seek;
-        if f.seek(io::SeekFrom::Start(257)).is_ok() && f.read_exact(&mut tar_magic).is_ok() {
-            if &tar_magic == b"ustar" {
-                return extract_tar(archive, dest);
-            }
+        if f.seek(io::SeekFrom::Start(257)).is_ok()
+            && f.read_exact(&mut tar_magic).is_ok()
+            && &tar_magic == b"ustar"
+        {
+            return extract_tar(archive, dest);
         }
     }
     Err("Unknown archive format: expected tar or zip".into())
@@ -407,7 +408,7 @@ mod tests {
         let mut result = buf;
         result.extend_from_slice(data);
         let pad = (512 - (data.len() % 512)) % 512;
-        result.extend(std::iter::repeat(0).take(pad));
+        result.extend(std::iter::repeat_n(0, pad));
         result
     }
 
@@ -421,7 +422,7 @@ mod tests {
         let mut tar_data = Vec::new();
         tar_data.extend_from_slice(&make_raw_tar_entry("../escape.txt", b"evil"));
         // Two zero blocks mark end-of-archive.
-        tar_data.extend(std::iter::repeat(0).take(1024));
+        tar_data.extend(std::iter::repeat_n(0, 1024));
         let archive = dir.join("evil.tar");
         fs::write(&archive, &tar_data).unwrap();
 
@@ -445,7 +446,7 @@ mod tests {
 
         let mut tar_data = Vec::new();
         tar_data.extend_from_slice(&make_raw_tar_entry("/tmp/evil.txt", b"evil"));
-        tar_data.extend(std::iter::repeat(0).take(1024));
+        tar_data.extend(std::iter::repeat_n(0, 1024));
         let archive = dir.join("evil.tar");
         fs::write(&archive, &tar_data).unwrap();
 

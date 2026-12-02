@@ -115,12 +115,12 @@ pub fn scan_network_interfaces() -> NetworkState {
                 let conn_type = classify_interface(&name);
 
                 // Check if this interface is an active external connection
-                if conn_type != ConnectionType::Loopback && (carrier_connected || operstate == "up")
+                if conn_type != ConnectionType::Loopback
+                    && (carrier_connected || operstate == "up")
+                    && active_iface.is_none()
                 {
-                    if active_iface.is_none() {
-                        active_iface = Some(name.clone());
-                        active_type = conn_type.clone();
-                    }
+                    active_iface = Some(name.clone());
+                    active_type = conn_type;
                 }
 
                 ifaces.push(NetworkInterface {

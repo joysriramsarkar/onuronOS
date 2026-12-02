@@ -71,6 +71,12 @@ pub struct HealthChecker {
     pub consecutive_failures: u32,
 }
 
+impl Default for HealthChecker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HealthChecker {
     pub fn new() -> Self {
         Self {
@@ -244,8 +250,10 @@ mod tests {
 
     #[test]
     fn test_simulated_feeder_succeeds() {
-        let mut cfg = WatchdogConfig::default();
-        cfg.simulation_mode = true;
+        let cfg = WatchdogConfig {
+            simulation_mode: true,
+            ..Default::default()
+        };
         let mut feeder = WatchdogFeeder::new(cfg);
         assert!(feeder.feed().is_ok());
     }

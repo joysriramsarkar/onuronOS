@@ -549,7 +549,7 @@ fn status_bar(state: &AppState) -> String {
 // ─── OOBE Screens ─────────────────────────────────────────────────────────────
 fn draw_oobe_welcome(sink: &mut Sink) {
     sink.print(CL);
-    sink.println(&format!("{}", FG_CYAN));
+    sink.println(FG_CYAN);
     sink.println("  ╭───────────────────────────────────────────────────────╮");
     sink.println("  │                                                       │");
     sink.println("  │         🌟  Welcome to NilOS  🌟                      │");
@@ -575,7 +575,7 @@ fn draw_oobe_welcome(sink: &mut Sink) {
     sink.println("  │   Language: English (default) — more coming in v1.1  │");
     sink.println("  │                                                       │");
     sink.println("  ╰───────────────────────────────────────────────────────╯");
-    sink.println(&format!("{}", R));
+    sink.println(R);
     sink.print(&format!(
         "  {}Press Enter to begin setup...{} ",
         FG_YELLOW, R
@@ -584,7 +584,7 @@ fn draw_oobe_welcome(sink: &mut Sink) {
 
 fn draw_oobe_name(sink: &mut Sink) {
     sink.print(CL);
-    sink.println(&format!("{}", FG_CYAN));
+    sink.println(FG_CYAN);
     sink.println("  ╭───────────────────────────────────────────────────────╮");
     sink.println("  │  Step 1 / 3 — What's your name?                      │");
     sink.println("  ├───────────────────────────────────────────────────────┤");
@@ -601,7 +601,7 @@ fn draw_oobe_name(sink: &mut Sink) {
 
 fn draw_oobe_pin(sink: &mut Sink) {
     sink.print(CL);
-    sink.println(&format!("{}", FG_CYAN));
+    sink.println(FG_CYAN);
     sink.println("  ╭───────────────────────────────────────────────────────╮");
     sink.println("  │  Step 2 / 3 — Set a PIN                               │");
     sink.println("  ├───────────────────────────────────────────────────────┤");
@@ -618,7 +618,7 @@ fn draw_oobe_pin(sink: &mut Sink) {
 
 fn draw_oobe_confirm_pin(sink: &mut Sink) {
     sink.print(CL);
-    sink.println(&format!("{}", FG_CYAN));
+    sink.println(FG_CYAN);
     sink.println("  ╭───────────────────────────────────────────────────────╮");
     sink.println("  │  Confirm your PIN                                     │");
     sink.println("  ╰───────────────────────────────────────────────────────╯");
@@ -658,7 +658,7 @@ fn draw_oobe_done(sink: &mut Sink, name: &str) {
 fn draw_lockscreen(sink: &mut Sink, state: &AppState, error: bool) {
     let (time_12h, _time_24h, date_str) = live_clock_and_date();
     sink.print(CL);
-    sink.println(&format!("{}", FG_BLUE));
+    sink.println(FG_BLUE);
     sink.println("  ╭────────────────────────────────────────────────────────╮");
     sink.println("  │                                                        │");
     sink.println(&format!(
@@ -2734,7 +2734,7 @@ fn main() {
                     if cmd == "home" || cmd == "back" {
                         screen = Screen::Home;
                     } else if let Ok(n) = cmd.parse::<usize>() {
-                        if n >= 1 && n <= 8 {
+                        if (1..=8).contains(&n) {
                             settings_in_section = Some(n - 1);
                         }
                     }

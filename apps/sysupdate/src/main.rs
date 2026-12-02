@@ -38,7 +38,7 @@ pub fn update(state: &mut UpdateState, ev: Ev) {
             state.status = format!("Updating to new version... {}", state.current_version);
         }
         Ev::Click(4) => {
-            state.status = format!("Update complete! Rebooting...");
+            state.status = "Update complete! Rebooting...".to_string();
         }
         _ => {}
     }

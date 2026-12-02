@@ -684,6 +684,7 @@ pub fn install_local(source: &Path, app_root: &Path, key_dir: &Path) -> Result<(
 }
 
 /// Pack a binary into a signed `.nilax` package directory or archive file.
+#[allow(clippy::too_many_arguments)]
 pub fn pack_package(
     app_id: &str,
     name: &str,
@@ -1055,7 +1056,7 @@ pub mod hex {
         if !s.is_ascii() {
             return Err("Hex string must contain only ASCII hex digits".into());
         }
-        if s.len() % 2 != 0 {
+        if !s.len().is_multiple_of(2) {
             return Err("Hex string must have an even length".into());
         }
         (0..s.len())
@@ -1275,6 +1276,7 @@ mod tests {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_package_full(
         dir: &Path,
         signer: &SigningKey,

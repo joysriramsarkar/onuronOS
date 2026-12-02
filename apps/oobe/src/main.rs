@@ -3,7 +3,6 @@
 use nilui::design::{DesignSystem, Palette};
 use nilui::{App, Element, Ev};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::fs;
 use std::path::Path;
 
@@ -85,10 +84,10 @@ pub fn update(state: &mut OobeState, ev: Ev) {
                     state.user_name = val.trim().to_string();
                 }
             }
-            OobeStep::PinSetup => {
-                if val.chars().all(|c| c.is_ascii_digit()) && (4..=8).contains(&val.len()) {
-                    state.pin = val;
-                }
+            OobeStep::PinSetup
+                if val.chars().all(|c| c.is_ascii_digit()) && (4..=8).contains(&val.len()) =>
+            {
+                state.pin = val;
             }
             _ => {}
         },

@@ -170,21 +170,6 @@ fn bn(n: impl ToString) -> String {
     to_bengali_digits(&n.to_string())
 }
 
-fn fit_text(p: &FramePainter, s: &str, size: f32, bold: bool, max_w: i16) -> String {
-    if max_w <= 0 || text_w(p, size, s, bold) <= max_w {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().collect();
-    while !out.is_empty() {
-        out.pop();
-        let candidate = format!("{}…", out);
-        if text_w(p, size, &candidate, bold) <= max_w {
-            return candidate;
-        }
-    }
-    String::new()
-}
-
 fn clear(p: &mut FramePainter) {
     let th = tp(p);
     p.fill_rect(0, 0, SW as u16, SH as u16, th.bg);
@@ -408,7 +393,8 @@ pub fn render_lockscreen(p: &mut FramePainter, state: &SimState) {
                 th.dim,
                 false,
             );
-            text(p, 39, 248, 13.5, &n.title, th.text, true);
+            let title_fit = fit_text(p, &n.title, 13.5, true, 316);
+            text(p, 39, 248, 13.5, &title_fit, th.text, true);
         } else {
             text(p, 39, 226, 11.5, "নোটিফিকেশন গোপন", th.dim, false);
             text(
@@ -686,30 +672,42 @@ fn app_icon_for(app_id: &str) -> &'static str {
         .unwrap_or("cube")
 }
 
-fn preview_row(
-    p: &mut FramePainter,
+#[derive(Clone, Copy)]
+struct PreviewRect {
     x: i16,
     y: i16,
     w: u16,
     h: i16,
+}
+
+impl PreviewRect {
+    fn new(x: i16, y: i16, w: u16, h: i16) -> Self {
+        Self { x, y, w, h }
+    }
+}
+
+fn preview_row(
+    p: &mut FramePainter,
+    r: PreviewRect,
     ic: &str,
     title: &str,
     sub: &str,
     right: Option<(&str, u32)>,
 ) {
     let th = tp(p);
+    let PreviewRect { x, y, w, h } = r;
     rr(p, x + 8, y + (h - 26) / 2, 26, 26, 8, th.tile);
     icon(p, ic, (x + 21) as f32, (y + h / 2) as f32, 13.0, th.icon);
     let right_w = right
-        .map(|(r, _)| text_w(p, 9.5, r, false) + 12)
+        .map(|(rt, _)| text_w(p, 9.5, rt, false) + 12)
         .unwrap_or(8);
     let max_title_w = (w as i16 - 46 - right_w).max(40);
     let t_fit = fit_text(p, title, 11.0, true, max_title_w);
     text(p, x + 40, y + 6, 11.0, &t_fit, th.text, true);
     let s_fit = fit_text(p, sub, 9.5, false, (w as i16 - 50).max(40));
     text(p, x + 40, y + 23, 9.5, &s_fit, th.med, false);
-    if let Some((r, col)) = right {
-        text_right(p, x + w as i16 - 8, y + 7, 9.5, r, col, true);
+    if let Some((rt, col)) = right {
+        text_right(p, x + w as i16 - 8, y + 7, 9.5, rt, col, true);
     }
 }
 
@@ -718,13 +716,17 @@ fn render_recents_preview(
     state: &SimState,
     app_id: &str,
     subtitle: &str,
-    pv_x: i16,
-    pv_y: i16,
-    pv_w: u16,
-    pv_h: u16,
+    pv: PreviewRect,
 ) {
     let th = tp(p);
     let canon = canon_app_id(app_id);
+    let PreviewRect {
+        x: pv_x,
+        y: pv_y,
+        w: pv_w,
+        h: pv_h_i,
+    } = pv;
+    let pv_h = pv_h_i.max(0) as u16;
     rr(p, pv_x, pv_y, pv_w, pv_h, 14, th.bg);
     rrb(p, pv_x, pv_y, pv_w, pv_h, 14, th.border);
 
@@ -784,10 +786,7 @@ fn render_recents_preview(
             };
             preview_row(
                 p,
-                cx,
-                top + 24,
-                cw,
-                46,
+                PreviewRect::new(cx, top + 24, cw, 46),
                 "phone",
                 caller,
                 &c_label,
@@ -821,7 +820,7 @@ fn render_recents_preview(
             rrb(p, cx, top + 22, cw, 24, 12, th.border);
             icon(p, "search", (cx + 14) as f32, (top + 34) as f32, 10.0, th.dim);
             text(p, cx + 26, top + 28, 9.5, "থ্রেড খুঁজুন", th.dim, false);
-            let count = state.sms_threads.len().min(3).max(1);
+            let count = state.sms_threads.len().clamp(1, 3);
             let card_h = (count as u16) * 48;
             rr(p, cx, top + 54, cw, card_h, 11, th.card);
             rrb(p, cx, top + 54, cw, card_h, 11, th.border);
@@ -833,7 +832,14 @@ fn render_recents_preview(
                     if row_i > 0 {
                         divider(p, cx + 10, ry, cw - 20);
                     }
-                    preview_row(p, cx, ry + 2, cw, 44, "chat", name, body, Some((tm.as_str(), th.dim)));
+                    preview_row(
+                        p,
+                        PreviewRect::new(cx, ry + 2, cw, 44),
+                        "chat",
+                        name,
+                        body,
+                        Some((tm.as_str(), th.dim)),
+                    );
                 }
             }
             let fy = top + 238;
@@ -954,7 +960,14 @@ fn render_recents_preview(
                 } else {
                     for (hi, h) in state.browser_history.iter().rev().take(2).enumerate() {
                         let hy = top + 122 + hi as i16 * 48;
-                        preview_row(p, cx, hy, cw, 44, "globe", &h.title, &h.url, None);
+                        preview_row(
+                            p,
+                            PreviewRect::new(cx, hy, cw, 44),
+                            "globe",
+                            &h.title,
+                            &h.url,
+                            None,
+                        );
                     }
                 }
             }
@@ -1046,7 +1059,7 @@ fn render_recents_preview(
                 } else {
                     Some((*val, th.accent))
                 };
-                preview_row(p, cx, ry, cw, 46, ic, title, sub, right);
+                preview_row(p, PreviewRect::new(cx, ry, cw, 46), ic, title, sub, right);
             }
         }
         "softbus" => {
@@ -1054,9 +1067,16 @@ fn render_recents_preview(
             rr(p, cx, top + 22, cw, 52, 10, th.card);
             rrb(p, cx, top + 22, cw, 52, 10, th.border);
             let peer_sub = format!("নিকটবর্তী পিয়ার: {}টি", bn(state.softbus_peers.len()));
-            preview_row(p, cx, top + 24, cw, 48, "triangle", "এই ডিভাইস · Onuron", &peer_sub, None);
+            preview_row(
+                p,
+                PreviewRect::new(cx, top + 24, cw, 48),
+                "triangle",
+                "এই ডিভাইস · Onuron",
+                &peer_sub,
+                None,
+            );
 
-            let ph = (state.softbus_peers.len().min(3).max(1) as u16) * 48;
+            let ph = (state.softbus_peers.len().clamp(1, 3) as u16) * 48;
             rr(p, cx, top + 82, cw, ph, 10, th.card);
             rrb(p, cx, top + 82, cw, ph, 10, th.border);
             for (pi, (pname, pstat)) in state.softbus_peers.iter().take(3).enumerate() {
@@ -1066,10 +1086,7 @@ fn render_recents_preview(
                 }
                 preview_row(
                     p,
-                    cx,
-                    py + 2,
-                    cw,
-                    44,
+                    PreviewRect::new(cx, py + 2, cw, 44),
                     if pi == 2 { "tv" } else { "triangle" },
                     pname,
                     "ক্লিপবোর্ড · টাস্ক হ্যান্ডঅফ",
@@ -1096,10 +1113,7 @@ fn render_recents_preview(
             rrb(p, cx, top + 22, cw, 68, 10, th.border);
             preview_row(
                 p,
-                cx,
-                top + 24,
-                cw,
-                42,
+                PreviewRect::new(cx, top + 24, cw, 42),
                 "shield",
                 "UPI ও ইন্টেন্ট রাউটার",
                 &state.service_intent_status,
@@ -1111,16 +1125,20 @@ fn render_recents_preview(
 
             rr(p, cx, top + 98, cw, 54, 10, th.card);
             rrb(p, cx, top + 98, cw, 54, 10, th.border);
-            preview_row(p, cx, top + 102, cw, 46, "phone", "জরুরি সেবা ১১২ · ৯১১", "ERSS ভারত ও গ্লোবাল", None);
+            preview_row(
+                p,
+                PreviewRect::new(cx, top + 102, cw, 46),
+                "phone",
+                "জরুরি সেবা ১১২ · ৯১১",
+                "ERSS ভারত ও গ্লোবাল",
+                None,
+            );
 
             rr(p, cx, top + 160, cw, 58, 10, th.card);
             rrb(p, cx, top + 160, cw, 58, 10, th.border);
             preview_row(
                 p,
-                cx,
-                top + 164,
-                cw,
-                48,
+                PreviewRect::new(cx, top + 164, cw, 48),
                 "lock",
                 "NavIC ও Passkey",
                 &state.navic_fix_summary,
@@ -1152,7 +1170,7 @@ fn render_recents_preview(
             let pf = fit_text(p, &state.current_path, 10.0, false, cw as i16 - 16);
             text(p, cx + 8, top + 26, 10.0, &pf, th.med, false);
             let entries = state.fs_list();
-            let fh = (entries.len().min(4).max(1) as u16) * 46;
+            let fh = (entries.len().clamp(1, 4) as u16) * 46;
             rr(p, cx, top + 52, cw, fh, 10, th.card);
             rrb(p, cx, top + 52, cw, fh, 10, th.border);
             for (fi, (fname, fmeta, is_dir)) in entries.iter().take(4).enumerate() {
@@ -1162,10 +1180,7 @@ fn render_recents_preview(
                 }
                 preview_row(
                     p,
-                    cx,
-                    fy + 1,
-                    cw,
-                    44,
+                    PreviewRect::new(cx, fy + 1, cw, 44),
                     if *is_dir { "folder" } else { "file" },
                     fname,
                     fmeta,
@@ -1176,7 +1191,7 @@ fn render_recents_preview(
         "nilpkg" => {
             text(p, cx + 2, top, 13.0, "নীলপ্যাক", th.text, true);
             let pkgs = state.package_list();
-            let ph = (pkgs.len().min(3).max(1) as u16) * 48;
+            let ph = (pkgs.len().clamp(1, 3) as u16) * 48;
             rr(p, cx, top + 24, cw, ph, 10, th.card);
             rrb(p, cx, top + 24, cw, ph, 10, th.border);
             for (pi, (pname, pmeta, pact)) in pkgs.iter().take(3).enumerate() {
@@ -1184,7 +1199,14 @@ fn render_recents_preview(
                 if pi > 0 {
                     divider(p, cx + 10, py, cw - 20);
                 }
-                preview_row(p, cx, py + 2, cw, 44, "cube", pname, pmeta, Some((pact.as_str(), th.accent)));
+                preview_row(
+                    p,
+                    PreviewRect::new(cx, py + 2, cw, 44),
+                    "cube",
+                    pname,
+                    pmeta,
+                    Some((pact.as_str(), th.accent)),
+                );
             }
             let ky = top + 34 + ph as i16;
             rr(p, cx, ky, cw, 34, 10, th.card);
@@ -1268,7 +1290,7 @@ fn render_recents_preview(
                 text_center(p, cx + cw as i16 / 2, top + 146, 9.5, "বিচ্ছিন্ন স্যান্ডবক্সে চলছে", th.dim, false);
             } else {
                 let apps = state.android_installed_apps();
-                let ah = (apps.len().min(3).max(1) as u16) * 48;
+                let ah = (apps.len().clamp(1, 3) as u16) * 48;
                 rr(p, cx, top + 66, cw, ah, 10, th.card);
                 rrb(p, cx, top + 66, cw, ah, 10, th.border);
                 for (ai, (aname, _pkg)) in apps.iter().take(3).enumerate() {
@@ -1276,7 +1298,14 @@ fn render_recents_preview(
                     if ai > 0 {
                         divider(p, cx + 10, ay, cw - 20);
                     }
-                    preview_row(p, cx, ay + 2, cw, 44, "apk", aname, "অ্যান্ড্রয়েড অ্যাপ", Some(("খুলুন", th.accent)));
+                    preview_row(
+                        p,
+                        PreviewRect::new(cx, ay + 2, cw, 44),
+                        "apk",
+                        aname,
+                        "অ্যান্ড্রয়েড অ্যাপ",
+                        Some(("খুলুন", th.accent)),
+                    );
                 }
             }
             let by = top + 228;
@@ -1409,7 +1438,13 @@ pub fn render_recents(p: &mut FramePainter, state: &SimState) {
             let pv_y = dy + 46;
             let pv_w = w - 28;
             let pv_h = h - 62;
-            render_recents_preview(p, state, app_id, subtitle, pv_x, pv_y, pv_w, pv_h);
+            render_recents_preview(
+                p,
+                state,
+                app_id,
+                subtitle,
+                PreviewRect::new(pv_x, pv_y, pv_w, pv_h as i16),
+            );
         }
 
         let id = format!("rec:{}", app_id);
@@ -1993,7 +2028,8 @@ pub fn render_settings_backup(p: &mut FramePainter, state: &SimState) {
     value_row(p, 16, 108, CARD_W, "শেষ ব্যাকআপ", &state.backup_last, "");
     divider(p, 34, 168, CARD_W - 36);
     value_row(p, 16, 168, CARD_W, "স্থান", "/data", "");
-    text(p, 34, 196, 11.0, &state.backup_status, th.med, false);
+    let backup_fit = fit_text(p, &state.backup_status, 11.0, false, CARD_W as i16 - 36);
+    text(p, 34, 196, 11.0, &backup_fit, th.med, false);
 
     switch_card(p, 252, "স্বয়ংক্রিয় ব্যাকআপ", state.auto_backup, "tg:autobackup");
     primary_button(p, 708, "এখনই ব্যাকআপ নিন", "backup_now");
@@ -2123,7 +2159,8 @@ pub fn render_settings_update(p: &mut FramePainter, state: &SimState) {
     divider(p, 34, 282, CARD_W - 36);
     value_row(p, 16, 282, CARD_W, "শেষ পরীক্ষা", &state.update_checked, "");
 
-    text_center(p, SW / 2, 380, 13.0, &state.update_status, th.med, false);
+    let update_fit = fit_text(p, &state.update_status, 13.0, false, CARD_W as i16 - 16);
+    text_center(p, SW / 2, 380, 13.0, &update_fit, th.med, false);
     primary_button(p, 708, "আপডেট খুঁজুন", "update:check");
 }
 
@@ -2156,7 +2193,8 @@ pub fn render_settings_about(p: &mut FramePainter, state: &SimState) {
     for (i, (k, v)) in rows.iter().enumerate() {
         let y = 258 + i as i16 * 58;
         text(p, 34, y + 18, 13.5, k, th.text, false);
-        text_right(p, SW - 34, y + 18, 13.0, v, th.med, false);
+        let v_fit = fit_text(p, v, 13.0, false, CARD_W as i16 - 140);
+        text_right(p, SW - 34, y + 18, 13.0, &v_fit, th.med, false);
     }
 }
 

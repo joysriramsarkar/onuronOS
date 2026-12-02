@@ -87,8 +87,8 @@ pub fn read_sysfs_brightness() -> u8 {
                     (fs::read_to_string(cur_path), fs::read_to_string(max_path))
                 {
                     if let (Ok(c), Ok(m)) = (cur.trim().parse::<u32>(), max.trim().parse::<u32>()) {
-                        if m > 0 {
-                            return ((c * 100) / m).min(100) as u8;
+                        if let Some(pct) = c.saturating_mul(100).checked_div(m) {
+                            return pct.min(100) as u8;
                         }
                     }
                 }
@@ -551,8 +551,10 @@ mod tests {
 
     #[test]
     fn test_volume_controls() {
-        let mut state = SettingsState::default();
-        state.volume = 50;
+        let mut state = SettingsState {
+            volume: 50,
+            ..Default::default()
+        };
 
         update(&mut state, Ev::Click(205)); // Vol +
         assert_eq!(state.volume, 60);
@@ -566,8 +568,10 @@ mod tests {
 
     #[test]
     fn test_brightness_controls() {
-        let mut state = SettingsState::default();
-        state.brightness = 50;
+        let mut state = SettingsState {
+            brightness: 50,
+            ..Default::default()
+        };
 
         update(&mut state, Ev::Click(209)); // Brightness +
         assert_eq!(state.brightness, 60);

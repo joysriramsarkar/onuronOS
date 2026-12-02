@@ -210,8 +210,10 @@ mod tests {
 
     #[test]
     fn test_notes_cancel_click() {
-        let mut state = NotesState::default();
-        state.search_query = "খোঁজ".to_string();
+        let mut state = NotesState {
+            search_query: "খোঁজ".to_string(),
+            ..Default::default()
+        };
 
         update(&mut state, Ev::Click(3)); // Cancel / Clear
         assert!(state.search_query.is_empty());

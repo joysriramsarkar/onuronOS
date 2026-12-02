@@ -170,8 +170,10 @@ mod tests {
     #[test]
     fn test_pin_unlock_and_rejection() {
         let record = nilshell::pin::create_record("1234").unwrap();
-        let mut st = LockscreenState::default();
-        st.pin_record = record;
+        let mut st = LockscreenState {
+            pin_record: record,
+            ..Default::default()
+        };
         update(&mut st, Ev::Click(9));
         update(&mut st, Ev::Click(9));
         update(&mut st, Ev::Click(11));

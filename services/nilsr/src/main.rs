@@ -172,11 +172,7 @@ pub fn format_node_announcement(node: &AccessibilityNode, lang: &str) -> String 
         }
     }
 
-    if is_bn {
-        parts.join(", ")
-    } else {
-        parts.join(", ")
-    }
+    parts.join(", ")
 }
 
 pub struct ScreenReaderState {
@@ -189,6 +185,12 @@ pub struct ScreenReaderState {
 
 pub struct ScreenReaderService {
     pub state: Arc<Mutex<ScreenReaderState>>,
+}
+
+impl Default for ScreenReaderService {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ScreenReaderService {

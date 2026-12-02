@@ -288,7 +288,7 @@ fn fetch_sidecar_manifest(agent: &ureq::Agent, url: &str) -> Option<crate::Manif
             let manifest: crate::Manifest = serde_json::from_slice(&body).ok()?;
             Some(manifest)
         }
-        Err(ureq::Error::Status(code, _)) if code == 404 => None,
+        Err(ureq::Error::Status(404, _)) => None,
         Err(_) => None,
     }
 }

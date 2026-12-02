@@ -251,6 +251,7 @@ pub fn arc_points(
     v
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn arc(
     p: &mut FramePainter,
     cx: f32,
@@ -364,6 +365,147 @@ pub fn text_right(
 ) {
     let w = text_w(p, size, s, bold);
     text(p, right - w, y, size, s, color, bold);
+}
+
+/// Truncates `s` with a trailing `…` so its rendered width fits within `max_w`.
+pub fn fit_text(p: &FramePainter, s: &str, size: f32, bold: bool, max_w: i16) -> String {
+    if max_w <= 0 {
+        return String::new();
+    }
+    if text_w(p, size, s, bold) <= max_w {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().collect();
+    while !out.is_empty() {
+        out.pop();
+        let candidate = format!("{}…", out);
+        if text_w(p, size, &candidate, bold) <= max_w {
+            return candidate;
+        }
+    }
+    String::new()
+}
+
+/// Wraps `s` into `(line, start_char, end_char)` spans that fit inside `max_w`
+/// using the painter's glyph metrics, breaking overlong tokens by character so
+/// text never overflows a card.
+pub fn wrap_text_spans(
+    p: &FramePainter,
+    s: &str,
+    size: f32,
+    bold: bool,
+    max_w: i16,
+) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
+    let max_w = max_w.max(12);
+    let mut para_start = 0usize;
+
+    for raw_line in s.split('\n') {
+        let para_chars: Vec<char> = raw_line.chars().collect();
+        if para_chars.is_empty() {
+            out.push((String::new(), para_start, para_start));
+            para_start += 1;
+            continue;
+        }
+
+        // Tokenize into words separated by single spaces while preserving char offsets.
+        let mut cur_line = String::new();
+        let mut cur_start = para_start;
+        let mut cur_end = para_start;
+        let mut idx = 0usize;
+
+        while idx <= para_chars.len() {
+            let word_start = idx;
+            while idx < para_chars.len() && para_chars[idx] != ' ' {
+                idx += 1;
+            }
+            let word: String = para_chars[word_start..idx].iter().collect();
+            let abs_word_start = para_start + word_start;
+            let abs_word_end = para_start + idx;
+
+            if word.is_empty() {
+                if cur_line.is_empty() {
+                    cur_start = abs_word_start;
+                    cur_end = abs_word_end;
+                } else {
+                    let cand = format!("{} ", cur_line);
+                    if text_w(p, size, &cand, bold) <= max_w {
+                        cur_line = cand;
+                        cur_end = abs_word_end;
+                    } else {
+                        out.push((cur_line, cur_start, cur_end));
+                        cur_line = String::new();
+                        cur_start = abs_word_start;
+                        cur_end = abs_word_end;
+                    }
+                }
+            } else {
+                let cand = if cur_line.is_empty() {
+                    word.clone()
+                } else {
+                    format!("{} {}", cur_line, word)
+                };
+
+                if !cur_line.is_empty() && text_w(p, size, &cand, bold) <= max_w {
+                    cur_line = cand;
+                    cur_end = abs_word_end;
+                } else {
+                    if !cur_line.is_empty() {
+                        out.push((cur_line, cur_start, cur_end));
+                    }
+                    if text_w(p, size, &word, bold) <= max_w {
+                        cur_line = word;
+                        cur_start = abs_word_start;
+                        cur_end = abs_word_end;
+                    } else {
+                        // Break a single overlong token char-by-char.
+                        let wchars: Vec<char> = word.chars().collect();
+                        let mut chunk = String::new();
+                        let mut chunk_start = abs_word_start;
+                        for (ci, ch) in wchars.iter().enumerate() {
+                            let mut next = chunk.clone();
+                            next.push(*ch);
+                            if !chunk.is_empty() && text_w(p, size, &next, bold) > max_w {
+                                let chunk_end = abs_word_start + ci;
+                                out.push((chunk, chunk_start, chunk_end));
+                                chunk = ch.to_string();
+                                chunk_start = chunk_end;
+                            } else {
+                                chunk = next;
+                            }
+                        }
+                        cur_line = chunk;
+                        cur_start = chunk_start;
+                        cur_end = abs_word_end;
+                    }
+                }
+            }
+
+            if idx == para_chars.len() {
+                break;
+            }
+            // Advance past the ' ' separator.
+            idx += 1;
+        }
+
+        if !cur_line.is_empty() || out.last().map(|(_, _, e)| *e < para_start).unwrap_or(true) {
+            out.push((cur_line, cur_start, cur_end));
+        }
+        para_start += para_chars.len() + 1;
+    }
+
+    if out.is_empty() {
+        out.push((String::new(), 0, 0));
+    }
+    out
+}
+
+/// Wraps `s` into display lines fitting within `max_w`.
+pub fn wrap_text(p: &FramePainter, s: &str, size: f32, bold: bool, max_w: i16) -> Vec<String> {
+    wrap_text_spans(p, s, size, bold, max_w)
+        .into_iter()
+        .map(|(line, _, _)| line)
+        .collect()
 }
 
 // ─── Icon set (24x24 viewbox, stroke geometry) ──────────────────────────────
@@ -1060,7 +1202,7 @@ fn fill_poly(p: &mut FramePainter, v: &[(f32, f32)], color: u32) {
             }
         }
         xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        for pair in xs.chunks_exact(2) {
+        for pair in xs.as_chunks::<2>().0 {
             let x0 = pair[0];
             let x1 = pair[1];
             if x1 > x0 {
@@ -1200,6 +1342,7 @@ pub enum Trail<'a> {
 }
 
 /// One list row inside a card. Returns the row height consumed.
+#[allow(clippy::too_many_arguments)]
 pub fn row(
     p: &mut FramePainter,
     x: i16,
@@ -1393,6 +1536,7 @@ pub fn keypad_tight(p: &mut FramePainter, top: i16, keys: &[&str; 12], id_prefix
     keypad_ex(p, top, keys, id_prefix, 86, 52, 21, 12, 18.0);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn keypad_ex(
     p: &mut FramePainter,
     top: i16,
@@ -1743,7 +1887,7 @@ mod tests {
         for _ in 0..6 {
             emitter.tick();
         }
-        assert!(emitter.len() > 0);
+        assert!(!emitter.is_empty());
 
         // Finish out 40 total ticks and verify complete decay.
         for _ in 0..34 {

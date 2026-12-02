@@ -90,7 +90,7 @@ impl RenderBackend for SoftwareFramebufferBackend {
                     if (row_byte & (1 << (7 - col_idx))) != 0 {
                         for sy in 0..s {
                             for sx in 0..s {
-                                let px = cur_x + (col_idx as i32 * s + sx);
+                                let px = cur_x + (col_idx * s + sx);
                                 let py = y + (row_idx as i32 * s + sy);
                                 if px >= 0 && py >= 0 {
                                     self.draw_pixel(px as u32, py as u32, color_argb);
@@ -182,7 +182,7 @@ impl RenderBackend for AndroidSurfaceBackend {
                     if (row_byte & (1 << (7 - col_idx))) != 0 {
                         for sy in 0..s {
                             for sx in 0..s {
-                                let px = cur_x + (col_idx as i32 * s + sx);
+                                let px = cur_x + (col_idx * s + sx);
                                 let py = y + (row_idx as i32 * s + sy);
                                 if px >= 0 && py >= 0 {
                                     self.draw_pixel(px as u32, py as u32, color_argb);
