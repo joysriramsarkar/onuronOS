@@ -17,7 +17,7 @@ fn clear(p: &mut FramePainter) {
     p.fill_rect(0, 0, SW as u16, SH as u16, th.bg);
 }
 
-fn ime_switcher_pill(p: &mut FramePainter, state: &SimState, y: i16) {
+fn ime_switcher_pill(p: &mut FramePainter, state: &SimState, y: i16) -> i16 {
     let th = tp(p);
     let label = state.ime_lang_label();
     let active = state.sim_ime_lang > 0;
@@ -39,6 +39,44 @@ fn ime_switcher_pill(p: &mut FramePainter, state: &SimState, y: i16) {
     );
     text(p, x + 20, y + 7, 11.5, label, fg, true);
     p.register_button(x, y, w, h, "ime:cycle");
+    w as i16
+}
+
+fn kbd_toggle_pill(p: &mut FramePainter, state: &SimState, x: i16, y: i16) {
+    let th = tp(p);
+    let label = "কীবোর্ড";
+    let active = state.show_touch_kbd;
+    let tw = text_w(p, 11.5, label, true);
+    let w = (tw + 40).max(88) as u16;
+    let h = 28u16;
+    rr(p, x, y, w, h, 14, if active { th.accent } else { th.tile });
+    if !active {
+        rrb(p, x, y, w, h, 14, th.border);
+    }
+    let fg = if active { th.on_accent } else { th.text };
+    icon(
+        p,
+        "keyboard",
+        (x + 16) as f32,
+        (y + 14) as f32,
+        14.0,
+        if active { th.on_accent } else { th.accent },
+    );
+    text(p, x + 28, y + 7, 11.5, label, fg, true);
+    p.register_button(x, y, w, h, "kbd:toggle");
+}
+
+fn kbd_toggle_pill_w(p: &FramePainter) -> i16 {
+    let tw = text_w(p, 11.5, "কীবোর্ড", true);
+    (tw + 40).max(88)
+}
+
+fn compact_action_button(p: &mut FramePainter, x: i16, y: i16, w: u16, label: &str, id: &str) {
+    let th = tp(p);
+    let h = 38u16;
+    rr(p, x, y, w, h, 14, th.accent);
+    text_center(p, x + w as i16 / 2, y + 10, 13.5, label, th.on_accent, true);
+    p.register_button(x, y, w, h, id);
 }
 
 struct InputCardSpec<'a> {
@@ -319,7 +357,13 @@ pub fn render_app_messages(p: &mut FramePainter, state: &SimState) {
                 id: "sms:focus_body",
             },
         );
-        primary_button(p, 708, "পাঠান", "sms:send");
+        kbd_toggle_pill(p, state, MARGIN, body_y + 220);
+        if state.show_touch_kbd {
+            compact_action_button(p, SW - MARGIN - 124, body_y + 215, 124, "পাঠান", "sms:send");
+            render_touch_keyboard(p, state);
+        } else {
+            primary_button(p, 708, "পাঠান", "sms:send");
+        }
         return;
     }
 
@@ -361,7 +405,11 @@ pub fn render_app_messages(p: &mut FramePainter, state: &SimState) {
         text_center(p, SW / 2, 320, 13.0, "কোনো বার্তা নেই", th.dim, false);
     }
 
-    fab(p, "নতুন বার্তা", "sms:new");
+    if state.show_touch_kbd {
+        render_touch_keyboard(p, state);
+    } else {
+        fab(p, "নতুন বার্তা", "sms:new");
+    }
 }
 
 // ─── Files ──────────────────────────────────────────────────────────────────
@@ -433,11 +481,12 @@ pub fn render_app_notes(p: &mut FramePainter, state: &SimState) {
                 id: "note:focus_title",
             },
         );
+        let body_h = if state.show_touch_kbd { 298 } else { 340 };
         focus_multiline_card(
             p,
             MultilineCardSpec {
                 y: 160,
-                h: 340,
+                h: body_h,
                 value: &state.notes_edit_content,
                 placeholder: "নোট লিখুন…",
                 size: 13.0,
@@ -448,7 +497,14 @@ pub fn render_app_notes(p: &mut FramePainter, state: &SimState) {
                 id: "note:focus_body",
             },
         );
-        primary_button(p, 708, "সংরক্ষণ", "note:save");
+        if state.show_touch_kbd {
+            kbd_toggle_pill(p, state, MARGIN, 472);
+            compact_action_button(p, SW - MARGIN - 128, 468, 128, "সংরক্ষণ", "note:save");
+            render_touch_keyboard(p, state);
+        } else {
+            kbd_toggle_pill(p, state, MARGIN, 512);
+            primary_button(p, 708, "সংরক্ষণ", "note:save");
+        }
         return;
     }
 
@@ -510,7 +566,11 @@ pub fn render_app_notes(p: &mut FramePainter, state: &SimState) {
         text_center(p, SW / 2, 260, 13.0, "কোনো নোট নেই", th.dim, false);
     }
 
-    fab(p, "নতুন নোট", "note:new");
+    if state.show_touch_kbd {
+        render_touch_keyboard(p, state);
+    } else {
+        fab(p, "নতুন নোট", "note:new");
+    }
 }
 
 // ─── Calculator ─────────────────────────────────────────────────────────────
@@ -693,6 +753,11 @@ pub fn render_app_browser(p: &mut FramePainter, state: &SimState) {
     let th = tp(p);
     clear(p);
     screen_title(p, "ব্রাউজার", None);
+    if state.browser_is_editing_url {
+        let ime_w = ime_switcher_pill(p, state, 62);
+        let kbd_w = kbd_toggle_pill_w(p);
+        kbd_toggle_pill(p, state, SW - MARGIN - ime_w - 8 - kbd_w, 62);
+    }
 
     // Address / search field
     let show_caret = (state.term_cursor_ticks / 25).is_multiple_of(2);
@@ -754,22 +819,36 @@ pub fn render_app_browser(p: &mut FramePainter, state: &SimState) {
         // The native WebView2 surface is positioned by the host at
         // (8,152)-(382,700); this panel is what shows if no engine is available.
         let panel = th.tile;
-        rr(p, 8, 152, 374, 548, 10, panel);
-        rrb(p, 8, 152, 374, 548, 10, th.border);
+        let panel_h = if state.show_touch_kbd { 368 } else { 548 };
+        rr(p, 8, 152, 374, panel_h, 10, panel);
+        rrb(p, 8, 152, 374, panel_h, 10, th.border);
         let bt = fit_text(p, &state.browser_title, 15.0, true, 340);
         let bu = fit_text(p, &state.browser_url, 12.0, false, 340);
-        text_center(p, SW / 2, 300, 15.0, &bt, th.text, true);
-        text_center(p, SW / 2, 326, 12.0, &bu, th.med, false);
-        text_center(p, SW / 2, 356, 11.5, "পৃষ্ঠা রেন্ডার হচ্ছে…", th.dim, false);
+        let center_y = if state.show_touch_kbd { 248 } else { 300 };
+        text_center(p, SW / 2, center_y, 15.0, &bt, th.text, true);
+        text_center(p, SW / 2, center_y + 26, 12.0, &bu, th.med, false);
+        text_center(
+            p,
+            SW / 2,
+            center_y + 56,
+            11.5,
+            "পৃষ্ঠা রেন্ডার হচ্ছে…",
+            th.dim,
+            false,
+        );
 
-        // Toolbar: back, reload, bookmark
-        card(p, 16, 712, CARD_W, 20);
-        icon(p, "chevron_l", 52.0, 722.0, 15.0, th.text);
-        p.register_button(24, 706, 56, 36, "browser:close");
-        icon(p, "rotate", (SW / 2) as f32, 722.0, 16.0, th.text);
-        p.register_button(SW / 2 - 28, 706, 56, 36, "browser:reload");
-        icon(p, "bookmark", (SW - 52) as f32, 722.0, 16.0, th.text);
-        p.register_button(SW - 80, 706, 56, 36, "browser:save");
+        if state.show_touch_kbd {
+            render_touch_keyboard(p, state);
+        } else {
+            // Toolbar: back, reload, bookmark
+            card(p, 16, 712, CARD_W, 20);
+            icon(p, "chevron_l", 52.0, 722.0, 15.0, th.text);
+            p.register_button(24, 706, 56, 36, "browser:close");
+            icon(p, "rotate", (SW / 2) as f32, 722.0, 16.0, th.text);
+            p.register_button(SW / 2 - 28, 706, 56, 36, "browser:reload");
+            icon(p, "bookmark", (SW - 52) as f32, 722.0, 16.0, th.text);
+            p.register_button(SW - 80, 706, 56, 36, "browser:save");
+        }
         return;
     }
 
@@ -826,14 +905,18 @@ pub fn render_app_browser(p: &mut FramePainter, state: &SimState) {
         p.register_button(16, y, CARD_W, 72, &id);
     }
 
-    // Bottom toolbar
-    card(p, 16, 712, CARD_W, 20);
-    icon(p, "chevron_r", 52.0, 722.0, 15.0, th.text);
-    p.register_button(24, 706, 56, 36, "browser:start");
-    icon(p, "plus", (SW / 2) as f32, 722.0, 16.0, th.text);
-    p.register_button(SW / 2 - 28, 706, 56, 36, "browser:newtab");
-    icon(p, "bookmark", (SW - 52) as f32, 722.0, 16.0, th.text);
-    p.register_button(SW - 80, 706, 56, 36, "browser:save");
+    if state.show_touch_kbd {
+        render_touch_keyboard(p, state);
+    } else {
+        // Bottom toolbar
+        card(p, 16, 712, CARD_W, 20);
+        icon(p, "chevron_r", 52.0, 722.0, 15.0, th.text);
+        p.register_button(24, 706, 56, 36, "browser:start");
+        icon(p, "plus", (SW / 2) as f32, 722.0, 16.0, th.text);
+        p.register_button(SW / 2 - 28, 706, 56, 36, "browser:newtab");
+        icon(p, "bookmark", (SW - 52) as f32, 722.0, 16.0, th.text);
+        p.register_button(SW - 80, 706, 56, 36, "browser:save");
+    }
 }
 
 // ─── Camera ─────────────────────────────────────────────────────────────────
@@ -846,15 +929,7 @@ pub fn render_app_camera(p: &mut FramePainter, state: &SimState) {
     rrb(p, 16, 40, 358, 548, CARD_R, th.border);
     // The desktop shell has no sensor: say so instead of faking a scene.
     icon(p, "camera", (SW / 2) as f32, 286.0, 44.0, th.border);
-    text_center(
-        p,
-        SW / 2,
-        322,
-        12.0,
-        "ক্যামেরা · সিমুলেটেড",
-        th.dim,
-        false,
-    );
+    text_center(p, SW / 2, 322, 12.0, "ক্যামেরা · সিমুলেটেড", th.dim, false);
     rr(p, SW / 2 - 24, 548, 48, 26, 13, 0x0D1220);
     text_center(p, SW / 2, 555, 12.0, &state.camera_zoom, th.med, false);
 
@@ -924,18 +999,40 @@ pub fn render_app_softbus(p: &mut FramePainter, state: &SimState) {
         icon_tile(p, 32, y + 15, if i == 2 { "tv" } else { "triangle" });
         let pname_fit = fit_text(p, name, 14.0, true, SW - 108 - 82);
         text(p, 82, y + 12, 14.0, &pname_fit, th.text, true);
-        text(p, 82, y + 36, 11.0, "ক্লিপবোর্ড · অডিও · টাস্ক হ্যান্ডঅফ", th.dim, false);
+        text(
+            p,
+            82,
+            y + 36,
+            11.0,
+            "ক্লিপবোর্ড · অডিও · টাস্ক হ্যান্ডঅফ",
+            th.dim,
+            false,
+        );
         text_right(p, SW - 32, y + 25, 11.5, status, th.accent, true);
         let id = format!("softbus:peer{}", i);
         p.register_button(16, y, CARD_W, 70, &id);
     }
 
     let sw_y = 194 + list_h as i16 + 12;
-    switch_card(p, sw_y, "ক্লিপবোর্ড সিঙ্ক (SoftBus)", state.clipboard_sync, "tg:clipboard");
+    switch_card(
+        p,
+        sw_y,
+        "ক্লিপবোর্ড সিঙ্ক (SoftBus)",
+        state.clipboard_sync,
+        "tg:clipboard",
+    );
 
     // Quick task handoff button
     card_full(p, sw_y + 68, 54);
-    text_center(p, SW / 2, sw_y + 86, 13.5, "সক্রিয় টাস্ক ও মিউজিক হ্যান্ডঅফ", th.text, true);
+    text_center(
+        p,
+        SW / 2,
+        sw_y + 86,
+        13.5,
+        "সক্রিয় টাস্ক ও মিউজিক হ্যান্ডঅফ",
+        th.text,
+        true,
+    );
     p.register_button(16, sw_y + 68, CARD_W, 54, "softbus:handoff_music");
 
     fab(p, "ফাইল পাঠান", "softbus:send");
@@ -948,74 +1045,127 @@ pub fn render_app_services(p: &mut FramePainter, state: &SimState) {
     screen_title(p, "সেবা কেন্দ্র", Some("back"));
 
     // Card 1: UPI & Deep-Link Intent Router (NPCI Spec + RFC URIs)
-    card_full(p, 100, 168);
-    icon_tile(p, 32, 114, "shield");
-    text(p, 82, 113, 14.5, "UPI ও ইন্টেন্ট রাউটার", th.text, true);
-    text(p, 82, 134, 11.0, "NPCI upi://pay · geo: · tel: · onuron://", th.dim, false);
+    card_full(p, 98, 154);
+    icon_tile(p, 32, 110, "shield");
+    text(p, 82, 110, 14.5, "UPI ও ইন্টেন্ট রাউটার", th.text, true);
     text(
         p,
-        32,
-        162,
-        10.5,
-        &safe_truncate(&state.service_upi_uri, 46),
-        th.med,
+        82,
+        130,
+        11.0,
+        "NPCI upi://pay · geo: · tel: · onuron://",
+        th.dim,
         false,
     );
-    text(
+    let upi_fit = fit_text(p, &state.service_upi_uri, 10.5, false, CARD_W as i16 - 32);
+    let status_fit = fit_text(
         p,
-        32,
-        182,
+        &state.service_intent_status,
         11.0,
-        &safe_truncate(&state.service_intent_status, 48),
-        th.accent,
         true,
+        CARD_W as i16 - 32,
     );
+    text(p, 32, 158, 10.5, &upi_fit, th.med, false);
+    text(p, 32, 178, 11.0, &status_fit, th.accent, true);
 
     let psp_label = if state.service_psp_registered {
         "PSP হ্যান্ডলার: যুক্ত"
     } else {
         "PSP হ্যান্ডলার: নেই"
     };
-    let x1 = 28 + chip(p, 28, 224, "UPI যাচাই", false, "svc:upi_dispatch") + 8;
-    let x2 = x1 + chip(p, x1, 224, psp_label, state.service_psp_registered, "svc:toggle_psp") + 8;
-    let _ = chip(p, x2, 224, "নোট/Geo", false, "svc:geo_test");
+    let x1 = 28 + chip(p, 28, 208, "UPI যাচাই", false, "svc:upi_dispatch") + 8;
+    let x2 =
+        x1 + chip(
+            p,
+            x1,
+            208,
+            psp_label,
+            state.service_psp_registered,
+            "svc:toggle_psp",
+        ) + 8;
+    let _ = chip(p, x2, 208, "নোট/Geo", false, "svc:geo_test");
 
-    // Card 2: Emergency & Public Safety (112 India / 911 Global)
-    card_full(p, 280, 96);
-    icon_tile(p, 32, 294, "phone");
-    text(p, 82, 294, 14.5, "জরুরি সেবা (ভারত ও বিশ্ব)", th.text, true);
-    text(p, 82, 316, 11.0, "১১২ (ভারত ERSS) · ৯১১ (গ্লোবাল) · Sachet CAP", th.dim, false);
-    let ex1 = 28 + chip(p, 28, 336, "ডায়াল ১১২", false, "svc:emergency_112") + 8;
-    let _ = chip(p, ex1, 336, "ডায়াল ৯১১", false, "svc:emergency_911");
-
-    // Card 3: NavIC (IRNSS) & Multi-GNSS Telemetry
-    card_full(p, 388, 104);
-    icon_tile(p, 32, 404, "globe");
-    text(p, 82, 404, 14.5, "NavIC (IRNSS) ও GNSS", th.text, true);
-    text(p, 82, 426, 11.0, &safe_truncate(&state.navic_fix_summary, 42), th.med, false);
-    let _ = chip(p, 28, 450, "NMEA / NavIC ডিকোড পরীক্ষা", false, "svc:navic_probe");
-
-    // Card 4: Passkey (FIDO2 / Ed25519) & Indic IME Readiness
-    card_full(p, 504, 108);
-    icon_tile(p, 32, 520, "lock");
-    text(p, 82, 520, 14.5, "Passkey (Ed25519) ও বহুভাষা IME", th.text, true);
+    // Card 2: Emergency & Public Safety (112 India / 911 Global / Sachet CAP 1.2)
+    card_full(p, 262, 162);
+    icon_tile(p, 32, 274, "phone");
+    text(p, 82, 274, 14.5, "জরুরি সেবা (ভারত ও বিশ্ব)", th.text, true);
     text(
         p,
         82,
-        542,
+        294,
         11.0,
-        if state.passkey_enrolled {
-            "সক্রিয়: upi.npci.org.in Passkey · বাংলা+হিন্দি (Hindi) IME"
+        "১১২ (ভারত ERSS) · ৯১১ (গ্লোবাল) · Sachet CAP",
+        th.dim,
+        false,
+    );
+    let cap_fit = fit_text(p, &state.alert_cap_summary, 10.5, false, CARD_W as i16 - 32);
+    let cap_color = if state.alert_cap_summary.contains("CAP ১.২ (Ch") {
+        th.accent
+    } else {
+        th.med
+    };
+    text(p, 32, 318, 10.5, &cap_fit, cap_color, false);
+    let ex1 = 28 + chip(p, 28, 338, "ডায়াল ১১২", false, "svc:emergency_112") + 8;
+    let _ = chip(p, ex1, 338, "ডায়াল ৯১১", false, "svc:emergency_911");
+    let _ = chip(p, 28, 378, "Sachet CAP সতর্কতা যাচাই", false, "svc:cap_probe");
+
+    // Card 3: NavIC (IRNSS) & Multi-GNSS Telemetry
+    card_full(p, 434, 96);
+    icon_tile(p, 32, 446, "globe");
+    text(p, 82, 446, 14.5, "NavIC (IRNSS) ও GNSS", th.text, true);
+    let navic_fit = fit_text(p, &state.navic_fix_summary, 11.0, false, CARD_W as i16 - 84);
+    text(p, 82, 468, 11.0, &navic_fit, th.med, false);
+    let _ = chip(
+        p,
+        28,
+        490,
+        "NMEA / NavIC ডিকোড পরীক্ষা",
+        false,
+        "svc:navic_probe",
+    );
+
+    // Card 4: Passkey (FIDO2 / Ed25519) & Indic IME Readiness
+    card_full(p, 540, 142);
+    icon_tile(p, 32, 552, "lock");
+    text(
+        p,
+        82,
+        552,
+        14.5,
+        "Passkey (Ed25519) ও বহুভাষা IME",
+        th.text,
+        true,
+    );
+    let pk_status = if state.passkey_enrolled {
+        "সক্রিয়: upi.npci.org.in Passkey · বাংলা+হিন্দি IME"
+    } else {
+        "অবস্থা: Passkey নিবন্ধিত নয় · বাংলা+হিন্দি IME"
+    };
+    let pk_fit = fit_text(p, pk_status, 11.0, false, CARD_W as i16 - 84);
+    text(p, 82, 574, 11.0, &pk_fit, th.med, false);
+    let sig_text = if state.passkey_sig_preview.is_empty() {
+        "SHA-256 চ্যালেঞ্জ স্বাক্ষর: নিষ্ক্রিয় [SIMULATED]"
+    } else {
+        state.passkey_sig_preview.as_str()
+    };
+    let sig_fit = fit_text(p, sig_text, 10.5, false, CARD_W as i16 - 32);
+    text(
+        p,
+        32,
+        604,
+        10.5,
+        &sig_fit,
+        if state.passkey_sig_preview.is_empty() {
+            th.dim
         } else {
-            "অবস্থা: Passkey নিবন্ধিত নয় · বাংলা+হিন্দি (Hindi) IME"
+            th.accent
         },
-        th.med,
         false,
     );
     let _ = chip(
         p,
         28,
-        568,
+        632,
         if state.passkey_enrolled {
             "Passkey সক্রিয়"
         } else {
@@ -1274,6 +1424,7 @@ pub fn settings_subpage(id: &str) -> Option<Screen> {
 
 fn go_back(state: &mut SimState) {
     state.scroll_y = 0;
+    state.show_touch_kbd = false;
     match state.screen {
         Screen::AppMessages => {
             if state.sms_composing {
@@ -1534,6 +1685,7 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
             state.scroll_y = 0;
             state.search_query.clear();
             state.search_focused = false;
+            state.show_touch_kbd = false;
             state.screen = scr;
             if rest == "settings" {
                 state.screen = Screen::AppSettings;
@@ -1559,9 +1711,11 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
         state.screen = Screen::Home;
         state.scroll_y = 0;
         state.search_focused = false;
+        state.show_touch_kbd = false;
         return true;
     }
     if id == "gesture:recents" {
+        state.show_touch_kbd = false;
         state.screen = Screen::Recents;
         return true;
     }
@@ -1571,6 +1725,20 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
     }
     if id == "lock:pin_hint" {
         state.toast("আনলক করতে ৪ অঙ্কের পিন দিন");
+        return true;
+    }
+    if id == "lock:emergency" {
+        let erss = sim_emergency::classify_emergency_number("112");
+        state.dial_number = if erss.normalized_number.is_empty() {
+            "112".to_string()
+        } else {
+            erss.normalized_number
+        };
+        state.phone_tab = 0;
+        state.phone_saving_contact = false;
+        state.show_touch_kbd = false;
+        state.screen = Screen::AppPhone;
+        state.toast("জরুরি ১১২ বাইপাস মোড (লকস্ক্রিন) [SIMULATED]");
         return true;
     }
     if id == "search:focus" {
@@ -1811,14 +1979,48 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
         state.sms_focus_to = false;
         return true;
     }
-    if id == "ime:cycle" {
+    if id == "ime:cycle" || id == "kbd:ime" {
         state.apply_ime_commit();
         state.sim_ime_lang = (state.sim_ime_lang + 1) % 3;
         state.toast(&format!("কীবোর্ড: {}", state.ime_lang_label()));
         return true;
     }
+    if id == "kbd:toggle" {
+        state.show_touch_kbd = !state.show_touch_kbd;
+        return true;
+    }
+    if id == "kbd:hide" {
+        state.show_touch_kbd = false;
+        return true;
+    }
+    if id == "kbd:sym" {
+        state.kbd_symbols = !state.kbd_symbols;
+        return true;
+    }
+    if id == "kbd:bksp" {
+        state.backspace_active_input();
+        return true;
+    }
+    if id == "kbd:enter" {
+        state.enter_active_input();
+        return true;
+    }
+    if id == "kbd:space" {
+        if state.sim_ime_lang > 0 {
+            state.apply_ime_commit();
+        }
+        state.insert_active_char(' ');
+        return true;
+    }
+    if let Some(rest) = id.strip_prefix("kbd:ch:") {
+        for ch in rest.chars() {
+            state.insert_active_char(ch);
+        }
+        return true;
+    }
     if id == "sms:send" {
         if !state.sms_input_to.trim().is_empty() && !state.sms_input_body.trim().is_empty() {
+            state.apply_ime_commit();
             state.sms_threads.insert(
                 0,
                 (
@@ -1831,6 +2033,7 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
             state.sms_composing = false;
             state.sms_input_to.clear();
             state.sms_input_body.clear();
+            state.show_touch_kbd = false;
         }
         return true;
     }
@@ -1929,9 +2132,11 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
     }
     if id == "note:cancel" {
         state.notes_editing = false;
+        state.show_touch_kbd = false;
         return true;
     }
     if id == "note:save" {
+        state.apply_ime_commit();
         let title = if state.notes_edit_title.trim().is_empty() {
             "শিরোনামহীন নোট".to_string()
         } else {
@@ -1948,6 +2153,7 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
         }
         state.save_notes_to_disk();
         state.notes_editing = false;
+        state.show_touch_kbd = false;
         state.toast("নোট সংরক্ষিত");
         return true;
     }
@@ -1991,6 +2197,7 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
     if id == "browser:close" || id == "browser:start" {
         state.browser_page_open = false;
         state.browser_is_editing_url = false;
+        state.show_touch_kbd = false;
         return true;
     }
     if id == "browser:reload" {
@@ -2046,6 +2253,8 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
         return true;
     }
     if id == "browser:back" {
+        state.browser_is_editing_url = false;
+        state.show_touch_kbd = false;
         state.screen = Screen::Home;
         return true;
     }
@@ -2094,7 +2303,10 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
             target_device_id: target.clone(),
             app_id: "music".into(),
             capability: nilbus_client::SoftBusCapability::TaskHandoff,
-            state_json: format!(r#"{{"playing":{},"track":{}}}"#, state.music_playing, state.music_track_idx),
+            state_json: format!(
+                r#"{{"playing":{},"track":{}}}"#,
+                state.music_playing, state.music_track_idx
+            ),
         };
         match nilbus_client::SoftBusClient::send_handoff_envelope(&env) {
             Ok(ack) => {
@@ -2160,8 +2372,7 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
             }
             Ok(nilrt::IntentDispatchResult::NoHandler { intent, .. }) => {
                 let pa = intent.upi.as_ref().map(|u| u.pa.as_str()).unwrap_or("");
-                state.service_intent_status =
-                    format!("যাচাইকৃত ({}) · কোনো PSP অ্যাপ ইনস্টল নেই", pa);
+                state.service_intent_status = format!("যাচাইকৃত ({}) · কোনো PSP অ্যাপ ইনস্টল নেই", pa);
                 state.toast("কোনো UPI PSP অ্যাপ যুক্ত নেই");
             }
             Err(e) => {
@@ -2182,10 +2393,70 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
         return true;
     }
     if id == "svc:emergency_112" || id == "svc:emergency_911" {
-        let num = if id == "svc:emergency_112" { "112" } else { "911" };
-        state.dial_number = num.to_string();
+        let num = if id == "svc:emergency_112" {
+            "112"
+        } else {
+            "911"
+        };
+        let cls = sim_emergency::classify_emergency_number(num);
+        state.dial_number = if cls.normalized_number.is_empty() {
+            num.to_string()
+        } else {
+            cls.normalized_number
+        };
+        state.phone_tab = 0;
+        state.phone_saving_contact = false;
+        state.show_touch_kbd = false;
         state.screen = Screen::AppPhone;
-        state.toast(&format!("জরুরি নম্বর {} প্রস্তুত", num));
+        state.toast(&format!("জরুরি নম্বর {} প্রস্তুত [SIMULATED]", num));
+        return true;
+    }
+    if id == "svc:cap_probe" {
+        const SAMPLE_CAP_XML: &str = r#"<alert xmlns="urn:oasis:names:tc:emergency:cap:1.2">
+  <identifier>NDMA-SACHET-WB-2026-4370</identifier>
+  <sender>ndma@sachet.gov.in</sender>
+  <sent>2026-12-04T12:00:00+05:30</sent>
+  <status>Actual</status>
+  <msgType>Alert</msgType>
+  <scope>Public</scope>
+  <info>
+    <language>en-IN</language>
+    <category>Met</category>
+    <event>Cyclone Advisory</event>
+    <urgency>Immediate</urgency>
+    <severity>Extreme</severity>
+    <certainty>Observed</certainty>
+    <parameter><valueName>CBS_CHANNEL</valueName><value>4370</value></parameter>
+    <area><areaDesc>Kolkata WB</areaDesc></area>
+  </info>
+</alert>"#;
+        match sim_cbs::parse_cap_alert(SAMPLE_CAP_XML) {
+            Ok(alert) => {
+                let channel = alert.resolved_cbs_channel();
+                let prio = sim_cbs::compute_alert_priority(&alert, channel);
+                let event = alert
+                    .primary_info()
+                    .map(|i| i.event.as_str())
+                    .unwrap_or("Sachet Alert");
+                let area = alert
+                    .area_descriptions()
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| "India".into());
+                state.alert_cap_summary = format!(
+                    "CAP ১.২ (Ch {}): {} · {} [{:?}] [SIMULATED]",
+                    bn(channel),
+                    event,
+                    area,
+                    prio
+                );
+                state.toast("Sachet CAP ১.২ সতর্কতা যাচাই সম্পন্ন [SIMULATED]");
+            }
+            Err(e) => {
+                state.alert_cap_summary = format!("Sachet CAP ত্রুটি: {} [SIMULATED]", e);
+                state.toast("Sachet CAP পার্সিং ব্যর্থ [SIMULATED]");
+            }
+        }
         return true;
     }
     if id == "svc:navic_probe" {
@@ -2206,11 +2477,22 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
     }
     if id == "svc:passkey_enroll" {
         state.passkey_enrolled = !state.passkey_enrolled;
-        state.toast(if state.passkey_enrolled {
-            "Ed25519 Passkey সক্রিয় (upi.npci.org.in)"
+        if state.passkey_enrolled {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(b"onuronos-fido2-ed25519:upi.npci.org.in:challenge-2026");
+            let digest = h.finalize();
+            let hex: String = digest
+                .iter()
+                .take(8)
+                .map(|b| format!("{:02x}", b))
+                .collect();
+            state.passkey_sig_preview = format!("SHA-256 চ্যালেঞ্জ যাচাই: {} [SIMULATED]", hex);
+            state.toast("Ed25519 Passkey সক্রিয় (upi.npci.org.in) [SIMULATED]");
         } else {
-            "Passkey নিষ্ক্রিয়"
-        });
+            state.passkey_sig_preview.clear();
+            state.toast("Passkey নিষ্ক্রিয়");
+        }
         return true;
     }
     if let Some(rest) = id.strip_prefix("nilpkg:filter") {
@@ -2511,7 +2793,8 @@ mod tests {
         // Paint compose view and verify all expected controls are registered.
         let mut buf = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
         let ids: Vec<String> = {
-            let mut p = FramePainter::new(&mut buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, Palette::Dark);
+            let mut p =
+                FramePainter::new(&mut buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, Palette::Dark);
             render_app_messages(&mut p, &st);
             p.buttons.iter().map(|b| b.id.clone()).collect()
         };
@@ -2562,7 +2845,13 @@ mod tests {
         st.notes_editing = true;
         st.notes_editing_title = true;
         let note_ids: Vec<String> = {
-            let mut p = FramePainter::new(&mut buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, Palette::Light);
+            let mut p = FramePainter::new(
+                &mut buf,
+                SCREEN_WIDTH,
+                SCREEN_HEIGHT,
+                &fonts,
+                Palette::Light,
+            );
             render_app_notes(&mut p, &st);
             p.buttons.iter().map(|b| b.id.clone()).collect()
         };
@@ -2573,7 +2862,10 @@ mod tests {
             "note:focus_body",
             "note:save",
         ] {
-            assert!(note_ids.iter().any(|id| id == expected), "missing {expected}");
+            assert!(
+                note_ids.iter().any(|id| id == expected),
+                "missing {expected}"
+            );
         }
         assert!(handle_action(&mut st, "note:focus_body"));
         assert!(!st.notes_editing_title);
@@ -2590,18 +2882,28 @@ mod tests {
         let mut st = SimState::new();
         st.screen = Screen::AppBrowser;
         st.browser_page_open = true;
-        st.browser_url = "https://example.org/very/long/path/that/must/not/collide/with/close".into();
+        st.browser_url =
+            "https://example.org/very/long/path/that/must/not/collide/with/close".into();
         st.browser_title = "Example Page".into();
         st.browser_is_editing_url = true;
         st.browser_url_input = st.browser_url.clone();
 
         let mut buf = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
         let ids: Vec<(String, i16, u16)> = {
-            let mut p = FramePainter::new(&mut buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, Palette::Light);
+            let mut p = FramePainter::new(
+                &mut buf,
+                SCREEN_WIDTH,
+                SCREEN_HEIGHT,
+                &fonts,
+                Palette::Light,
+            );
             render_app_browser(&mut p, &st);
             p.buttons.iter().map(|b| (b.id.clone(), b.x, b.w)).collect()
         };
-        let omni = ids.iter().find(|(id, _, _)| id == "browser:omni").expect("browser:omni missing");
+        let omni = ids
+            .iter()
+            .find(|(id, _, _)| id == "browser:omni")
+            .expect("browser:omni missing");
         assert_eq!((omni.1, omni.2), (16, CARD_W - 44));
         assert!(ids.iter().any(|(id, _, _)| id == "browser:close"));
 
@@ -2634,5 +2936,149 @@ mod tests {
                 line
             );
         }
+    }
+
+    #[test]
+    fn touch_keyboard_renders_and_handles_all_keys_and_resets_on_exit() {
+        let fonts = FontEngine::load();
+        let mut st = SimState::new();
+        st.screen = Screen::AppNotes;
+        st.notes_editing = true;
+        st.notes_editing_title = false;
+        st.notes_edit_content.clear();
+        st.notes_cursor_pos = 0;
+
+        assert!(!st.show_touch_kbd);
+        assert!(handle_action(&mut st, "kbd:toggle"));
+        assert!(st.show_touch_kbd);
+
+        let mut buf = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        let kbd_ids: Vec<String> = {
+            let mut p =
+                FramePainter::new(&mut buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, Palette::Dark);
+            render_app_notes(&mut p, &st);
+            p.buttons.iter().map(|b| b.id.clone()).collect()
+        };
+        for expected in [
+            "kbd:toggle",
+            "kbd:sym",
+            "ime:cycle",
+            "kbd:space",
+            "kbd:enter",
+            "kbd:hide",
+            "kbd:bksp",
+            "kbd:ch:a",
+        ] {
+            assert!(
+                kbd_ids.iter().any(|id| id == expected),
+                "missing {expected}"
+            );
+        }
+        // Every rendered control must be handled without modifying exit flow before checking
+        for id in &kbd_ids {
+            if id == "note:cancel" || id == "note:save" || id == "kbd:hide" || id == "kbd:toggle" {
+                continue;
+            }
+            assert!(
+                handle_action(&mut st, id),
+                "unhandled keyboard/note id {id}"
+            );
+        }
+
+        // Toggle symbol layout and verify symbol keys render & work
+        st.kbd_symbols = false;
+        assert!(handle_action(&mut st, "kbd:sym"));
+        assert!(st.kbd_symbols);
+        let sym_ids: Vec<String> = {
+            let mut p = FramePainter::new(
+                &mut buf,
+                SCREEN_WIDTH,
+                SCREEN_HEIGHT,
+                &fonts,
+                Palette::Light,
+            );
+            render_touch_keyboard(&mut p, &st);
+            p.buttons.iter().map(|b| b.id.clone()).collect()
+        };
+        assert!(sym_ids.iter().any(|id| id == "kbd:ch:@"));
+        assert!(sym_ids.iter().any(|id| id == "kbd:ch:/"));
+
+        // IME commit via kbd:space in Bengali mode
+        st.notes_edit_content.clear();
+        st.notes_cursor_pos = 0;
+        st.sim_ime_lang = 1;
+        for ch in ["k", "o", "l", "k", "a", "t", "a"] {
+            assert!(handle_action(&mut st, &format!("kbd:ch:{ch}")));
+        }
+        assert!(handle_action(&mut st, "kbd:space"));
+        assert_eq!(st.notes_edit_content, "কলকাতা ");
+
+        // Leaving edit mode hides touch keyboard
+        assert!(handle_action(&mut st, "note:cancel"));
+        assert!(!st.show_touch_kbd);
+        assert!(!st.notes_editing);
+
+        st.show_touch_kbd = true;
+        assert!(handle_action(&mut st, "gesture:home"));
+        assert!(!st.show_touch_kbd);
+    }
+
+    #[test]
+    fn lockscreen_emergency_112_bypass_and_services_cap_passkey() {
+        let fonts = FontEngine::load();
+        let mut st = SimState::new();
+        st.screen = Screen::Lockscreen;
+
+        let mut buf = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        let lock_ids: Vec<String> = {
+            let mut p =
+                FramePainter::new(&mut buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, Palette::Dark);
+            screens::render_lockscreen(&mut p, &st);
+            p.buttons.iter().map(|b| b.id.clone()).collect()
+        };
+        assert!(lock_ids.iter().any(|id| id == "lock:emergency"));
+        assert!(lock_ids.iter().any(|id| id == "lock:pin_hint"));
+
+        // Notification tap on lockscreen still refuses unlock
+        assert!(handle_action(&mut st, "lock:notif_hint"));
+        assert_eq!(st.screen, Screen::Lockscreen);
+
+        // Emergency 112 pill switches directly to dialer with "112" and tab 0
+        st.phone_tab = 2;
+        assert!(handle_action(&mut st, "lock:emergency"));
+        assert_eq!(st.screen, Screen::AppPhone);
+        assert_eq!(st.dial_number, "112");
+        assert_eq!(st.phone_tab, 0);
+        assert!(st.toast_msg.contains("[SIMULATED]"));
+
+        // Services Hub CAP 1.2 probe & SHA-256 Passkey preview
+        st.screen = Screen::AppServices;
+        let svc_ids: Vec<String> = {
+            let mut p = FramePainter::new(
+                &mut buf,
+                SCREEN_WIDTH,
+                SCREEN_HEIGHT,
+                &fonts,
+                Palette::Light,
+            );
+            render_app_services(&mut p, &st);
+            p.buttons.iter().map(|b| b.id.clone()).collect()
+        };
+        assert!(svc_ids.iter().any(|id| id == "svc:cap_probe"));
+        assert!(svc_ids.iter().any(|id| id == "svc:passkey_enroll"));
+
+        assert!(handle_action(&mut st, "svc:cap_probe"));
+        assert!(st.alert_cap_summary.contains("CAP ১.২"));
+        assert!(st.alert_cap_summary.contains("Cyclone Advisory"));
+        assert!(st.alert_cap_summary.contains("[SIMULATED]"));
+
+        assert!(!st.passkey_enrolled);
+        assert!(handle_action(&mut st, "svc:passkey_enroll"));
+        assert!(st.passkey_enrolled);
+        assert!(st.passkey_sig_preview.contains("SHA-256"));
+        assert!(st.passkey_sig_preview.contains("[SIMULATED]"));
+        assert!(handle_action(&mut st, "svc:passkey_enroll"));
+        assert!(!st.passkey_enrolled);
+        assert!(st.passkey_sig_preview.is_empty());
     }
 }

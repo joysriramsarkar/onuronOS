@@ -8,6 +8,12 @@ mod nilbrowser;
 #[path = "../../services/nilimed/src/engine.rs"]
 mod nilimed_engine;
 mod screens;
+#[allow(dead_code)]
+#[path = "../../services/telephonyd/src/cell_broadcast.rs"]
+mod sim_cbs;
+#[allow(dead_code)]
+#[path = "../../services/telephonyd/src/emergency.rs"]
+mod sim_emergency;
 mod ui;
 
 #[cfg(target_os = "windows")]
@@ -40,8 +46,6 @@ use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOption
 // ─── Smartphone Dimensions (Medium Phone: 390x796) ──────────────────────────
 const SCREEN_WIDTH: usize = 390;
 const SCREEN_HEIGHT: usize = 796;
-const HOME_SCREEN_RAW: &[u8] = include_bytes!("../assets/home_screen.bin");
-const WALLPAPER_RAW: &[u8] = include_bytes!("../assets/wallpaper.bin");
 
 // ─── Color Palette (Figma 3D Fluid Purple Glass Theme) ─────────────────────────
 const COLOR_BG: u32 = 0xF4F6FA; // Gallery light background
@@ -1076,141 +1080,6 @@ impl<'a> FramePainter<'a> {
             id: id.to_string(),
         });
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_button(
-        &mut self,
-        x: i16,
-        y: i16,
-        w: u16,
-        h: u16,
-        label: &str,
-        bg: u32,
-        fg: u32,
-        id: &str,
-    ) {
-        // Draw a subtle inner highlight (top edge) for depth
-        self.fill_rounded_rect(x, y, w, h, 8, bg);
-        // Lighter top border for glassy sheen
-        let border_col = blend_pixel(bg, 0xFFFFFF, 28);
-        self.fill_rect(x + 1, y, w - 2, 1, border_col);
-        self.draw_rect_outline(x, y, w, h, blend_pixel(COLOR_BORDER, fg, 30));
-
-        let font_size = if h < 28 {
-            12.0
-        } else if h < 36 {
-            13.5
-        } else {
-            14.5
-        };
-        let tw = self.text_width(font_size, label, false);
-        let text_x = x + ((w as i16 - tw) / 2).max(3);
-        let text_y = y + ((h as i16 - font_size as i16) / 2).max(2);
-
-        self.draw_text_smooth(text_x, text_y, font_size, label, fg, false);
-        self.register_button(x, y, w, h, id);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_app_icon(
-        &mut self,
-        x: i16,
-        y: i16,
-        symbol: &str,
-        label: &str,
-        icon_bg: u32,
-        symbol_color: u32,
-        id: &str,
-    ) {
-        let icon_size: i16 = 46;
-        let r = 12;
-
-        // Outer glow/shadow (softer)
-        let glow = blend_pixel(COLOR_BG, icon_bg, 28);
-        self.fill_rounded_rect(
-            x + 7,
-            y - 1,
-            (icon_size + 2) as u16,
-            (icon_size + 2) as u16,
-            r + 1,
-            glow,
-        );
-
-        // Icon body
-        self.fill_rounded_rect(x + 8, y, icon_size as u16, icon_size as u16, r, icon_bg);
-
-        // Glassy sheen (thin top highlight)
-        let sheen = blend_pixel(icon_bg, 0xFFFFFF, 32);
-        self.fill_rounded_rect(x + 10, y + 2, (icon_size - 4) as u16, 12, r - 2, sheen);
-
-        // Symbol centered
-        let sym_size = 18.0;
-        let sw = self.text_width(sym_size, symbol, false);
-        let sym_x = (x + 8) + ((icon_size - sw) / 2);
-        let sym_y = y + ((icon_size - sym_size as i16) / 2) + 1;
-        self.draw_text_smooth(sym_x, sym_y, sym_size, symbol, symbol_color, false);
-
-        // Label below icon (smaller, tighter)
-        let lbl_size = 10.5;
-        let lw = self.text_width(lbl_size, label, false);
-        let cell_w = 62i16;
-        let lbl_x = x + ((cell_w - lw) / 2).max(0);
-        let lbl_y = y + icon_size + 5;
-        self.draw_text_smooth(lbl_x, lbl_y, lbl_size, label, COLOR_TEXT_HIGH, false);
-
-        self.register_button(x, y, 62, (icon_size + 22) as u16, id);
-    }
-
-    fn draw_pill_badge(&mut self, x: i16, y: i16, text: &str, bg: u32, fg: u32) {
-        let tw = self.text_width(11.0, text, false);
-        let pw = (tw + 14).max(24) as u16;
-        self.fill_rounded_rect(x, y, pw, 18, 9, bg);
-        self.draw_text_smooth(x + 7, y + 3, 11.0, text, fg, false);
-    }
-}
-
-// ─── Word Wrapping Helper ─────────────────────────────────────────────────────
-fn wrap_text_to_lines(
-    painter: &FramePainter,
-    text: &str,
-    max_width: i16,
-    font_size: f32,
-) -> Vec<String> {
-    let mut wrapped = Vec::new();
-    for raw_line in text.split('\n') {
-        if raw_line.is_empty() {
-            wrapped.push(String::new());
-            continue;
-        }
-
-        let words: Vec<&str> = raw_line.split(' ').collect();
-        let mut cur_line = String::new();
-
-        for word in words {
-            let test_line = if cur_line.is_empty() {
-                word.to_string()
-            } else {
-                format!("{} {}", cur_line, word)
-            };
-
-            if painter.text_width(font_size, &test_line, false) > max_width {
-                if !cur_line.is_empty() {
-                    wrapped.push(cur_line);
-                    cur_line = word.to_string();
-                } else {
-                    wrapped.push(test_line);
-                    cur_line.clear();
-                }
-            } else {
-                cur_line = test_line;
-            }
-        }
-
-        if !cur_line.is_empty() {
-            wrapped.push(cur_line);
-        }
-    }
-    wrapped
 }
 
 fn safe_truncate(s: &str, max_chars: usize) -> String {
@@ -1613,6 +1482,10 @@ struct SimState {
     pub(crate) particles: ui::ParticleEmitter,
     /// Active live IME language (`0 = EN`, `1 = বাংলা (ফোনেটিক)`, `2 = হিন্দি`).
     pub(crate) sim_ime_lang: u8,
+    pub(crate) show_touch_kbd: bool,
+    pub(crate) kbd_symbols: bool,
+    pub(crate) alert_cap_summary: String,
+    pub(crate) passkey_sig_preview: String,
 }
 
 impl SimState {
@@ -2374,6 +2247,10 @@ impl SimState {
             locale_code: "bn-IN".into(),
             particles: ui::ParticleEmitter::new(),
             sim_ime_lang: 0,
+            show_touch_kbd: false,
+            kbd_symbols: false,
+            alert_cap_summary: "Sachet CAP ১.২: কোনো সক্রিয় সতর্কতা নেই [SIMULATED]".into(),
+            passkey_sig_preview: String::new(),
         }
     }
 
@@ -3668,8 +3545,13 @@ impl SimState {
             Screen::AppNilPkg if self.search_focused => {
                 transliterate_before_cursor(&mut self.search_query, None);
             }
-            Screen::AppAndroid if self.android_running_app.is_none() && self.android_search_focused => {
+            Screen::AppAndroid
+                if self.android_running_app.is_none() && self.android_search_focused =>
+            {
                 transliterate_before_cursor(&mut self.android_search_query, None);
+            }
+            Screen::AppPhone if self.phone_saving_contact => {
+                transliterate_before_cursor(&mut self.phone_contact_name_input, None);
             }
             _ => {}
         }
@@ -3750,6 +3632,286 @@ impl SimState {
             self.browser_cursor_pos = self.browser_cursor_pos.saturating_sub(1);
         }
         self.browser_is_editing_url = true;
+    }
+
+    /// Routes one character from either the physical keyboard or the virtual
+    /// touch keyboard into whichever input field is currently active.
+    pub(crate) fn insert_active_char(&mut self, ch: char) {
+        if ch == '\n' || ch == '\r' {
+            self.enter_active_input();
+            return;
+        }
+        match self.screen {
+            Screen::AppTerminal => {
+                self.term_insert_char(ch);
+            }
+            Screen::AppBrowser => {
+                self.browser_url_insert_char(ch);
+            }
+            Screen::NanoEditor => {
+                self.nano_insert_char(ch);
+            }
+            Screen::AppNotes => {
+                if self.notes_editing {
+                    self.note_insert_char(ch);
+                } else if self.search_focused {
+                    if ch == ' ' {
+                        self.apply_ime_commit();
+                    }
+                    self.search_query.push(ch);
+                }
+            }
+            Screen::AppMessages => {
+                if self.sms_composing {
+                    self.sms_insert_char(ch);
+                } else if self.search_focused {
+                    if ch == ' ' {
+                        self.apply_ime_commit();
+                    }
+                    self.search_query.push(ch);
+                }
+            }
+            Screen::AppNilPkg => {
+                if self.search_focused {
+                    if ch == ' ' {
+                        self.apply_ime_commit();
+                    }
+                    self.search_query.push(ch);
+                }
+            }
+            Screen::AppCalculator => {
+                if ch.is_ascii_digit()
+                    || ch == '+'
+                    || ch == '-'
+                    || ch == '*'
+                    || ch == '/'
+                    || ch == '×'
+                    || ch == '÷'
+                    || ch == '.'
+                    || ch == '%'
+                    || ch == '('
+                    || ch == ')'
+                    || ('০'..='৯').contains(&ch)
+                {
+                    let digit_str = match ch {
+                        '*' => "×".to_string(),
+                        '/' => "÷".to_string(),
+                        other => other.to_string(),
+                    };
+                    self.exec_calc_press(&digit_str);
+                }
+            }
+            Screen::Lockscreen => {
+                if self.lock_mode == 1 {
+                    self.password_input.push(ch);
+                    self.lock_error = false;
+                } else if (ch.is_ascii_digit() || ('০'..='৯').contains(&ch))
+                    && self.pin_input.len() < 4
+                {
+                    let digit_char = match ch {
+                        '০' => '0',
+                        '১' => '1',
+                        '২' => '2',
+                        '৩' => '3',
+                        '৪' => '4',
+                        '৫' => '5',
+                        '৬' => '6',
+                        '৭' => '7',
+                        '৮' => '8',
+                        '৯' => '9',
+                        _ => ch,
+                    };
+                    self.pin_input.push(digit_char);
+                    if self.pin_input.len() == 4 {
+                        if self.pin_input == self.pin {
+                            self.screen = Screen::Home;
+                            self.pin_input.clear();
+                            self.lock_error = false;
+                            self.show_touch_kbd = false;
+                        } else {
+                            self.lock_error = true;
+                        }
+                    }
+                }
+            }
+            Screen::AppPhone => {
+                if self.phone_saving_contact {
+                    if ch == ' ' {
+                        self.apply_ime_commit();
+                    }
+                    self.phone_contact_name_input.push(ch);
+                } else if ch.is_ascii_digit()
+                    || ch == '*'
+                    || ch == '#'
+                    || ch == '+'
+                    || ('০'..='৯').contains(&ch)
+                {
+                    self.dial_number.push(ch);
+                    self.phone_toast.clear();
+                }
+            }
+            Screen::AppAndroid
+                if self.android_running_app.is_none() && self.android_search_focused =>
+            {
+                if ch == ' ' {
+                    self.apply_ime_commit();
+                }
+                self.android_search_query.push(ch);
+            }
+            _ => {}
+        }
+    }
+
+    /// Routes backspace from either the physical keyboard or the virtual touch
+    /// keyboard into whichever input field is currently active.
+    pub(crate) fn backspace_active_input(&mut self) {
+        match self.screen {
+            Screen::AppBrowser => self.browser_url_backspace(),
+            Screen::NanoEditor => self.nano_backspace(),
+            Screen::AppTerminal => self.term_backspace(),
+            Screen::AppNotes => {
+                if self.notes_editing {
+                    self.note_backspace();
+                } else if self.search_focused {
+                    self.search_query.pop();
+                }
+            }
+            Screen::AppMessages => {
+                if self.sms_composing {
+                    self.sms_backspace();
+                } else if self.search_focused {
+                    self.search_query.pop();
+                }
+            }
+            Screen::AppCalculator => {
+                if self.calc_expr.chars().count() > 1 {
+                    self.calc_expr.pop();
+                } else {
+                    self.calc_expr = "০".into();
+                }
+            }
+            Screen::Lockscreen => {
+                if self.lock_mode == 1 {
+                    self.password_input.pop();
+                } else if self.lock_mode == 2 {
+                    self.pattern_input.pop();
+                } else {
+                    self.pin_input.pop();
+                }
+                self.lock_error = false;
+            }
+            Screen::AppAndroid => {
+                if self.android_running_app.is_none() && self.android_search_focused {
+                    self.android_search_query.pop();
+                }
+            }
+            Screen::AppNilPkg => {
+                if self.search_focused {
+                    self.search_query.pop();
+                }
+            }
+            Screen::AppPhone => {
+                if self.phone_saving_contact {
+                    self.phone_contact_name_input.pop();
+                } else {
+                    self.dial_number.pop();
+                }
+            }
+            Screen::Oobe(2) => {
+                self.oobe_pin.pop();
+            }
+            _ => {}
+        }
+    }
+
+    /// Routes Enter / Return from either the physical keyboard or the virtual
+    /// touch keyboard, committing any pending Indic IME word before acting.
+    pub(crate) fn enter_active_input(&mut self) {
+        match self.screen {
+            Screen::AppBrowser => {
+                let query = self.browser_url_input.clone();
+                if !query.trim().is_empty() {
+                    self.browser_fetch_live(&query);
+                    self.browser_is_editing_url = false;
+                    self.browser_page_open = true;
+                    if self.browser_active_tab < self.browser_tabs.len() {
+                        self.browser_tabs[self.browser_active_tab].url = self.browser_url.clone();
+                        self.browser_tabs[self.browser_active_tab].title =
+                            self.browser_title.clone();
+                    }
+                    self.browser_pending_nav = Some(self.browser_url.clone());
+                } else {
+                    self.browser_is_editing_url = false;
+                }
+                self.show_touch_kbd = false;
+            }
+            Screen::NanoEditor => self.nano_enter(),
+            Screen::AppTerminal => {
+                let cmd = std::mem::take(&mut self.term_input);
+                self.term_cursor_pos = 0;
+                self.exec_term_command(&cmd);
+            }
+            Screen::AppNotes => {
+                if self.notes_editing {
+                    if self.notes_editing_title {
+                        self.apply_ime_commit();
+                        self.notes_editing_title = false;
+                    } else {
+                        self.note_insert_char('\n');
+                    }
+                } else if self.search_focused {
+                    self.apply_ime_commit();
+                    self.search_focused = false;
+                    self.show_touch_kbd = false;
+                }
+            }
+            Screen::AppMessages => {
+                if self.sms_composing {
+                    self.apply_ime_commit();
+                } else if self.search_focused {
+                    self.apply_ime_commit();
+                    self.search_focused = false;
+                    self.show_touch_kbd = false;
+                }
+            }
+            Screen::AppCalculator => self.exec_calc_press("="),
+            Screen::Lockscreen => {
+                let ok = if self.lock_mode == 1 {
+                    self.password_input == self.password
+                } else if self.lock_mode == 2 {
+                    self.pattern_input == self.pattern_secret
+                } else {
+                    self.pin_input == self.pin
+                };
+                if ok {
+                    self.screen = Screen::Home;
+                    self.pin_input.clear();
+                    self.password_input.clear();
+                    self.pattern_input.clear();
+                    self.lock_error = false;
+                    self.show_touch_kbd = false;
+                } else {
+                    self.lock_error = true;
+                }
+            }
+            Screen::AppAndroid => {
+                self.apply_ime_commit();
+                self.android_search_focused = false;
+                self.show_touch_kbd = false;
+                self.search_and_add_android_app();
+            }
+            Screen::AppNilPkg => {
+                self.apply_ime_commit();
+                self.search_focused = false;
+                self.show_touch_kbd = false;
+            }
+            Screen::AppPhone if self.phone_saving_contact => {
+                self.apply_ime_commit();
+                self.confirm_save_contact();
+                self.show_touch_kbd = false;
+            }
+            _ => {}
+        }
     }
 
     fn push_term_line(&mut self, text: String, color: u32) {
@@ -4660,279 +4822,6 @@ fn eval_simple_math(expr: &str) -> Result<f64, ()> {
     }
 }
 
-fn draw_home_vector_icon(p: &mut FramePainter, cx: i16, cy: i16, id: &str, accent: u32) {
-    let th = p.theme();
-    match id {
-        "app_phone" => {
-            p.fill_rounded_rect(cx - 7, cy - 11, 14, 22, 4, accent);
-            p.fill_rounded_rect(cx - 4, cy - 9, 8, 3, 1, 0xFFFFFF);
-            p.fill_rounded_rect(cx - 2, cy + 7, 4, 2, 1, 0xFFFFFF);
-        }
-        "app_browser" => {
-            p.fill_rounded_rect(cx - 11, cy - 11, 22, 22, 11, accent);
-            p.fill_rounded_rect(cx - 8, cy - 8, 16, 16, 8, th.bg);
-            p.fill_rect(cx - 8, cy - 1, 16, 2, accent);
-            p.fill_rounded_rect(cx - 4, cy - 8, 8, 16, 4, accent);
-            p.fill_rounded_rect(cx - 2, cy - 6, 4, 12, 2, th.bg);
-        }
-        "app_messages" => {
-            p.fill_rounded_rect(cx - 12, cy - 10, 24, 17, 5, accent);
-            p.fill_rect(cx - 7, cy + 5, 6, 5, accent);
-            p.fill_rect(cx - 10, cy + 7, 3, 3, accent);
-            p.fill_rounded_rect(cx - 8, cy - 6, 14, 2, 1, 0xFFFFFF);
-            p.fill_rounded_rect(cx - 8, cy - 2, 10, 2, 1, 0xFFFFFF);
-        }
-        "app_files" => {
-            p.fill_rounded_rect(cx - 11, cy - 10, 10, 5, 2, accent);
-            p.fill_rounded_rect(cx - 12, cy - 7, 26, 19, 4, accent);
-            p.fill_rect(cx - 8, cy - 4, 16, 4, 0xFFFFFF);
-            p.fill_rounded_rect(cx - 12, cy - 1, 26, 13, 3, 0xFFFFFF);
-        }
-        "app_settings" => {
-            p.fill_rounded_rect(cx - 9, cy - 9, 18, 18, 9, accent);
-            p.fill_rounded_rect(cx - 4, cy - 4, 8, 8, 4, th.bg);
-            for (dx, dy) in [
-                (-10i16, 0i16),
-                (10, 0),
-                (0, -10),
-                (0, 10),
-                (-7, -7),
-                (7, 7),
-                (-7, 7),
-                (7, -7),
-            ] {
-                p.fill_rounded_rect(cx + dx - 2, cy + dy - 2, 4, 4, 2, accent);
-            }
-        }
-        "app_terminal" => {
-            p.fill_rounded_rect(cx - 12, cy - 9, 24, 18, 4, COLOR_TEXT_HIGH);
-            p.fill_rect(cx - 8, cy - 4, 2, 2, COLOR_GREEN);
-            p.fill_rect(cx - 5, cy - 2, 2, 2, COLOR_GREEN);
-            p.fill_rect(cx - 8, cy, 2, 2, COLOR_GREEN);
-            p.fill_rect(cx - 1, cy + 4, 8, 2, COLOR_CYAN);
-        }
-        "app_softbus" => {
-            p.fill_rect(cx - 8, cy - 1, 16, 2, COLOR_TEXT_MED);
-            p.fill_rect(cx - 1, cy - 8, 2, 16, COLOR_TEXT_MED);
-            p.fill_rounded_rect(cx - 4, cy - 12, 8, 8, 4, COLOR_AMBER);
-            p.fill_rounded_rect(cx - 12, cy - 4, 8, 8, 4, accent);
-            p.fill_rounded_rect(cx + 4, cy - 4, 8, 8, 4, COLOR_CYAN);
-            p.fill_rounded_rect(cx - 4, cy + 4, 8, 8, 4, COLOR_PURPLE);
-        }
-        "app_memories" => {
-            p.fill_rounded_rect(cx - 12, cy - 10, 24, 20, 4, 0xFFFFFF);
-            p.fill_rounded_rect(cx - 10, cy - 8, 20, 16, 3, accent);
-            p.fill_rounded_rect(cx - 7, cy - 5, 5, 5, 2, 0xFFFFFF);
-            p.fill_rect(cx - 10, cy + 2, 8, 5, 0xFFFFFF);
-            p.fill_rect(cx - 3, cy, 5, 7, 0xFFFFFF);
-            p.fill_rect(cx + 2, cy + 3, 7, 4, 0xFFFFFF);
-        }
-        "app_notes" => {
-            p.fill_rounded_rect(cx - 10, cy - 11, 20, 22, 4, accent);
-            p.fill_rect(cx - 6, cy - 6, 12, 2, 0xFFFFFF);
-            p.fill_rect(cx - 6, cy - 1, 12, 2, 0xFFFFFF);
-            p.fill_rect(cx - 6, cy + 4, 8, 2, 0xFFFFFF);
-        }
-        "app_calc" => {
-            p.fill_rounded_rect(cx - 10, cy - 11, 20, 22, 4, accent);
-            p.fill_rounded_rect(cx - 7, cy - 8, 14, 5, 1, 0xFFFFFF);
-            for (dx, dy) in [(-5i16, 0i16), (0, 0), (5, 0), (-5, 5), (0, 5), (5, 5)] {
-                p.fill_rect(cx + dx - 1, cy + dy, 3, 3, 0xFFFFFF);
-            }
-        }
-        "app_nilpkg" => {
-            p.fill_rounded_rect(cx - 11, cy - 9, 22, 18, 4, accent);
-            p.fill_rect(cx - 11, cy - 2, 22, 2, 0xFFFFFF);
-            p.fill_rect(cx - 1, cy - 9, 2, 18, 0xFFFFFF);
-        }
-        _ => {
-            p.fill_rounded_rect(cx - 10, cy - 10, 20, 20, 6, accent);
-            p.fill_rounded_rect(cx - 6, cy - 6, 12, 12, 4, COLOR_BG);
-            p.fill_rounded_rect(cx - 3, cy - 3, 6, 6, 3, accent);
-        }
-    }
-}
-fn render_home(p: &mut FramePainter, state: &SimState) {
-    let th = p.theme();
-    p.fill_rect(0, 0, p.width as u16, p.height as u16, th.bg);
-    p.draw_text_smooth(
-        12,
-        38,
-        10.0,
-        "OnuronOS 1.7.0 • Alap Native",
-        if p.palette.is_dark() { 0xA78BFA } else { COLOR_CYAN },
-        false,
-    );
-
-    let cx = p.width as i16 / 2;
-    let start_y: i16 = 48;
-
-    // Hero Digital Clock in Bengali
-    let time_str = get_ist_time_str();
-    let clock_w = p.text_width(44.0, &time_str, true);
-    p.draw_text_smooth(
-        cx - clock_w / 2,
-        start_y + 12,
-        44.0,
-        &time_str,
-        th.text_high,
-        true,
-    );
-
-    // Date in Bengali (dynamically computed from SystemTime IST UTC+5:30)
-    let date_str = get_ist_date_str();
-    let date_w = p.text_width(13.0, &date_str, false);
-    let date_y = start_y + 64;
-    p.draw_text_smooth(
-        cx - date_w / 2,
-        date_y,
-        13.0,
-        &date_str,
-        if p.palette.is_dark() { 0xA78BFA } else { COLOR_CYAN },
-        false,
-    );
-
-    // Live System Status Chip Card
-    let chip_y = date_y + 22;
-    let chip_w = p.width as u16 - 24;
-    p.fill_rounded_rect(12, chip_y, chip_w, 30, 10, COLOR_SURFACE);
-    p.draw_rect_outline(12, chip_y, chip_w, 30, COLOR_BORDER);
-    let chip_text = format!(
-        "{} • {}টি প্যাকেজ • {}টি নোট • কন্ট্রোল সেন্টার",
-        std::env::consts::ARCH,
-        to_bengali_digits(&state.installed_pkgs.len().to_string()),
-        to_bengali_digits(&state.notes.len().to_string()),
-    );
-    let chip_tw = p.text_width(9.5, &chip_text, false);
-    p.draw_text_smooth(
-        cx - chip_tw / 2,
-        chip_y + 11,
-        9.5,
-        &chip_text,
-        COLOR_TEXT_MED,
-        false,
-    );
-    p.register_button(12, chip_y, chip_w, 30, "toggle_island");
-
-    // 12-App Grid (3 rows x 4 columns)
-    let grid_y = chip_y + 42;
-    let icon_size: u16 = 52;
-    let col_w = (p.width as i16 - 24) / 4;
-
-    let apps: &[(&str, u32, &str)] = &[
-        ("ফোন", COLOR_GREEN, "app_phone"),
-        ("ব্রাউজার", COLOR_CYAN, "app_browser"),
-        ("বার্তা", COLOR_AMBER, "app_messages"),
-        ("ফাইল", COLOR_BLUE, "app_files"),
-        ("সেটিংস", COLOR_PURPLE, "app_settings"),
-        ("টার্মিনাল", COLOR_CYAN, "app_terminal"),
-        ("সফটবাস", COLOR_GREEN, "app_softbus"),
-        ("স্মৃতি", COLOR_PINK, "app_memories"),
-        ("নোটস", COLOR_AMBER, "app_notes"),
-        ("ক্যালকুলেটর", COLOR_BLUE, "app_calc"),
-        ("নীলপ্যাক", COLOR_GREEN, "app_nilpkg"),
-        ("অ্যান্ড্রয়েড", COLOR_CYAN, "app_android"),
-    ];
-
-    for (i, (title, accent, id)) in apps.iter().enumerate() {
-        let r = (i / 4) as i16;
-        let c = (i % 4) as i16;
-        let icon_cx = 12 + c * col_w + col_w / 2;
-        let icon_cy = grid_y + r * 82;
-
-        draw_home_vector_icon(p, icon_cx, icon_cy + 22, id, *accent);
-
-        let tw = p.text_width(11.0, title, false);
-        p.draw_text_smooth(
-            icon_cx - tw / 2,
-            icon_cy + (icon_size as i16) + 4,
-            11.0,
-            title,
-            COLOR_TEXT_HIGH,
-            false,
-        );
-
-        p.register_button(
-            icon_cx - (icon_size as i16) / 2,
-            icon_cy,
-            icon_size,
-            icon_size + 18,
-            id,
-        );
-    }
-
-    // Installed Android Apps Row(s) on Home Screen
-    let mut installed_android: Vec<(usize, &AndroidStoreApp)> = state
-        .android_store_apps
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| state.is_android_installed(&a.pkg_id))
-        .collect();
-    installed_android.truncate(8);
-
-    if !installed_android.is_empty() {
-        let sec_y = grid_y + 3 * 82 + 4;
-        p.fill_rect(16, sec_y, (p.width - 32) as u16, 1, COLOR_BORDER);
-        p.draw_text_smooth(
-            16,
-            sec_y + 6,
-            10.5,
-            "ইনস্টল করা অ্যান্ড্রয়েড অ্যাপসমূহ",
-            0x01875F,
-            false,
-        );
-
-        let a_grid_y = sec_y + 26;
-        for (slot, (idx, app)) in installed_android.iter().enumerate() {
-            let r = (slot / 4) as i16;
-            let c = (slot % 4) as i16;
-            let icon_cx = 12 + c * col_w + col_w / 2;
-            let icon_cy = a_grid_y + r * 76;
-            if icon_cy + 64 > (p.height as i16) - 52 {
-                break;
-            }
-
-            p.fill_rounded_rect(icon_cx - 21, icon_cy, 42, 42, 11, app.accent);
-            let ilw = p.text_width(11.5, &app.icon_label, true);
-            p.draw_text_smooth(
-                icon_cx - ilw / 2,
-                icon_cy + 13,
-                11.5,
-                &app.icon_label,
-                0xFFFFFF,
-                true,
-            );
-
-            let short_lbl: String = app
-                .name
-                .split('(')
-                .next()
-                .unwrap_or(&app.name)
-                .trim()
-                .chars()
-                .take(10)
-                .collect();
-            let lw = p.text_width(10.0, &short_lbl, false);
-            p.draw_text_smooth(
-                icon_cx - lw / 2,
-                icon_cy + 46,
-                10.0,
-                &short_lbl,
-                COLOR_TEXT_HIGH,
-                false,
-            );
-
-            p.register_button(
-                icon_cx - 26,
-                icon_cy,
-                52,
-                62,
-                &format!("home_android_{}", idx),
-            );
-        }
-    }
-}
-
 fn draw_wifi_png(p: &mut FramePainter, x: i16, y: i16, color: u32) {
     for dy in 0..WIFI_H {
         for dx in 0..WIFI_W {
@@ -5116,452 +5005,6 @@ fn render_bottom_nav(p: &mut FramePainter, _current: &Screen) {
     p.register_button(cx + cap_w as i16 - 54, cy, 54, cap_h, "nav_recents");
 }
 
-fn render_lockscreen(p: &mut FramePainter, state: &SimState) {
-    let pw = p.width as i16;
-    let ph = p.height as i16;
-    let center_x = pw / 2;
-    let time_str = get_ist_time_str();
-    p.draw_text_smooth(12, 38, 10.0, "OnuronOS Secured", COLOR_CYAN, false);
-
-    // Atmospheric top glow
-    for row in 36..170i16 {
-        let alpha = ((170 - row) as u32 * 18) / 134;
-        let c = blend_pixel(COLOR_BG, COLOR_CYAN, alpha as u8);
-        p.fill_rect(0, row, pw as u16, 1, c);
-    }
-
-    // Giant clock at top (y = 66)
-    let tw = p.text_width(56.0, &time_str, false);
-    p.draw_text_smooth(center_x - tw / 2, 66, 56.0, &time_str, COLOR_CYAN, false);
-
-    // Date below clock
-    let date_str = format!("{} (IST)", get_ist_date_str());
-    let dw = p.text_width(13.5, &date_str, false);
-    p.draw_text_smooth(
-        center_x - dw / 2,
-        134,
-        13.5,
-        &date_str,
-        COLOR_TEXT_MED,
-        false,
-    );
-
-    // User avatar pill
-    let user_label = state.user_name.clone();
-    let uw = p.text_width(14.0, &user_label, false);
-    let up_x = center_x - uw / 2 - 14;
-    p.fill_rounded_rect(up_x, 162, (uw + 28) as u16, 28, 14, COLOR_SURFACE);
-    p.draw_rect_outline(up_x, 162, (uw + 28) as u16, 28, COLOR_BORDER);
-    p.draw_text_smooth(up_x + 14, 168, 14.0, &user_label, COLOR_CYAN, false);
-
-    // Middle breathing space (y = 195..320), with lock mode selector pills at y = 290
-    let modes = [(0u8, "পিন (PIN)"), (1u8, "পাসওয়ার্ড"), (2u8, "প্যাটার্ন")];
-    let mut mx = 32i16;
-    let mw = (pw - 64 - 16) / 3;
-    for &(m_id, m_lbl) in modes.iter() {
-        let active = state.lock_mode == m_id;
-        let bg = if active { COLOR_CYAN } else { COLOR_SURFACE };
-        let fg = if active { 0xFFFFFF } else { COLOR_TEXT_MED };
-        p.fill_rounded_rect(mx, 284, mw as u16, 28, 14, bg);
-        if !active {
-            p.draw_rect_outline(mx, 284, mw as u16, 28, COLOR_BORDER);
-        }
-        let lw = p.text_width(11.5, m_lbl, false);
-        p.draw_text_smooth(mx + (mw - lw) / 2, 291, 11.5, m_lbl, fg, false);
-        p.register_button(mx, 284, mw as u16, 28, &format!("lock_mode_{}", m_id));
-        mx += mw + 8;
-    }
-
-    if state.lock_mode == 0 {
-        // ─── Mode 0: PIN Unlock (anchored in lower half y = 336..740) ───
-        let dot_y = 338;
-        let dot_start_x = center_x - 54;
-        for i in 0..4usize {
-            let dx = dot_start_x + (i as i16 * 30);
-            if state.pin_input.len() > i {
-                p.fill_rounded_rect(dx, dot_y, 16, 16, 8, COLOR_CYAN);
-                p.fill_rounded_rect(dx + 4, dot_y + 4, 8, 8, 4, 0xFFFFFF);
-            } else {
-                p.fill_rounded_rect(dx, dot_y, 16, 16, 8, COLOR_SURFACE_ALT);
-                draw_circle_outline_aa(
-                    p,
-                    dx as f32 + 8.0,
-                    dot_y as f32 + 8.0,
-                    7.5,
-                    1.2,
-                    COLOR_TEXT_DIM,
-                );
-            }
-        }
-
-        if state.lock_error {
-            let err_msg = "ভুল পিন নম্বর — ডিফল্ট: 1234";
-            let ew = p.text_width(13.0, err_msg, false);
-            p.draw_text_smooth(center_x - ew / 2, 368, 13.0, err_msg, COLOR_RED, false);
-        } else {
-            let hint_msg = "কীপ্যাডে চাপুন অথবা কীবোর্ডে 1234 লিখুন";
-            let hw = p.text_width(12.0, hint_msg, false);
-            p.draw_text_smooth(
-                center_x - hw / 2,
-                368,
-                12.0,
-                hint_msg,
-                COLOR_TEXT_DIM,
-                false,
-            );
-        }
-
-        let btn_size: u16 = 74;
-        let gap_x: i16 = 20;
-        let gap_y: i16 = 16;
-        let pad_w = 3 * (btn_size as i16) + 2 * gap_x;
-        let pad_x = (pw - pad_w) / 2;
-        let pad_y = 402;
-
-        let keys = [
-            ["১", "২", "৩"],
-            ["৪", "৫", "৬"],
-            ["৭", "৮", "৯"],
-            ["<", "০", "আনলক"],
-        ];
-
-        for (r, row) in keys.iter().enumerate() {
-            for (c, &label) in row.iter().enumerate() {
-                let bx = pad_x + c as i16 * (btn_size as i16 + gap_x);
-                let by = pad_y + r as i16 * (btn_size as i16 + gap_y);
-                let id = format!("lock_key_{}", label);
-                let (bg, fg) = if label == "আনলক" {
-                    (COLOR_CYAN, 0xFFFFFF)
-                } else if label == "<" {
-                    (COLOR_SURFACE_ALT, COLOR_AMBER)
-                } else {
-                    (COLOR_SURFACE, COLOR_TEXT_HIGH)
-                };
-                // Clean circular key without visual artifacts
-                p.fill_rounded_rect(bx, by, btn_size, btn_size, (btn_size / 2) as i16, bg);
-                if label != "আনলক" {
-                    draw_circle_outline_aa(
-                        p,
-                        bx as f32 + (btn_size as f32) * 0.5,
-                        by as f32 + (btn_size as f32) * 0.5,
-                        (btn_size as f32) * 0.5 - 0.5,
-                        1.0,
-                        COLOR_BORDER,
-                    );
-                }
-                let tw = p.text_width(16.0, label, false);
-                p.draw_text_smooth(
-                    bx + (btn_size as i16 - tw) / 2,
-                    by + (btn_size as i16 - 18) / 2,
-                    16.0,
-                    label,
-                    fg,
-                    false,
-                );
-                p.register_button(bx, by, btn_size, btn_size, &id);
-            }
-        }
-    } else if state.lock_mode == 1 {
-        // ─── Mode 1: Password Unlock (lower half y = 340..730) ───
-        let box_w = (pw - 48) as u16;
-        p.fill_rounded_rect(24, 344, box_w, 46, 12, COLOR_SURFACE);
-        p.draw_rect_outline(24, 344, box_w, 46, COLOR_BLUE);
-        let masked: String = "*".repeat(state.password_input.chars().count());
-        let show_caret = (state.term_cursor_ticks / 25).is_multiple_of(2);
-        if state.password_input.is_empty() {
-            p.draw_text_smooth(
-                38,
-                358,
-                14.0,
-                "পাসওয়ার্ড লিখুন (ডিফল্ট: onuron)...",
-                COLOR_TEXT_DIM,
-                false,
-            );
-        } else {
-            draw_text_with_overlay_caret(
-                p,
-                38,
-                358,
-                16.0,
-                &masked,
-                "",
-                COLOR_TEXT_HIGH,
-                true,
-                show_caret,
-            );
-        }
-
-        if state.lock_error {
-            let err_msg = "ভুল পাসওয়ার্ড — ডিফল্ট পাসওয়ার্ড: onuron";
-            let ew = p.text_width(12.5, err_msg, false);
-            p.draw_text_smooth(center_x - ew / 2, 402, 12.5, err_msg, COLOR_RED, false);
-        } else {
-            let hint_msg = "কীবোর্ডে বা নিচের বাটনে পাসওয়ার্ড (onuron) লিখে আনলক চাপুন";
-            let hw = p.text_width(11.5, hint_msg, false);
-            p.draw_text_smooth(
-                center_x - hw / 2,
-                402,
-                11.5,
-                hint_msg,
-                COLOR_TEXT_DIM,
-                false,
-            );
-        }
-
-        // On-screen compact QWERTY / quick-character grid for password entry
-        let rows = [
-            ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
-            ["a", "s", "d", "f", "g", "h", "j", "k", "l", "n"],
-        ];
-        let kw = 32u16;
-        let kh = 42u16;
-        for (r, row) in rows.iter().enumerate() {
-            let start_kx = (pw - (10 * 35 - 3)) / 2;
-            let ky = 440 + (r as i16) * 50;
-            for (c, &ch_lbl) in row.iter().enumerate() {
-                let kx = start_kx + (c as i16) * 35;
-                p.draw_button(
-                    kx,
-                    ky,
-                    kw,
-                    kh,
-                    ch_lbl,
-                    COLOR_SURFACE,
-                    COLOR_TEXT_HIGH,
-                    &format!("pwd_char_{}", ch_lbl),
-                );
-            }
-        }
-        p.draw_button(
-            24,
-            552,
-            100,
-            44,
-            "মুছুন (⌫)",
-            COLOR_SURFACE_ALT,
-            COLOR_RED,
-            "pwd_back",
-        );
-        p.draw_button(
-            132,
-            552,
-            (pw - 156) as u16,
-            44,
-            "আনলক করুন (Unlock)",
-            COLOR_CYAN,
-            0xFFFFFF,
-            "pwd_submit",
-        );
-    } else {
-        // ─── Mode 2: Pattern Unlock (3x3 Pattern Grid in lower half y = 350..735) ───
-        let msg = if state.lock_error {
-            "ভুল প্যাটার্ন! ডিফল্ট প্যাটার্ন: ১ -> ২ -> ৫ -> ৮"
-        } else if state.pattern_input.is_empty() {
-            "বিন্দুগুলোতে ট্যাপ করে প্যাটার্ন আঁকুন (ডিফল্ট: ১-২-৫-৮)"
-        } else {
-            "প্যাটার্ন নির্বাচিত — 'আনলক' চাপুন"
-        };
-        let mw = p.text_width(12.0, msg, false);
-        p.draw_text_smooth(
-            center_x - mw / 2,
-            344,
-            12.0,
-            msg,
-            if state.lock_error {
-                COLOR_RED
-            } else {
-                COLOR_TEXT_MED
-            },
-            false,
-        );
-
-        let grid_top = 398i16;
-        let spacing = 92i16;
-        let node_coords = |n: u8| -> (i16, i16) {
-            let idx = (n.saturating_sub(1)) as i16;
-            let r = idx / 3;
-            let c = idx % 3;
-            (center_x - spacing + c * spacing, grid_top + r * spacing)
-        };
-
-        // Draw connecting lines between selected pattern nodes
-        for w in state.pattern_input.windows(2) {
-            let (x1, y1) = node_coords(w[0]);
-            let (x2, y2) = node_coords(w[1]);
-            draw_line_aa(
-                p, x1 as f32, y1 as f32, x2 as f32, y2 as f32, 3.5, COLOR_CYAN,
-            );
-        }
-
-        // Draw 9 pattern dots
-        for n in 1..=9u8 {
-            let (nx, ny) = node_coords(n);
-            let selected = state.pattern_input.contains(&n);
-            let outer_col = if selected { COLOR_CYAN } else { COLOR_SURFACE };
-            p.fill_rounded_rect(nx - 24, ny - 24, 48, 48, 24, outer_col);
-            draw_circle_outline_aa(
-                p,
-                nx as f32,
-                ny as f32,
-                23.5,
-                1.5,
-                if selected { COLOR_CYAN } else { COLOR_BORDER },
-            );
-            let inner_col = if selected { 0xFFFFFF } else { COLOR_CYAN };
-            p.fill_rounded_rect(nx - 7, ny - 7, 14, 14, 7, inner_col);
-            p.register_button(nx - 28, ny - 28, 56, 56, &format!("pat_node_{}", n));
-        }
-
-        let act_y = ph - 110;
-        p.draw_button(
-            36,
-            act_y,
-            130,
-            44,
-            "রিসেট (Clear)",
-            COLOR_SURFACE_ALT,
-            COLOR_AMBER,
-            "pat_clear",
-        );
-        p.draw_button(
-            176,
-            act_y,
-            (pw - 212) as u16,
-            44,
-            "আনলক (Unlock)",
-            COLOR_CYAN,
-            0xFFFFFF,
-            "pat_submit",
-        );
-    }
-}
-
-fn render_app_browser(p: &mut FramePainter, state: &SimState) {
-    let pw = p.width as i16;
-    let ph = p.height as i16;
-
-    // 1. Header: NilZar Chromium Browser
-    p.fill_rect(0, 36, p.width as u16, 28, 0xFFFFFF);
-    p.draw_text_smooth(10, 42, 13.0, "নীলজার ব্রাউজার (Chromium V8)", 0x0E7490, false);
-
-    // 2. Address & Control Bar (y = 66..94)
-    p.fill_rect(0, 64, p.width as u16, 32, 0xF1F4F9);
-    p.draw_button(
-        6,
-        68,
-        28,
-        24,
-        "<",
-        0xE8EDF4,
-        COLOR_TEXT_HIGH,
-        "browser_back",
-    );
-    p.draw_button(
-        36,
-        68,
-        28,
-        24,
-        "R",
-        0xE8EDF4,
-        COLOR_TEXT_HIGH,
-        "browser_reload",
-    );
-
-    let url_x = 68i16;
-    let url_w = (pw - url_x - 38) as u16;
-    p.fill_rounded_rect(url_x, 68, url_w, 24, 6, 0xFFFFFF);
-    p.draw_rect_outline(
-        url_x,
-        68,
-        url_w,
-        24,
-        if state.browser_is_editing_url {
-            COLOR_BLUE
-        } else {
-            0xC7D0DB
-        },
-    );
-
-    let display_url = if state.browser_is_editing_url {
-        let mut s = state.browser_url_input.clone();
-        if state.term_cursor_ticks % 60 < 30 {
-            s.push('|');
-        }
-        s
-    } else {
-        state.browser_url.clone()
-    };
-    let short_url: String = display_url.chars().take(36).collect();
-    p.draw_text_smooth(url_x + 6, 73, 11.5, &short_url, COLOR_TEXT_HIGH, false);
-    p.register_button(url_x, 68, url_w, 24, "browser_url_bar");
-
-    p.draw_button(pw - 32, 68, 26, 24, "Go", 0x2563EB, 0xFFFFFF, "browser_go");
-
-    // 3. Tab Strip Bar (y = 96..124)
-    p.fill_rect(0, 96, p.width as u16, 28, 0xF7F9FC);
-    p.draw_rect_outline(0, 96, p.width as u16, 28, 0xE8EDF4);
-
-    let mut tab_x = 6i16;
-    for (i, tab) in state.browser_tabs.iter().enumerate() {
-        let is_active = i == state.browser_active_tab;
-        let tab_w = 84u16;
-        let bg = if is_active { 0x2563EB } else { 0xE8EDF4 };
-        let fg = if is_active { 0xFFFFFF } else { 0x6B7280 };
-
-        p.fill_rounded_rect(tab_x, 99, tab_w, 22, 4, bg);
-        let title_disp: String = tab.title.chars().take(8).collect();
-        p.draw_text_smooth(tab_x + 6, 104, 10.5, &title_disp, fg, false);
-
-        // Close 'x' button
-        p.draw_text_smooth(
-            tab_x + tab_w as i16 - 16,
-            104,
-            10.5,
-            "x",
-            if is_active { 0xE2E8F0 } else { 0x6B7280 },
-            false,
-        );
-        p.register_button(
-            tab_x + tab_w as i16 - 20,
-            99,
-            20,
-            22,
-            &format!("tab_close_{}", i),
-        );
-
-        p.register_button(tab_x, 99, tab_w - 20, 22, &format!("tab_select_{}", i));
-        tab_x += tab_w as i16 + 4;
-        if tab_x > pw - 36 {
-            break;
-        }
-    }
-
-    // New Tab (+) Button
-    p.draw_button(pw - 28, 99, 22, 22, "+", 0xE8EDF4, 0x0E7490, "tab_add");
-
-    // 4. WebView2 Container Outline & Built-in Reader Fallback
-    let web_w = (pw - 8) as u16;
-    let web_h = (ph - 126 - 54).max(200) as u16;
-    p.fill_rect(4, 126, web_w, web_h, COLOR_SURFACE);
-    p.draw_rect_outline(3, 125, web_w + 2, web_h + 2, 0xE8EDF4);
-    let mut wy = 136i16;
-    for line in state
-        .browser_web_lines
-        .iter()
-        .skip(state.browser_scroll_offset)
-        .take(22)
-    {
-        let sz = if line.is_heading { 14.5 } else { 12.5 };
-        for wrapped in wrap_text_to_lines(p, &line.text, pw - 28, sz) {
-            if wy > ph - 70 {
-                break;
-            }
-            p.draw_text_smooth(14, wy, sz, &wrapped, line.color, false);
-            wy += if line.is_heading { 22 } else { 18 };
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn draw_text_with_overlay_caret(
     p: &mut FramePainter,
@@ -5580,704 +5023,6 @@ fn draw_text_with_overlay_caret(
         let cx = x + p.text_width(px_size, before, is_mono);
         let ch = (px_size as u16 + 4).max(14);
         p.fill_rect(cx, y + 1, 2, ch, COLOR_BLUE);
-    }
-}
-
-fn render_app_notes(p: &mut FramePainter, state: &SimState) {
-    if state.notes_editing {
-        p.draw_text_smooth(16, 44, 18.0, "নোট সম্পাদনা (Notes)", COLOR_CYAN, false);
-
-        let btn_w = (p.width - 32) as u16;
-        let third_w = (btn_w - 8) / 3;
-        p.draw_button(
-            16,
-            74,
-            third_w,
-            32,
-            "সংরক্ষণ",
-            COLOR_GREEN,
-            0xFFFFFF,
-            "notes_save",
-        );
-        let pin_lbl = if state.notes_edit_pinned {
-            "[পিন করা]"
-        } else {
-            "পিন করুন"
-        };
-        p.draw_button(
-            16 + third_w as i16 + 4,
-            74,
-            third_w,
-            32,
-            pin_lbl,
-            COLOR_ACCENT_BG,
-            COLOR_BLUE,
-            "notes_pin",
-        );
-        if state.notes_edit_id.is_some() {
-            p.draw_button(
-                16 + 2 * (third_w as i16 + 4),
-                74,
-                third_w,
-                32,
-                "মুছুন",
-                COLOR_RED,
-                0xFFFFFF,
-                "notes_delete",
-            );
-        } else {
-            p.draw_button(
-                16 + 2 * (third_w as i16 + 4),
-                74,
-                third_w,
-                32,
-                "বাতিল",
-                COLOR_SURFACE,
-                COLOR_TEXT_HIGH,
-                "notes_cancel",
-            );
-        }
-
-        let show_caret = (state.term_cursor_ticks / 25).is_multiple_of(2);
-
-        p.fill_rect(16, 114, btn_w, 38, COLOR_SURFACE);
-        p.draw_rect_outline(
-            16,
-            114,
-            btn_w,
-            38,
-            if state.notes_editing_title {
-                COLOR_BLUE
-            } else {
-                COLOR_BORDER
-            },
-        );
-        if state.notes_editing_title {
-            draw_text_with_overlay_caret(
-                p,
-                24,
-                124,
-                14.5,
-                &state.notes_edit_title,
-                "",
-                COLOR_TEXT_HIGH,
-                false,
-                show_caret,
-            );
-        } else if state.notes_edit_title.is_empty() {
-            p.draw_text_smooth(
-                24,
-                124,
-                14.5,
-                "নোটের শিরোনাম (ট্যাপ করে লিখুন)...",
-                COLOR_TEXT_DIM,
-                false,
-            );
-        } else {
-            p.draw_text_smooth(
-                24,
-                124,
-                14.5,
-                &state.notes_edit_title,
-                COLOR_TEXT_HIGH,
-                false,
-            );
-        }
-        p.register_button(16, 114, btn_w, 38, "notes_title_box");
-
-        let content_y = 160;
-        let content_h = ((p.height as i16) - 96 - content_y).max(160) as u16;
-        p.fill_rect(16, content_y, btn_w, content_h, COLOR_SURFACE);
-        p.draw_rect_outline(
-            16,
-            content_y,
-            btn_w,
-            content_h,
-            if !state.notes_editing_title {
-                COLOR_BLUE
-            } else {
-                COLOR_BORDER
-            },
-        );
-        p.register_button(16, content_y, btn_w, content_h, "notes_body_box");
-
-        let max_text_w = (btn_w as i16) - 24;
-        // Wrap pure text without inserting a character into the string, then draw overlay caret at cursor position
-        let wrapped_lines = wrap_text_to_lines(p, &state.notes_edit_content, max_text_w, 14.0);
-        let mut remaining_chars = state.notes_cursor_pos;
-        let mut caret_drawn = false;
-        for (i, line) in wrapped_lines.iter().enumerate().take(15) {
-            let ly = content_y + 10 + (i as i16 * 22);
-            p.draw_text_smooth(24, ly, 14.0, line, COLOR_TEXT_HIGH, false);
-            if !state.notes_editing_title && !caret_drawn {
-                let line_chars: Vec<char> = line.chars().collect();
-                if remaining_chars <= line_chars.len() {
-                    let prefix: String = line_chars[..remaining_chars].iter().collect();
-                    if show_caret {
-                        let cx = 24 + p.text_width(14.0, &prefix, false);
-                        p.fill_rect(cx, ly + 1, 2, 18, COLOR_BLUE);
-                    }
-                    caret_drawn = true;
-                } else {
-                    remaining_chars = remaining_chars.saturating_sub(line_chars.len() + 1);
-                }
-            }
-        }
-        if !state.notes_editing_title && !caret_drawn && show_caret {
-            let last_idx = wrapped_lines.len().saturating_sub(1).min(14);
-            let ly = content_y + 10 + (last_idx as i16 * 22);
-            let last_line = wrapped_lines
-                .get(last_idx)
-                .map(|s| s.as_str())
-                .unwrap_or("");
-            let cx = 24 + p.text_width(14.0, last_line, false);
-            p.fill_rect(cx, ly + 1, 2, 18, COLOR_BLUE);
-        }
-
-        p.draw_button(
-            16,
-            (p.height as i16) - 88,
-            btn_w,
-            32,
-            "তালিকায় ফিরে যান (Cancel)",
-            COLOR_SURFACE_ALT,
-            COLOR_TEXT_HIGH,
-            "notes_cancel",
-        );
-        return;
-    }
-
-    p.draw_text_smooth(16, 42, 20.0, "স্মার্ট নোটস (Notes)", COLOR_CYAN, false);
-    let count_str = format!(
-        "{}টি সংরক্ষিত নোট",
-        to_bengali_digits(&state.notes.len().to_string())
-    );
-    p.draw_text_smooth(16, 66, 12.0, &count_str, COLOR_TEXT_MED, false);
-
-    let btn_x = (p.width as i16) - 116;
-    p.draw_button(
-        btn_x,
-        44,
-        100,
-        34,
-        "+ নতুন নোট",
-        COLOR_CYAN,
-        0xFFFFFF,
-        "notes_new",
-    );
-
-    let chip_w = ((p.width - 44) / 4) as u16;
-    let chips = ["সব নোট", "কাজের নোট", "কোড ও আইডিয়া", "ব্যক্তিগত"];
-    for (i, &cat) in chips.iter().enumerate() {
-        let cx = 16 + (i as i16 * (chip_w as i16 + 4));
-        let (bg, fg) = if state.notes_category == cat {
-            (COLOR_CYAN, 0xFFFFFF)
-        } else {
-            (COLOR_SURFACE, COLOR_TEXT_MED)
-        };
-        p.draw_button(
-            cx,
-            86,
-            chip_w,
-            28,
-            cat,
-            bg,
-            fg,
-            &format!("notes_cat_{}", cat),
-        );
-    }
-
-    let list_w = (p.width - 32) as u16;
-    let mut list_y = 124;
-
-    for note in state.notes.iter() {
-        if state.notes_category != "সব নোট" && note.category != state.notes_category {
-            continue;
-        }
-
-        p.fill_rect(16, list_y, list_w, 76, COLOR_SURFACE);
-        p.draw_rect_outline(16, list_y, list_w, 76, COLOR_BORDER);
-        p.fill_rect(16, list_y, 4, 76, note.color);
-
-        let pin_icon = if note.pinned { "[পিন] " } else { "" };
-        let full_title = format!("{}{}", pin_icon, note.title);
-        p.draw_text_smooth(28, list_y + 10, 15.0, &full_title, COLOR_TEXT_HIGH, false);
-
-        let snippet = safe_truncate(note.content.lines().next().unwrap_or(""), 34);
-        p.draw_text_smooth(28, list_y + 32, 13.0, &snippet, COLOR_TEXT_MED, false);
-
-        p.draw_text_smooth(28, list_y + 54, 12.0, &note.category, note.color, false);
-        p.draw_text_smooth(
-            p.width as i16 - 70,
-            list_y + 54,
-            11.0,
-            &note.updated,
-            COLOR_TEXT_DIM,
-            false,
-        );
-
-        let id = format!("note_open_{}", note.id);
-        p.register_button(16, list_y, list_w, 76, &id);
-
-        list_y += 86;
-        if list_y > (p.height as i16 - 80) {
-            break;
-        }
-    }
-}
-
-// ─── 6. Calculator Screen ─────────────────────────────────────────────────────
-fn render_app_calculator(p: &mut FramePainter, state: &SimState) {
-    let pw = p.width as i16;
-    p.draw_text_smooth(16, 44, 20.0, "ক্যালকুলেটর (Alap Math)", COLOR_CYAN, false);
-
-    let disp_w = (p.width - 32) as u16;
-    p.fill_rounded_rect(16, 76, disp_w, 134, 16, COLOR_SURFACE);
-    p.draw_rect_outline(16, 76, disp_w, 134, COLOR_BORDER);
-
-    let expr_w = p.text_width(34.0, &state.calc_expr, false);
-    p.draw_text_smooth(
-        pw - 32 - expr_w,
-        98,
-        34.0,
-        &state.calc_expr,
-        COLOR_CYAN,
-        false,
-    );
-
-    if !state.calc_result.is_empty() {
-        let res_str = format!("= {}", state.calc_result);
-        let res_w = p.text_width(24.0, &res_str, false);
-        p.draw_text_smooth(pw - 32 - res_w, 158, 24.0, &res_str, COLOR_GREEN, false);
-    }
-
-    let pad_x = 16;
-    let pad_y = 226;
-    let gap_x = 11;
-    let gap_y = 14;
-    let btn_w = ((pw - 32 - 3 * gap_x) / 4).max(74);
-    let btn_h = 88;
-
-    let keys = [
-        ["C", "( )", "%", "÷"],
-        ["৭", "৮", "৯", "×"],
-        ["৪", "৫", "৬", "-"],
-        ["১", "২", "৩", "+"],
-        ["±", "০", ".", "="],
-    ];
-
-    for (r, row) in keys.iter().enumerate() {
-        for (c, &label) in row.iter().enumerate() {
-            let bx = pad_x + c as i16 * (btn_w + gap_x);
-            let by = pad_y + r as i16 * (btn_h + gap_y);
-            let id = format!("calc_key_{}", label);
-
-            let (bg, fg) = if label == "=" {
-                (COLOR_CYAN, 0xFFFFFF)
-            } else if label == "÷" || label == "×" || label == "-" || label == "+" {
-                (COLOR_ACCENT_BG, COLOR_CYAN)
-            } else if label == "C" || label == "%" || label == "( )" {
-                (COLOR_SURFACE_ALT, COLOR_AMBER)
-            } else {
-                (COLOR_SURFACE, COLOR_TEXT_HIGH)
-            };
-
-            p.draw_button(bx, by, btn_w as u16, btn_h as u16, label, bg, fg, &id);
-        }
-    }
-}
-
-// ─── 7. Control Center & Media Notification Panel ─────────────────────────────
-fn render_control_center(p: &mut FramePainter, state: &SimState) {
-    let pw = p.width as i16;
-    let ph = p.height as i16;
-    p.fill_rect(0, 0, p.width as u16, p.height as u16, COLOR_BG);
-    p.draw_text_smooth(16, 42, 19.0, "নোটিফিকেশন ও কন্ট্রোল প্যানেল", COLOR_CYAN, false);
-    p.draw_button(
-        pw - 86,
-        38,
-        70,
-        28,
-        "লক স্ক্রিন",
-        COLOR_SURFACE_ALT,
-        COLOR_AMBER,
-        "nav_lock",
-    );
-
-    // 1. Live Media Player Notification Card (only shows active media when playing/loaded)
-    let sw = (p.width - 32) as u16;
-    let media_y = 74i16;
-    p.fill_rounded_rect(16, media_y, sw, 128, 16, COLOR_SURFACE);
-    p.draw_rect_outline(16, media_y, sw, 128, COLOR_BORDER);
-
-    let has_active_media = state.music_playing
-        || !state.media_live_title.is_empty()
-        || !state.media_source_app.is_empty();
-    if has_active_media {
-        let (fallback_title, track_artist, track_dur) = state.current_media_track();
-        let valid_live = !state.media_live_title.is_empty()
-            && !state.media_live_title.starts_with("data:")
-            && !state.media_live_title.starts_with("http")
-            && !state.media_live_title.starts_with("about:");
-        let (active_title, active_sub) = if valid_live {
-            if let Some((song, artist)) = state.media_live_title.split_once(" - ") {
-                (
-                    safe_truncate(song.trim(), 26),
-                    safe_truncate(artist.trim(), 30),
-                )
-            } else {
-                (
-                    safe_truncate(&state.media_live_title, 26),
-                    "লাইভ অডিও স্ট্রিম (Onuron Media)".to_string(),
-                )
-            }
-        } else {
-            (fallback_title.to_string(), track_artist.to_string())
-        };
-        let src_name = if state.media_source_app.is_empty() {
-            "মিডিয়া প্লেয়ার"
-        } else {
-            &state.media_source_app
-        };
-        p.fill_rounded_rect(28, media_y + 16, 52, 52, 14, 0x16A34A);
-        p.draw_text_smooth(43, media_y + 34, 13.0, "HQ", 0xFFFFFF, true);
-
-        let status_badge = if state.music_playing {
-            "চলছে (Playing)"
-        } else {
-            "বিরত (Paused)"
-        };
-        p.draw_text_smooth(
-            92,
-            media_y + 14,
-            10.5,
-            &format!("{} · {}", src_name, status_badge),
-            0x15803D,
-            false,
-        );
-        p.draw_text_smooth(
-            92,
-            media_y + 32,
-            14.0,
-            &active_title,
-            COLOR_TEXT_HIGH,
-            false,
-        );
-        p.draw_text_smooth(92, media_y + 52, 11.5, &active_sub, COLOR_TEXT_MED, false);
-
-        let bar_x = 28i16;
-        let bar_y = media_y + 78;
-        let bar_w = sw - 24;
-        p.fill_rounded_rect(bar_x, bar_y, bar_w, 5, 2, 0xE2E8F0);
-        let prog_ratio = ((state.media_progress_ticks % 3600) as f32 / 3600.0).clamp(0.08, 0.95);
-        let fill_pw = ((bar_w as f32 * prog_ratio) as u16).max(8);
-        p.fill_rounded_rect(bar_x, bar_y, fill_pw, 5, 2, 0x16A34A);
-
-        let ctrl_y = media_y + 90;
-        p.draw_button(
-            28,
-            ctrl_y,
-            68,
-            28,
-            "|< পূর্ববর্তী",
-            COLOR_SURFACE_ALT,
-            COLOR_TEXT_HIGH,
-            "media_prev",
-        );
-        let play_lbl = if state.music_playing {
-            "|| বিরতি"
-        } else {
-            "> চালান"
-        };
-        let play_bg = if state.music_playing {
-            0x16A34A
-        } else {
-            0x2563EB
-        };
-        p.draw_button(
-            104,
-            ctrl_y,
-            88,
-            28,
-            play_lbl,
-            play_bg,
-            0xFFFFFF,
-            "media_toggle",
-        );
-        p.draw_button(
-            200,
-            ctrl_y,
-            68,
-            28,
-            "পরবর্তী >|",
-            COLOR_SURFACE_ALT,
-            COLOR_TEXT_HIGH,
-            "media_next",
-        );
-        p.draw_text_smooth(pw - 64, ctrl_y + 7, 11.0, track_dur, COLOR_TEXT_MED, true);
-    } else {
-        p.fill_rounded_rect(28, media_y + 22, 48, 48, 14, COLOR_SURFACE_ALT);
-        p.draw_text_smooth(41, media_y + 38, 12.0, "OFF", COLOR_TEXT_DIM, true);
-        p.draw_text_smooth(
-            88,
-            media_y + 24,
-            14.5,
-            "কোনো মিডিয়া চলছে না",
-            COLOR_TEXT_HIGH,
-            false,
-        );
-        p.draw_text_smooth(
-            88,
-            media_y + 46,
-            11.5,
-            "YouTube বা Spotify চালু করলে এখানে নিয়ন্ত্রণ আসবে",
-            COLOR_TEXT_MED,
-            false,
-        );
-        p.draw_button(
-            88,
-            media_y + 76,
-            200,
-            32,
-            "মিডিয়া প্লেয়ার চালু করুন",
-            COLOR_ACCENT_BG,
-            COLOR_BLUE,
-            "media_toggle",
-        );
-    }
-
-    // 2. Quick Settings Toggles Grid (4x2 including Location)
-    let card_w = ((p.width - 44) / 2) as u16;
-    let toggles = [
-        ("ওয়াই-ফাই", state.wifi_enabled, "toggle_wifi", 0x2563EB),
-        ("ব্লুটুথ", state.bt_enabled, "toggle_bt", 0x1D4ED8),
-        (
-            "লোকেশন (GPS)",
-            state.location_enabled,
-            "toggle_location",
-            0x0284C7,
-        ),
-        (
-            "মোবাইল ডাটা (৫G)",
-            state.cellular_enabled,
-            "toggle_cellular",
-            0x16A34A,
-        ),
-        (
-            "সফটবাস মেশ",
-            state.softbus_enabled,
-            "toggle_softbus",
-            0x0D9488,
-        ),
-        ("ডার্ক মোড", state.dark_mode, "toggle_theme", 0x7C3AED),
-    ];
-
-    let start_y = 212;
-    for (i, (label, enabled, id, color)) in toggles.iter().enumerate() {
-        let col = (i % 2) as i16;
-        let row = (i / 2) as i16;
-        let x = 16 + col * (card_w as i16 + 12);
-        let y = start_y + row * 64;
-
-        let bg = if *enabled { *color } else { COLOR_SURFACE };
-        let fg_main = if *enabled { 0xFFFFFF } else { COLOR_TEXT_HIGH };
-        let fg_sub = if *enabled { 0xE2E8F0 } else { COLOR_TEXT_DIM };
-        p.fill_rounded_rect(x, y, card_w, 56, 14, bg);
-        if !*enabled {
-            p.draw_rect_outline(x, y, card_w, 56, COLOR_BORDER);
-        }
-
-        p.draw_text_smooth(x + 14, y + 10, 14.0, label, fg_main, false);
-        let stat = if *enabled {
-            "[ সক্রিয় ]"
-        } else {
-            "[ বন্ধ ]"
-        };
-        p.draw_text_smooth(x + 14, y + 32, 11.5, stat, fg_sub, false);
-
-        p.register_button(x, y, card_w, 56, id);
-    }
-
-    let slider_y = start_y + 3 * 64 + 6;
-    let bar_max_w = sw - 24;
-
-    // Interactive Drag/Click Brightness Slider Card (no extra +/- buttons)
-    p.fill_rounded_rect(16, slider_y, sw, 52, 14, COLOR_SURFACE);
-    p.draw_rect_outline(16, slider_y, sw, 52, COLOR_BORDER);
-    let br_pct = to_bengali_digits(&state.brightness_level.to_string());
-    p.draw_text_smooth(
-        28,
-        slider_y + 10,
-        13.5,
-        &format!("ডিসপ্লে ব্রাইটনেস (Brightness): {}%", br_pct),
-        COLOR_TEXT_HIGH,
-        false,
-    );
-    p.fill_rounded_rect(28, slider_y + 34, bar_max_w, 8, 4, 0xE2E8F0);
-    let br_fill = ((bar_max_w as u32 * state.brightness_level as u32) / 100).max(6) as u16;
-    p.fill_rounded_rect(28, slider_y + 34, br_fill, 8, 4, COLOR_CYAN);
-    p.register_button(20, slider_y + 24, bar_max_w + 16, 26, "bright_bar");
-
-    // Interactive Drag/Click Volume Slider Card (no extra +/- buttons)
-    p.fill_rounded_rect(16, slider_y + 60, sw, 52, 14, COLOR_SURFACE);
-    p.draw_rect_outline(16, slider_y + 60, sw, 52, COLOR_BORDER);
-    let vol_pct = to_bengali_digits(&state.volume_level.to_string());
-    p.draw_text_smooth(
-        28,
-        slider_y + 70,
-        13.5,
-        &format!("মিডিয়া ভলিউম (Volume): {}%", vol_pct),
-        COLOR_TEXT_HIGH,
-        false,
-    );
-    p.fill_rounded_rect(28, slider_y + 94, bar_max_w, 8, 4, 0xE2E8F0);
-    let vol_fill = ((bar_max_w as u32 * state.volume_level as u32) / 100) as u16;
-    if vol_fill > 0 {
-        p.fill_rounded_rect(28, slider_y + 94, vol_fill, 8, 4, COLOR_GREEN);
-    }
-    p.register_button(20, slider_y + 84, bar_max_w + 16, 26, "vol_bar");
-
-    p.draw_button(
-        16,
-        ph - 96,
-        sw,
-        38,
-        "প্যানেল বন্ধ করুন (Close)",
-        COLOR_ACCENT_BG,
-        COLOR_CYAN,
-        "close_control",
-    );
-}
-
-fn render_recents(p: &mut FramePainter, state: &SimState) {
-    let pw = p.width as i16;
-    let ph = p.height as i16;
-    p.fill_rect(0, 32, pw as u16, (ph - 82) as u16, COLOR_BG);
-
-    p.draw_text_smooth(16, 44, 18.5, "সাম্প্রতিক অ্যাপসমূহ", COLOR_BLUE, false);
-    p.draw_button(
-        pw - 180,
-        40,
-        34,
-        30,
-        "▲",
-        COLOR_SURFACE_ALT,
-        COLOR_BLUE,
-        "recents_scroll_up",
-    );
-    p.draw_button(
-        pw - 142,
-        40,
-        34,
-        30,
-        "▼",
-        COLOR_SURFACE_ALT,
-        COLOR_BLUE,
-        "recents_scroll_down",
-    );
-    p.draw_button(
-        pw - 104,
-        40,
-        88,
-        30,
-        "সব মুছুন",
-        0xFEE2E2,
-        COLOR_RED,
-        "recents_clear_all",
-    );
-
-    let card_w = (pw - 36) as u16;
-    if state.recent_apps.is_empty() {
-        p.fill_rounded_rect(16, 160, card_w, 120, 16, COLOR_SURFACE);
-        p.draw_rect_outline(16, 160, card_w, 120, COLOR_BORDER);
-        let msg = "কোনো সাম্প্রতিক অ্যাপ চালু নেই";
-        let mw = p.text_width(15.0, msg, false);
-        p.draw_text_smooth(pw / 2 - mw / 2, 210, 15.0, msg, COLOR_TEXT_DIM, false);
-        return;
-    }
-
-    let max_visible = (((ph - 60 - 84) / 106).max(1)) as usize;
-    let total = state.recent_apps.len();
-    let max_scroll = total.saturating_sub(max_visible);
-    let scroll = state.recents_scroll_offset.min(max_scroll);
-
-    let mut y = 84i16;
-    for (idx, (app_id, title, sub, accent)) in state.recent_apps.iter().enumerate().skip(scroll) {
-        if y + 104 > ph - 60 {
-            break;
-        }
-        // App Task Card with colored header bar + preview body
-        p.fill_rounded_rect(14, y, card_w, 94, 16, COLOR_SURFACE);
-        p.draw_rect_outline(14, y, card_w, 94, COLOR_BORDER);
-        p.fill_rounded_rect(14, y, 6, 94, 3, *accent);
-
-        // App icon badge
-        p.fill_rounded_rect(30, y + 16, 44, 44, 12, *accent);
-        let badge_txt: String = if app_id == "app_android" {
-            "PS".into()
-        } else {
-            title.chars().take(1).collect()
-        };
-        let bw = p.text_width(14.0, &badge_txt, false);
-        p.draw_text_smooth(
-            30 + (44 - bw) / 2,
-            y + 29,
-            14.0,
-            &badge_txt,
-            0xFFFFFF,
-            false,
-        );
-
-        p.draw_text_smooth(84, y + 16, 15.0, title, COLOR_TEXT_HIGH, false);
-        let sub_short = safe_truncate(sub, 23);
-        p.draw_text_smooth(84, y + 40, 11.5, &sub_short, COLOR_TEXT_MED, false);
-        p.draw_text_smooth(
-            84,
-            y + 62,
-            10.5,
-            "আইসোলেটেড মেমোরি স্যান্ডবক্সে সক্রিয়",
-            COLOR_GREEN,
-            false,
-        );
-
-        // Open & Close buttons
-        p.draw_button(
-            pw - 148,
-            y + 28,
-            64,
-            32,
-            "খুলুন",
-            COLOR_ACCENT_BG,
-            COLOR_BLUE,
-            &format!("recent_open_{}", app_id),
-        );
-        p.draw_button(
-            pw - 78,
-            y + 28,
-            46,
-            32,
-            "বন্ধ",
-            0xFEE2E2,
-            COLOR_RED,
-            &format!("recent_close_{}", idx),
-        );
-
-        y += 106;
-    }
-
-    if total > max_visible {
-        let track_y = 84i16;
-        let track_h = (ph - 68 - track_y).max(60) as u16;
-        p.fill_rounded_rect(pw - 10, track_y, 4, track_h, 2, 0xE2E8F0);
-        let thumb_h = ((max_visible as f32 / total as f32) * track_h as f32)
-            .clamp(24.0, track_h as f32) as u16;
-        let ratio = if max_scroll > 0 {
-            scroll as f32 / max_scroll as f32
-        } else {
-            0.0
-        };
-        let thumb_y = track_y + (ratio * (track_h - thumb_h) as f32) as i16;
-        p.fill_rounded_rect(pw - 10, thumb_y, 4, thumb_h, 2, COLOR_BLUE);
     }
 }
 
@@ -6323,15 +5068,7 @@ fn render_nano_editor(p: &mut FramePainter, state: &SimState) {
             let after: String = chars[col..].iter().collect();
             let show_caret = (state.term_cursor_ticks / 25).is_multiple_of(2);
             draw_text_with_overlay_caret(
-                p,
-                line_x,
-                ly,
-                13.0,
-                &before,
-                &after,
-                th.text,
-                true,
-                show_caret,
+                p, line_x, ly, 13.0, &before, &after, th.text, true, show_caret,
             );
         } else {
             p.draw_text_smooth(line_x, ly, 13.0, line, th.text, true);
@@ -6354,7 +5091,13 @@ fn render_nano_editor(p: &mut FramePainter, state: &SimState) {
     let btn_w = ((p.width - 24) / 3) as u16;
     let nano_btns = [
         (8i16, "^O সেভ", th.tile, th.ok, "nano_act_save"),
-        (8 + btn_w as i16, "↵ লাইন", th.card, th.text, "nano_act_enter"),
+        (
+            8 + btn_w as i16,
+            "↵ লাইন",
+            th.card,
+            th.text,
+            "nano_act_enter",
+        ),
         (
             8 + (2 * btn_w) as i16,
             "^X প্রস্থান",
@@ -6368,7 +5111,14 @@ fn render_nano_editor(p: &mut FramePainter, state: &SimState) {
         ui::rr(p, bx, act_y, bw, 30, 10, bg);
         ui::rrb(p, bx, act_y, bw, 30, 10, th.border);
         let tw = p.text_width(12.5, lbl, false);
-        p.draw_text_smooth(bx + ((bw as i16 - tw) / 2).max(2), act_y + 7, 12.5, lbl, fg, false);
+        p.draw_text_smooth(
+            bx + ((bw as i16 - tw) / 2).max(2),
+            act_y + 7,
+            12.5,
+            lbl,
+            fg,
+            false,
+        );
         p.register_button(bx, act_y, bw, 30, id);
     }
 }
@@ -6580,62 +5330,6 @@ fn render_app_terminal(p: &mut FramePainter, state: &SimState) {
     }
 }
 
-fn draw_phone_handset_icon(p: &mut FramePainter, cx: i16, cy: i16, color: u32) {
-    // Classic angled telephone handset icon
-    let segs = [
-        (-8.0f32, -6.0f32, -4.0f32, -10.0f32),
-        (-4.0, -10.0, -1.0, -6.0),
-        (-1.0, -6.0, -4.0, -3.0),
-        (-4.0, -3.0, 3.0, 4.0),
-        (3.0, 4.0, 6.0, 1.0),
-        (6.0, 1.0, 10.0, 4.0),
-        (10.0, 4.0, 6.0, 8.0),
-        (6.0, 8.0, -2.0, 2.0),
-        (-2.0, 2.0, -8.0, -6.0),
-    ];
-    for dy in -12..=12i16 {
-        for dx in -12..=12i16 {
-            let px = dx as f32;
-            let py = dy as f32;
-            let mut d = f32::MAX;
-            for &(x1, y1, x2, y2) in segs.iter() {
-                d = d.min(seg_dist(px, py, x1, y1, x2, y2));
-            }
-            let cov = (1.0 - (d - 1.4).max(0.0)).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                p.blend_px(cx + dx, cy + dy, color, (cov * 255.0) as u8);
-            }
-        }
-    }
-}
-
-fn draw_backspace_tag_icon(p: &mut FramePainter, cx: i16, cy: i16, bg: u32, fg: u32) {
-    // Left-pointing pentagon tag + 'X' inside (like Image 4)
-    for dy in -9..=9i16 {
-        let left_x = if dy.abs() <= 9 {
-            -13 + dy.abs() * 7 / 9
-        } else {
-            -6
-        };
-        for dx in left_x..=12i16 {
-            p.put_px(cx + dx, cy + dy, bg);
-        }
-    }
-    let segs = [(-2.0f32, -4.0f32, 6.0f32, 4.0f32), (6.0, -4.0, -2.0, 4.0)];
-    for dy in -6..=6i16 {
-        for dx in -5..=9i16 {
-            let px = dx as f32;
-            let py = dy as f32;
-            let d = seg_dist(px, py, segs[0].0, segs[0].1, segs[0].2, segs[0].3)
-                .min(seg_dist(px, py, segs[1].0, segs[1].1, segs[1].2, segs[1].3));
-            let cov = (1.0 - (d - 0.75).max(0.0)).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                p.blend_px(cx + dx, cy + dy, fg, (cov * 255.0) as u8);
-            }
-        }
-    }
-}
-
 fn draw_circle_outline_aa(
     p: &mut FramePainter,
     cx: f32,
@@ -6683,566 +5377,6 @@ fn draw_line_aa(
                 p.blend_px(px, py, color, (cov * 255.0) as u8);
             }
         }
-    }
-}
-
-fn render_app_phone(p: &mut FramePainter, state: &SimState) {
-    // Clean pastel-tinted white background like Image 3 & 4
-    p.fill_rect(0, 32, p.width as u16, (p.height - 82) as u16, 0xFAF6F9);
-
-    let has_number = !state.dial_number.is_empty();
-
-    let pw = p.width as i16;
-    let ph = p.height as i16;
-
-    // Top-right action icons
-    let icon_col = 0x1E2229u32;
-    let dot_x = pw - 35;
-    let search_cx = pw - 70;
-    let tag_cx = pw - 108;
-    let plus_x = pw - 150;
-    if has_number {
-        // '+' icon (add dialed number to contacts)
-        p.fill_rect(plus_x, 49, 13, 2, icon_col);
-        p.fill_rect(plus_x + 5, 44, 2, 13, icon_col);
-        p.register_button(plus_x - 6, 38, 28, 26, "phone_add_contact");
-        // Angled price/label tag icon (tag number as Work/VIP/Personal)
-        let tx = tag_cx as f32;
-        let ty = 50.0f32;
-        draw_line_aa(p, tx - 2.0, ty - 6.0, tx + 4.0, ty - 6.0, 1.3, icon_col);
-        draw_line_aa(p, tx + 4.0, ty - 6.0, tx + 4.0, ty, 1.3, icon_col);
-        draw_line_aa(p, tx + 4.0, ty, tx - 2.0, ty + 6.0, 1.3, icon_col);
-        draw_line_aa(p, tx - 2.0, ty + 6.0, tx - 7.0, ty + 1.0, 1.3, icon_col);
-        draw_line_aa(p, tx - 7.0, ty + 1.0, tx - 2.0, ty - 6.0, 1.3, icon_col);
-        p.fill_rect(tag_cx + 1, 46, 2, 2, icon_col);
-        p.register_button(tag_cx - 12, 38, 28, 26, "phone_tag_number");
-    }
-    // Search magnifier icon (anti-aliased circle + diagonal handle)
-    draw_circle_outline_aa(p, search_cx as f32 - 0.5, 48.5, 5.2, 1.4, icon_col);
-    draw_line_aa(
-        p,
-        search_cx as f32 + 3.5,
-        52.5,
-        search_cx as f32 + 8.0,
-        57.0,
-        1.5,
-        icon_col,
-    );
-    p.register_button(search_cx - 12, 38, 28, 26, "phone_tab_2");
-    // 3 vertical dots + orange notification dot
-    for i in 0..3i16 {
-        p.fill_rounded_rect(dot_x, 43 + i * 5, 3, 3, 1, icon_col);
-    }
-    p.fill_rounded_rect(dot_x + 8, 39, 6, 6, 3, 0xE66A2C);
-    p.register_button(dot_x - 8, 38, 28, 26, "phone_tab_1");
-
-    if state.phone_tab == 1 && !has_number {
-        // সাম্প্রতিক (Recents tab)
-        p.draw_text_smooth(18, 44, 18.0, "সাম্প্রতিক কল", COLOR_TEXT_HIGH, false);
-        let recents = [
-            (
-                "এক্সভার ৩ ত্রিমায়া",
-                "92399 07678",
-                "আজ, ০৯:২০ · ইনকামিং",
-                "9239907678",
-                COLOR_GREEN,
-            ),
-            (
-                "ওন ফিটনেস জিম",
-                "98300 32140",
-                "গতকাল · আউটগোয়িং",
-                "9830032140",
-                COLOR_BLUE,
-            ),
-            (
-                "অনির্বাণ সেনগুপ্ত",
-                "98765 43210",
-                "গতকাল · মিসড কল",
-                "9876543210",
-                COLOR_RED,
-            ),
-        ];
-        for (i, (name, num, meta, raw, col)) in recents.iter().enumerate() {
-            let ry = 82 + i as i16 * 66;
-            p.fill_rounded_rect(14, ry, (p.width - 28) as u16, 58, 12, 0xFFFFFF);
-            p.draw_rect_outline(14, ry, (p.width - 28) as u16, 58, 0xE8E2E8);
-            p.draw_text_smooth(26, ry + 10, 14.5, name, COLOR_TEXT_HIGH, false);
-            p.draw_text_smooth(26, ry + 32, 11.5, meta, *col, false);
-            let nw = p.text_width(12.0, num, true);
-            p.draw_text_smooth(
-                p.width as i16 - nw - 26,
-                ry + 20,
-                12.0,
-                num,
-                COLOR_TEXT_MED,
-                true,
-            );
-            p.register_button(
-                14,
-                ry,
-                (p.width - 28) as u16,
-                58,
-                &format!("phone_fill_{}", raw),
-            );
-        }
-    } else if state.phone_tab == 2 && !has_number {
-        // পরিচিতিগুলি (Contacts tab)
-        p.draw_text_smooth(18, 44, 18.0, "পরিচিতিগুলি", COLOR_TEXT_HIGH, false);
-        let max_vis = 8usize;
-        let max_scroll = state.phone_contacts.len().saturating_sub(max_vis);
-        let scroll = state.phone_scroll_offset.min(max_scroll);
-        for (i, (init, av_col, line1, _line2, num_disp, raw)) in state
-            .phone_contacts
-            .iter()
-            .skip(scroll)
-            .take(max_vis)
-            .enumerate()
-        {
-            let ry = 82 + i as i16 * 62;
-            p.fill_rounded_rect(14, ry, (p.width - 28) as u16, 54, 12, 0xFFFFFF);
-            p.draw_rect_outline(14, ry, (p.width - 28) as u16, 54, 0xE8E2E8);
-            p.fill_rounded_rect(22, ry + 9, 36, 36, 18, *av_col);
-            let iw = p.text_width(12.5, init, false);
-            p.draw_text_smooth(22 + (36 - iw) / 2, ry + 18, 12.5, init, 0xFFFFFF, false);
-            p.draw_text_smooth(66, ry + 10, 13.5, line1, COLOR_TEXT_HIGH, false);
-            p.draw_text_smooth(66, ry + 30, 11.5, num_disp, COLOR_TEXT_MED, true);
-            p.register_button(
-                14,
-                ry,
-                (p.width - 28) as u16,
-                54,
-                &format!("phone_fill_{}", raw),
-            );
-        }
-        if state.phone_contacts.len() > max_vis {
-            let track_y = 82i16;
-            let track_h = (max_vis as u16) * 62 - 8;
-            p.fill_rounded_rect(pw - 8, track_y, 4, track_h, 2, 0xE2E8F0);
-            let thumb_h = ((max_vis as f32 / state.phone_contacts.len() as f32) * track_h as f32)
-                .clamp(24.0, track_h as f32) as u16;
-            let ratio = if max_scroll > 0 {
-                scroll as f32 / max_scroll as f32
-            } else {
-                0.0
-            };
-            let thumb_y = track_y + (ratio * (track_h - thumb_h) as f32) as i16;
-            p.fill_rounded_rect(pw - 8, thumb_y, 4, thumb_h, 2, COLOR_BLUE);
-        }
-    } else {
-        // কীপ্যাড (Keypad tab — matches Image 3 when empty, Image 4 when digits typed)
-        if has_number {
-            let mut shown = 0usize;
-            for (init, av_col, line1, line2, num_disp, raw) in state.phone_contacts.iter() {
-                if raw.contains(&state.dial_number) || shown < 2 {
-                    let ry = 70 + (shown as i16) * 58;
-                    p.fill_rounded_rect(22, ry + 4, 36, 36, 18, *av_col);
-                    let iw = p.text_width(12.5, init, false);
-                    p.draw_text_smooth(22 + (36 - iw) / 2, ry + 13, 12.5, init, 0xFFFFFF, false);
-
-                    p.draw_text_smooth(68, ry + 2, 14.0, line1, 0x1B1F26, false);
-                    p.draw_text_smooth(68, ry + 22, 13.0, line2, 0x1B1F26, false);
-
-                    let nw = p.text_width(11.5, num_disp, true);
-                    p.draw_text_smooth(
-                        p.width as i16 - nw - 16,
-                        ry + 14,
-                        11.5,
-                        num_disp,
-                        0x6B7280,
-                        true,
-                    );
-                    p.register_button(
-                        16,
-                        ry,
-                        (p.width - 32) as u16,
-                        52,
-                        &format!("phone_fill_{}", raw),
-                    );
-
-                    shown += 1;
-                    if shown >= 2 {
-                        break;
-                    }
-                }
-            }
-
-            // Large centered dialed number (like "3" in Image 4)
-            let num_size = if state.dial_number.len() > 10 {
-                28.0
-            } else {
-                36.0
-            };
-            let dw = p.text_width(num_size, &state.dial_number, true);
-            let cx = pw / 2;
-            p.draw_text_smooth(
-                cx - dw / 2,
-                ph - 565,
-                num_size,
-                &state.dial_number,
-                0x111318,
-                true,
-            );
-        }
-
-        // Borderless clean 3x4 keypad grid dynamically positioned near bottom
-        let col_centers = [pw / 5, pw / 2, pw - pw / 5];
-        let base_grid_y = ph - 498;
-        let row_y = [
-            base_grid_y,
-            base_grid_y + 72,
-            base_grid_y + 144,
-            base_grid_y + 216,
-        ];
-        let keys = [
-            [("1", "مه"), ("2", "ABC"), ("3", "DEF")],
-            [("4", "GHI"), ("5", "JKL"), ("6", "MNO")],
-            [("7", "PQRS"), ("8", "TUV"), ("9", "WXYZ")],
-            [("*", ""), ("0", "+"), ("#", "")],
-        ];
-
-        for (r, row) in keys.iter().enumerate() {
-            for (c, &(digit, sub)) in row.iter().enumerate() {
-                let cx = col_centers[c];
-                let by = row_y[r];
-                let id = format!("dial_key_{}", digit);
-
-                let dw = p.text_width(27.0, digit, true);
-                p.draw_text_smooth(cx - dw / 2, by, 27.0, digit, 0x111318, true);
-
-                if digit == "1" {
-                    // Voicemail double-circle icon connected at bottom
-                    draw_circle_outline_aa(
-                        p,
-                        cx as f32 - 4.0,
-                        by as f32 + 36.5,
-                        2.6,
-                        1.1,
-                        0x7A757D,
-                    );
-                    draw_circle_outline_aa(
-                        p,
-                        cx as f32 + 4.0,
-                        by as f32 + 36.5,
-                        2.6,
-                        1.1,
-                        0x7A757D,
-                    );
-                    draw_line_aa(
-                        p,
-                        cx as f32 - 4.0,
-                        by as f32 + 39.1,
-                        cx as f32 + 4.0,
-                        by as f32 + 39.1,
-                        1.1,
-                        0x7A757D,
-                    );
-                } else if !sub.is_empty() {
-                    let sw = p.text_width(10.0, sub, true);
-                    p.draw_text_smooth(cx - sw / 2, by + 32, 10.0, sub, 0x6E6A72, true);
-                }
-
-                p.register_button(cx - 42, by - 4, 84, 58, &id);
-            }
-        }
-
-        // Call button row
-        let cx = pw / 2;
-        let call_y = ph - 200;
-        // Circular purple/lilac call button (diameter 60)
-        p.fill_rounded_rect(cx - 30, call_y, 60, 60, 30, 0xDF80F2);
-        draw_phone_handset_icon(p, cx, call_y + 30, 0xFFFFFF);
-        p.register_button(cx - 30, call_y, 60, 60, "phone_call");
-
-        if has_number {
-            // Left: Video call camera icon (lilac)
-            let vx = col_centers[0];
-            let vy = call_y + 30;
-            p.fill_rounded_rect(vx - 14, vy - 8, 20, 16, 4, 0xDF80F2);
-            p.fill_rect(vx + 6, vy - 4, 4, 8, 0xDF80F2);
-            p.fill_rect(vx + 10, vy - 6, 3, 12, 0xDF80F2);
-            p.register_button(vx - 24, vy - 18, 48, 36, "phone_call");
-
-            // Right: Dark backspace tag icon with white X
-            let bx = col_centers[2];
-            let by = call_y + 30;
-            draw_backspace_tag_icon(p, bx, by, 0x141416, 0xFFFFFF);
-            p.register_button(bx - 24, by - 18, 48, 36, "phone_del");
-        }
-    }
-
-    // Bottom floating pill tab bar when dial_number is empty (like Image 3)
-    if !has_number {
-        let pill_w = 252u16;
-        let pill_x = (pw - pill_w as i16) / 2;
-        let pill_y = ph - 114;
-        let pill_h = 50u16;
-        // Soft drop shadow + rounded pill background (no rectangular border)
-        p.fill_rounded_rect(pill_x, pill_y + 2, pill_w, pill_h, 25, 0xE6E0E8);
-        p.fill_rounded_rect(pill_x, pill_y, pill_w, pill_h, 25, 0xF3EFF5);
-
-        let tabs = [
-            (0usize, "কীপ্যাড"),
-            (1usize, "সাম্প্রতিক"),
-            (2usize, "পরিচিতিগুলি"),
-        ];
-        let seg_w = (pill_w / 3) as i16;
-        for &(idx, label) in tabs.iter() {
-            let tx = pill_x + idx as i16 * seg_w;
-            let active = state.phone_tab == idx;
-            if active {
-                p.fill_rounded_rect(
-                    tx + 3,
-                    pill_y + 3,
-                    (seg_w - 6) as u16,
-                    pill_h - 6,
-                    21,
-                    0xDEDCE0,
-                );
-            }
-            let fg = if active { 0x111318 } else { 0x3D4046 };
-            let ic_cx = tx + seg_w / 2;
-            let ic_cy = pill_y + 15;
-            if idx == 0 {
-                // 3x3 keypad dots + 1 bottom dot
-                for r in 0..3i16 {
-                    for c in -1..=1i16 {
-                        p.fill_rect(ic_cx + c * 4 - 1, ic_cy - 6 + r * 4, 2, 2, fg);
-                    }
-                }
-                p.fill_rect(ic_cx - 1, ic_cy + 6, 2, 2, fg);
-            } else if idx == 1 {
-                // Phone handset outline + incoming/outgoing arrow
-                draw_line_aa(
-                    p,
-                    ic_cx as f32 - 6.0,
-                    ic_cy as f32 - 2.0,
-                    ic_cx as f32 - 2.0,
-                    ic_cy as f32 + 5.0,
-                    1.4,
-                    fg,
-                );
-                draw_line_aa(
-                    p,
-                    ic_cx as f32 - 2.0,
-                    ic_cy as f32 + 5.0,
-                    ic_cx as f32 + 5.0,
-                    ic_cy as f32 + 5.0,
-                    1.4,
-                    fg,
-                );
-                draw_line_aa(
-                    p,
-                    ic_cx as f32,
-                    ic_cy as f32 - 1.0,
-                    ic_cx as f32 + 5.0,
-                    ic_cy as f32 - 6.0,
-                    1.3,
-                    fg,
-                );
-                p.fill_rect(ic_cx + 2, ic_cy - 6, 4, 1, fg);
-                p.fill_rect(ic_cx + 5, ic_cy - 6, 1, 4, fg);
-            } else {
-                // Contact person outline (round head + curved shoulders)
-                draw_circle_outline_aa(p, ic_cx as f32, ic_cy as f32 - 3.5, 3.0, 1.3, fg);
-                draw_line_aa(
-                    p,
-                    ic_cx as f32 - 5.5,
-                    ic_cy as f32 + 6.0,
-                    ic_cx as f32 - 3.5,
-                    ic_cy as f32 + 2.0,
-                    1.3,
-                    fg,
-                );
-                draw_line_aa(
-                    p,
-                    ic_cx as f32 - 3.5,
-                    ic_cy as f32 + 2.0,
-                    ic_cx as f32 + 3.5,
-                    ic_cy as f32 + 2.0,
-                    1.3,
-                    fg,
-                );
-                draw_line_aa(
-                    p,
-                    ic_cx as f32 + 3.5,
-                    ic_cy as f32 + 2.0,
-                    ic_cx as f32 + 5.5,
-                    ic_cy as f32 + 6.0,
-                    1.3,
-                    fg,
-                );
-                draw_line_aa(
-                    p,
-                    ic_cx as f32 - 5.5,
-                    ic_cy as f32 + 6.0,
-                    ic_cx as f32 + 5.5,
-                    ic_cy as f32 + 6.0,
-                    1.3,
-                    fg,
-                );
-            }
-
-            let lw = p.text_width(9.2, label, false);
-            p.draw_text_smooth(tx + (seg_w - lw) / 2, pill_y + 29, 9.2, label, fg, false);
-            p.register_button(
-                tx,
-                pill_y,
-                seg_w as u16,
-                pill_h,
-                &format!("phone_tab_{}", idx),
-            );
-        }
-    }
-
-    // Toast notification banner (success in green, duplicate/error in red)
-    if !state.phone_toast.is_empty() && !state.phone_saving_contact {
-        let toast_bg = if state.phone_toast_is_error {
-            0xDC2626
-        } else {
-            0x01875F
-        };
-        let ty = if has_number { ph - 132 } else { ph - 162 };
-        p.fill_rounded_rect(14, ty, (pw - 28) as u16, 36, 12, toast_bg);
-        let msg = safe_truncate(&state.phone_toast, 36);
-        let mw = p.text_width(12.0, &msg, false);
-        p.draw_text_smooth((pw - mw) / 2, ty + 10, 12.0, &msg, 0xFFFFFF, false);
-        p.register_button(14, ty, (pw - 28) as u16, 36, "phone_toast_close");
-    }
-
-    // Modal Dialog Box for Saving a Contact
-    if state.phone_saving_contact {
-        // Clear underlying buttons so clicks only hit the modal dialog
-        p.buttons.clear();
-        p.blend_rect(0, 32, pw as u16, (ph - 82) as u16, 0x0B0F19, 155);
-
-        let dx = 18i16;
-        let dy = 148i16;
-        let dw = (pw - 36) as u16;
-        let dh = 310u16;
-        p.fill_rounded_rect(dx, dy, dw, dh, 18, 0xFFFFFF);
-        p.draw_rect_outline(dx, dy, dw, dh, COLOR_BORDER);
-
-        p.draw_text_smooth(
-            dx + 16,
-            dy + 16,
-            16.5,
-            "নতুন পরিচিতি সংরক্ষণ",
-            COLOR_BLUE,
-            false,
-        );
-        p.draw_text_smooth(
-            dx + 16,
-            dy + 42,
-            13.0,
-            &format!("নম্বর: {}", state.dial_number),
-            COLOR_TEXT_MED,
-            false,
-        );
-
-        // Name Input Box
-        p.draw_text_smooth(
-            dx + 16,
-            dy + 72,
-            12.0,
-            "পরিচিতির নাম লিখুন:",
-            COLOR_TEXT_HIGH,
-            false,
-        );
-        p.fill_rounded_rect(dx + 16, dy + 94, dw - 32, 38, 10, 0xF8FAFC);
-        p.draw_rect_outline(dx + 16, dy + 94, dw - 32, 38, COLOR_BLUE);
-        let show_caret = (state.term_cursor_ticks / 25).is_multiple_of(2);
-        if state.phone_contact_name_input.is_empty() {
-            p.draw_text_smooth(
-                dx + 26,
-                dy + 105,
-                13.0,
-                "নাম লিখুন (যেমন: রাহুল সেন)...",
-                COLOR_TEXT_DIM,
-                false,
-            );
-            if show_caret {
-                p.fill_rect(dx + 26, dy + 104, 2, 18, COLOR_BLUE);
-            }
-        } else {
-            draw_text_with_overlay_caret(
-                p,
-                dx + 26,
-                dy + 105,
-                13.5,
-                &state.phone_contact_name_input,
-                "",
-                COLOR_TEXT_HIGH,
-                false,
-                show_caret,
-            );
-        }
-
-        // Quick Name Suggestion Chips
-        let quick_names = ["রাহুল সেন", "অফিস ডেস্ক", "প্রিয় বন্ধু", "ডাক্তার চেম্বার"];
-        let mut qx = dx + 16;
-        for qn in quick_names.iter() {
-            let qw = (p.text_width(10.0, qn, false) + 14) as u16;
-            if qx + (qw as i16) <= dx + (dw as i16) - 12 {
-                p.fill_rounded_rect(qx, dy + 140, qw, 24, 12, COLOR_SURFACE_ALT);
-                p.draw_text_smooth(qx + 7, dy + 145, 10.0, qn, COLOR_CYAN, false);
-                p.register_button(qx, dy + 140, qw, 24, &format!("phone_qname_{}", qn));
-                qx += (qw as i16) + 6;
-            }
-        }
-
-        // Category / Tag Selector
-        p.draw_text_smooth(
-            dx + 16,
-            dy + 176,
-            12.0,
-            "গ্রুপ ও ট্যাগ নির্বাচন করুন:",
-            COLOR_TEXT_HIGH,
-            false,
-        );
-        let tags = ["ব্যক্তিগত", "অফিস", "VIP ★"];
-        let tag_w = (dw - 44) / 3;
-        for (ti, t_lbl) in tags.iter().enumerate() {
-            let tx = dx + 16 + (ti as i16) * (tag_w as i16 + 6);
-            let active = state.phone_contact_tag == ti;
-            let (bg, fg) = if active {
-                (COLOR_BLUE, 0xFFFFFF)
-            } else {
-                (COLOR_SURFACE_ALT, COLOR_TEXT_MED)
-            };
-            p.draw_button(
-                tx,
-                dy + 198,
-                tag_w,
-                32,
-                t_lbl,
-                bg,
-                fg,
-                &format!("phone_dlg_tag_{}", ti),
-            );
-        }
-
-        // Cancel & Save Buttons
-        let btn_w = (dw - 42) / 2;
-        p.draw_button(
-            dx + 16,
-            dy + 252,
-            btn_w,
-            40,
-            "বাতিল",
-            0xFEE2E2,
-            COLOR_RED,
-            "phone_save_cancel",
-        );
-        p.draw_button(
-            dx + 26 + btn_w as i16,
-            dy + 252,
-            btn_w,
-            40,
-            "সংরক্ষণ করুন",
-            0x01875F,
-            0xFFFFFF,
-            "phone_save_confirm",
-        );
     }
 }
 
@@ -7458,1017 +5592,6 @@ fn render_in_call(p: &mut FramePainter, state: &SimState) {
     p.register_button(hx, hangup_y, hangup_size, hangup_size, "call_hangup");
 }
 
-fn render_app_messages(p: &mut FramePainter, state: &SimState) {
-    p.draw_text_smooth(16, 44, 20.0, "বার্তা (SMS)", COLOR_AMBER, false);
-    let bw = p.text_width(12.0, "রিয়েলটাইম", false);
-    p.draw_text_smooth(
-        p.width as i16 - bw - 12,
-        44,
-        12.0,
-        "রিয়েলটাইম",
-        COLOR_GREEN,
-        false,
-    );
-
-    let btn_w = (p.width - 32) as u16;
-    if state.sms_composing {
-        let half = (btn_w - 8) / 2;
-        p.draw_button(
-            16,
-            74,
-            half,
-            32,
-            "পাঠান (Send)",
-            COLOR_GREEN,
-            0xFFFFFF,
-            "msg_send",
-        );
-        if state.sms_selected_idx.is_some() {
-            let quarter = (half - 4) / 2;
-            p.draw_button(
-                16 + half as i16 + 8,
-                74,
-                quarter,
-                32,
-                "মুছুন",
-                COLOR_RED,
-                0xFFFFFF,
-                "msg_del",
-            );
-            p.draw_button(
-                16 + half as i16 + 8 + quarter as i16 + 4,
-                74,
-                quarter,
-                32,
-                "ব্যাক",
-                COLOR_SURFACE,
-                COLOR_TEXT_HIGH,
-                "msg_cancel",
-            );
-        } else {
-            p.draw_button(
-                16 + half as i16 + 8,
-                74,
-                half,
-                32,
-                "বাতিল (Cancel)",
-                COLOR_SURFACE,
-                COLOR_TEXT_HIGH,
-                "msg_cancel",
-            );
-        }
-
-        let cursor_char = if (state.term_cursor_ticks / 25).is_multiple_of(2) {
-            "|"
-        } else {
-            " "
-        };
-
-        p.fill_rect(16, 114, btn_w, 36, COLOR_SURFACE);
-        p.draw_rect_outline(
-            16,
-            114,
-            btn_w,
-            36,
-            if state.sms_focus_to {
-                COLOR_BLUE
-            } else {
-                COLOR_BORDER
-            },
-        );
-        let to_disp = if state.sms_focus_to && state.sms_selected_idx.is_none() {
-            format!("প্রাপক: {}{}", state.sms_input_to, cursor_char)
-        } else if state.sms_input_to.is_empty() {
-            "প্রাপক (নাম বা নম্বর)...".to_string()
-        } else {
-            format!("প্রাপক: {}", state.sms_input_to)
-        };
-        p.draw_text_smooth(24, 124, 14.0, &to_disp, COLOR_TEXT_HIGH, false);
-        p.register_button(16, 114, btn_w, 36, "msg_to_box");
-
-        if let Some(idx) = state.sms_selected_idx {
-            if let Some((_, prev_msg, prev_time)) = state.sms_threads.get(idx) {
-                p.fill_rounded_rect(16, 158, btn_w, 60, 8, COLOR_SURFACE_ALT);
-                p.draw_text_smooth(
-                    24,
-                    166,
-                    11.5,
-                    &format!("পূর্ববর্তী বার্তা ({}):", prev_time),
-                    COLOR_CYAN,
-                    false,
-                );
-                let prev_short = safe_truncate(prev_msg, 34);
-                p.draw_text_smooth(24, 188, 13.0, &prev_short, COLOR_TEXT_HIGH, false);
-            }
-        }
-
-        let body_y = if state.sms_selected_idx.is_some() {
-            226
-        } else {
-            158
-        };
-        let body_h = ((p.height as i16) - 64 - body_y).max(120) as u16;
-        p.fill_rect(16, body_y, btn_w, body_h, COLOR_SURFACE);
-        p.draw_rect_outline(
-            16,
-            body_y,
-            btn_w,
-            body_h,
-            if !state.sms_focus_to {
-                COLOR_BLUE
-            } else {
-                COLOR_BORDER
-            },
-        );
-        p.register_button(16, body_y, btn_w, body_h, "msg_body_box");
-
-        let body_disp = if !state.sms_focus_to || state.sms_selected_idx.is_some() {
-            format!("{}{}", state.sms_input_body, cursor_char)
-        } else if state.sms_input_body.is_empty() {
-            "বার্তা লিখুন...".to_string()
-        } else {
-            state.sms_input_body.clone()
-        };
-        for (i, line) in wrap_text_to_lines(p, &body_disp, (btn_w as i16) - 24, 14.0)
-            .iter()
-            .enumerate()
-            .take(10)
-        {
-            p.draw_text_smooth(
-                24,
-                body_y + 12 + (i as i16 * 22),
-                14.0,
-                line,
-                COLOR_TEXT_HIGH,
-                false,
-            );
-        }
-        return;
-    }
-
-    p.draw_button(
-        16,
-        78,
-        btn_w,
-        38,
-        "+ নতুন সুরক্ষিত বার্তা",
-        COLOR_ACCENT_BG,
-        COLOR_CYAN,
-        "msg_new",
-    );
-
-    let list_y = 130;
-    for (i, (sender, last_msg, time)) in state.sms_threads.iter().enumerate().take(6) {
-        let y = list_y + (i as i16 * 72);
-        p.fill_rect(16, y, btn_w, 64, COLOR_SURFACE);
-        p.draw_rect_outline(16, y, btn_w, 64, COLOR_BORDER);
-
-        p.draw_text_smooth(28, y + 12, 16.0, sender, COLOR_CYAN, false);
-        p.draw_text_smooth(
-            p.width as i16 - 80,
-            y + 12,
-            13.0,
-            time,
-            COLOR_TEXT_MED,
-            false,
-        );
-        let msg_short = safe_truncate(last_msg, 32);
-        p.draw_text_smooth(28, y + 36, 13.0, &msg_short, COLOR_TEXT_MED, false);
-
-        let id = format!("msg_thread_{}", i);
-        p.register_button(16, y, btn_w, 64, &id);
-    }
-}
-
-fn render_app_files(p: &mut FramePainter, state: &SimState) {
-    // Header bar
-    p.fill_rect(0, 36, p.width as u16, 44, COLOR_SURFACE);
-    p.fill_rect(0, 79, p.width as u16, 1, COLOR_BORDER);
-    p.draw_text_smooth(16, 45, 19.0, "ফাইল এক্সপ্লোরার", COLOR_TEXT_HIGH, false);
-
-    // Path breadcrumb formatted as clean virtual path (UTF-8 char-safe truncation)
-    let virtual_curr =
-        disk_to_virtual_display(&state.storage_root, &PathBuf::from(&state.current_path));
-    let char_count = virtual_curr.chars().count();
-    let path_short = if char_count > 36 {
-        let tail: String = virtual_curr.chars().skip(char_count - 33).collect();
-        format!("...{}", tail)
-    } else {
-        virtual_curr
-    };
-    p.fill_rect(0, 80, p.width as u16, 22, COLOR_SURFACE_ALT);
-    p.draw_text_smooth(
-        12,
-        83,
-        11.5,
-        &format!("পাথ: {}", path_short),
-        COLOR_CYAN,
-        false,
-    );
-
-    // Quick-nav bar
-    let bw = (p.width as u16 - 32) / 4;
-    let navs = [
-        ("হোম", "bm_home"),
-        ("উপরে", "bm_up"),
-        ("রুট", "bm_root"),
-        ("ডক্স", "bm_docs"),
-    ];
-    for (i, (lbl, id)) in navs.iter().enumerate() {
-        p.draw_button(
-            8 + i as i16 * (bw as i16 + 2),
-            106,
-            bw,
-            26,
-            lbl,
-            COLOR_SURFACE_ALT,
-            COLOR_CYAN,
-            id,
-        );
-    }
-
-    // File list
-    let list_w = (p.width - 16) as u16;
-    let mut list_y: i16 = 140;
-    let max_visible: usize = ((p.height as i16 - 140 - 60) / 48).max(1) as usize;
-
-    if let Ok(entries) = std::fs::read_dir(&state.current_path) {
-        let mut items: Vec<(String, bool, u64)> = entries
-            .flatten()
-            .map(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                let size = if !is_dir {
-                    e.metadata().map(|m| m.len()).unwrap_or(0)
-                } else {
-                    0
-                };
-                (name, is_dir, size)
-            })
-            .collect();
-        items.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-
-        if items.is_empty() {
-            p.draw_text_smooth(24, list_y + 16, 14.0, "ফোল্ডারটি ফাঁকা", COLOR_TEXT_DIM, false);
-        }
-
-        for (name, is_dir, size) in items.iter().take(max_visible) {
-            let row_bg = if (list_y / 48) % 2 == 0 {
-                COLOR_SURFACE
-            } else {
-                blend_pixel(COLOR_SURFACE, COLOR_BG, 30)
-            };
-            p.fill_rect(8, list_y, list_w, 44, row_bg);
-            p.fill_rect(8, list_y + 43, list_w, 1, COLOR_BORDER);
-
-            let (badge, icon_col) = if *is_dir {
-                ("DIR", COLOR_AMBER)
-            } else if name.ends_with(".mp4") || name.ends_with(".mkv") || name.ends_with(".avi") {
-                ("VID", 0xFF4500)
-            } else if name.ends_with(".mp3") || name.ends_with(".ogg") {
-                ("AUD", 0x00B4D8)
-            } else if name.ends_with(".html") || name.ends_with(".htm") {
-                ("WEB", COLOR_BLUE)
-            } else if name.ends_with(".rs") || name.ends_with(".c") || name.ends_with(".py") {
-                ("SRC", COLOR_GREEN)
-            } else if name.ends_with(".txt") || name.ends_with(".md") || name.ends_with(".json") {
-                ("DOC", COLOR_CYAN)
-            } else {
-                ("FILE", COLOR_TEXT_MED)
-            };
-            p.fill_rounded_rect(12, list_y + 11, 24, 20, 4, icon_col);
-            let bw = p.text_width(9.0, badge, true);
-            p.draw_text_smooth(12 + (24 - bw) / 2, list_y + 16, 9.0, badge, 0xFFFFFF, true);
-
-            // Char-safe truncation for Bengali and long filenames
-            let display_name = if name.chars().count() > 24 {
-                format!("{}...", safe_truncate(name, 21))
-            } else {
-                name.clone()
-            };
-            p.draw_text_smooth(
-                40,
-                list_y + 8,
-                13.5,
-                &display_name,
-                if *is_dir { COLOR_CYAN } else { COLOR_TEXT_HIGH },
-                false,
-            );
-
-            let meta = if *is_dir {
-                "ফোল্ডার".to_string()
-            } else if *size > 1_000_000 {
-                format!("{:.1} MB", *size as f64 / 1_000_000.0)
-            } else if *size > 1_000 {
-                format!("{} KB", size / 1_000)
-            } else {
-                format!("{} B", size)
-            };
-            p.draw_text_smooth(40, list_y + 26, 11.0, &meta, COLOR_TEXT_DIM, false);
-
-            let id = format!("file_open_{}", name);
-            p.register_button(8, list_y, list_w - 80, 44, &id);
-            if !is_dir {
-                p.draw_button(
-                    (p.width as i16) - 76,
-                    list_y + 8,
-                    68,
-                    28,
-                    "খোল",
-                    COLOR_SURFACE_ALT,
-                    COLOR_CYAN,
-                    &format!("file_act_{}", name),
-                );
-            }
-            list_y += 48;
-        }
-    } else {
-        p.draw_text_smooth(
-            24,
-            list_y + 16,
-            14.0,
-            &format!("ডিরেক্টরি পড়া যায়নি: {}", state.current_path),
-            COLOR_RED,
-            false,
-        );
-    }
-}
-
-fn render_app_settings(p: &mut FramePainter, state: &SimState) {
-    p.draw_text_smooth(16, 44, 20.0, "সেটিংস", COLOR_PURPLE, false);
-    let bw = p.text_width(12.0, "অনুরণ ১.৭", false);
-    p.draw_text_smooth(
-        p.width as i16 - bw - 12,
-        44,
-        12.0,
-        "অনুরণ ১.৭",
-        COLOR_CYAN,
-        false,
-    );
-
-    let card_w = (p.width - 32) as u16;
-    let mut y = 74;
-
-    // 1. Wi-Fi
-    p.fill_rect(16, y, card_w, 44, COLOR_SURFACE);
-    p.draw_rect_outline(16, y, card_w, 44, COLOR_BORDER);
-    p.draw_text_smooth(28, y + 13, 14.5, "ওয়াই-ফাই নেটওয়ার্ক", COLOR_TEXT_HIGH, false);
-    let (wf_stat, wf_col) = if state.wifi_enabled {
-        ("[ চালু ]", COLOR_GREEN)
-    } else {
-        ("[ বন্ধ ]", COLOR_TEXT_DIM)
-    };
-    p.draw_text_smooth((p.width as i16) - 78, y + 13, 13.5, wf_stat, wf_col, false);
-    p.register_button(16, y, card_w, 44, "toggle_wifi");
-    y += 50;
-
-    // 2. Mobile Cellular Network & 5G
-    p.fill_rect(16, y, card_w, 44, COLOR_SURFACE);
-    p.draw_rect_outline(16, y, card_w, 44, COLOR_BORDER);
-    p.draw_text_smooth(
-        28,
-        y + 13,
-        14.5,
-        "মোবাইল নেটওয়ার্ক ও ৫G",
-        COLOR_TEXT_HIGH,
-        false,
-    );
-    let (cel_stat, cel_col) = if state.cellular_enabled {
-        ("[ চালু ]", COLOR_CYAN)
-    } else {
-        ("[ বন্ধ ]", COLOR_TEXT_DIM)
-    };
-    p.draw_text_smooth(
-        (p.width as i16) - 78,
-        y + 13,
-        13.5,
-        cel_stat,
-        cel_col,
-        false,
-    );
-    p.register_button(16, y, card_w, 44, "toggle_cellular");
-    y += 50;
-
-    // 3. Signal Tower Strength Control
-    p.fill_rect(16, y, card_w, 44, COLOR_SURFACE);
-    p.draw_rect_outline(16, y, card_w, 44, COLOR_BORDER);
-    p.draw_text_smooth(
-        28,
-        y + 13,
-        14.5,
-        "নেটওয়ার্ক টাওয়ার শক্তি",
-        COLOR_TEXT_HIGH,
-        false,
-    );
-    let sig_text = if state.cellular_enabled {
-        format!(
-            "[ {} বার ]",
-            to_bengali_digits(&state.cellular_signal_level.to_string())
-        )
-    } else {
-        "[ কোনো সিগন্যাল নেই ]".to_string()
-    };
-    let sig_col = match state.cellular_signal_level {
-        4 | 3 => COLOR_GREEN,
-        2 => COLOR_BLUE,
-        1 => COLOR_AMBER,
-        _ => COLOR_RED,
-    };
-    p.draw_text_smooth(
-        (p.width as i16) - 95,
-        y + 13,
-        13.0,
-        &sig_text,
-        sig_col,
-        false,
-    );
-    p.register_button(16, y, card_w, 44, "cycle_signal");
-    y += 50;
-
-    // 4. Bluetooth
-    p.fill_rect(16, y, card_w, 44, COLOR_SURFACE);
-    p.draw_rect_outline(16, y, card_w, 44, COLOR_BORDER);
-    p.draw_text_smooth(28, y + 13, 14.5, "ব্লুটুথ সংযোগ", COLOR_TEXT_HIGH, false);
-    let (bt_stat, bt_col) = if state.bt_enabled {
-        ("[ চালু ]", COLOR_GREEN)
-    } else {
-        ("[ বন্ধ ]", COLOR_TEXT_DIM)
-    };
-    p.draw_text_smooth((p.width as i16) - 78, y + 13, 13.5, bt_stat, bt_col, false);
-    p.register_button(16, y, card_w, 44, "toggle_bt");
-    y += 50;
-
-    // 5. SoftBus Device Mesh
-    p.fill_rect(16, y, card_w, 44, COLOR_SURFACE);
-    p.draw_rect_outline(16, y, card_w, 44, COLOR_BORDER);
-    p.draw_text_smooth(28, y + 13, 14.5, "সফটবাস ডিভাইস মেশ", COLOR_TEXT_HIGH, false);
-    let (sb_stat, sb_col) = if state.softbus_enabled {
-        ("[ চালু ]", COLOR_CYAN)
-    } else {
-        ("[ বন্ধ ]", COLOR_TEXT_DIM)
-    };
-    p.draw_text_smooth((p.width as i16) - 78, y + 13, 13.5, sb_stat, sb_col, false);
-    p.register_button(16, y, card_w, 44, "toggle_softbus");
-    y += 50;
-
-    // 6. Location
-    p.fill_rect(16, y, card_w, 44, COLOR_SURFACE);
-    p.draw_rect_outline(16, y, card_w, 44, COLOR_BORDER);
-    p.draw_text_smooth(28, y + 13, 14.5, "লোকেশন (GPS)", COLOR_TEXT_HIGH, false);
-    let (loc_stat, loc_col) = if state.location_enabled {
-        ("[ চালু ]", COLOR_GREEN)
-    } else {
-        ("[ বন্ধ ]", COLOR_TEXT_DIM)
-    };
-    p.draw_text_smooth(
-        (p.width as i16) - 78,
-        y + 13,
-        13.5,
-        loc_stat,
-        loc_col,
-        false,
-    );
-    p.register_button(16, y, card_w, 44, "toggle_location");
-    y += 50;
-
-    // 7. Screen Lock Security (PIN / Password / Pattern + Lock Now)
-    p.fill_rect(16, y, card_w, 86, COLOR_SURFACE);
-    p.draw_rect_outline(16, y, card_w, 86, COLOR_BORDER);
-    p.draw_text_smooth(
-        28,
-        y + 10,
-        14.5,
-        "স্ক্রিন লক ও নিরাপত্তা (Screen Lock)",
-        COLOR_PURPLE,
-        false,
-    );
-    p.draw_button(
-        (p.width as i16) - 96,
-        y + 8,
-        72,
-        26,
-        "এখনই লক",
-        COLOR_SURFACE_ALT,
-        COLOR_AMBER,
-        "nav_lock",
-    );
-
-    let modes = [(0u8, "পিন (PIN)"), (1u8, "পাসওয়ার্ড"), (2u8, "প্যাটার্ন")];
-    let mw = ((card_w - 32) / 3) as i16;
-    for (i, &(m_id, m_lbl)) in modes.iter().enumerate() {
-        let mx = 24 + (i as i16) * (mw + 8);
-        let active = state.lock_mode == m_id;
-        let bg = if active {
-            COLOR_PURPLE
-        } else {
-            COLOR_SURFACE_ALT
-        };
-        let fg = if active { 0xFFFFFF } else { COLOR_TEXT_HIGH };
-        p.draw_button(
-            mx,
-            y + 44,
-            mw as u16,
-            30,
-            m_lbl,
-            bg,
-            fg,
-            &format!("lock_mode_{}", m_id),
-        );
-    }
-    y += 96;
-
-    // 8. System Info Card
-    p.fill_rect(16, y, card_w, 104, COLOR_SURFACE);
-    p.draw_rect_outline(16, y, card_w, 104, COLOR_BORDER);
-    p.draw_text_smooth(28, y + 10, 15.5, "অনুরণ ওএস তথ্য", COLOR_CYAN, false);
-    p.draw_text_smooth(
-        28,
-        y + 34,
-        12.5,
-        "ভার্সন: Onuron OS 1.7.0 (S25 & QEMU)",
-        COLOR_TEXT_MED,
-        false,
-    );
-    p.draw_text_smooth(
-        28,
-        y + 54,
-        12.5,
-        "HAL: NilHAL v2 (Dynamic Vector)",
-        COLOR_GREEN,
-        false,
-    );
-    p.draw_text_smooth(
-        28,
-        y + 74,
-        12.5,
-        "সময় অঞ্চল: IST (UTC+5:30)",
-        COLOR_TEXT_MED,
-        false,
-    );
-}
-
-// ─── 10. NilPkg Package Store Screen ──────────────────────────────────────────
-fn render_app_nilpkg(p: &mut FramePainter, state: &SimState) {
-    p.draw_text_smooth(16, 44, 20.0, "নীলপ্যাকেজ স্টোর (NilPkg)", COLOR_CYAN, false);
-    let cnt = format!(
-        "{}টি সক্রিয়",
-        to_bengali_digits(&state.installed_pkgs.len().to_string())
-    );
-    p.draw_text_smooth(250, 44, 12.0, &cnt, COLOR_GREEN, false);
-
-    let card_w = (p.width - 32) as u16;
-    let packages = [
-        ("org.onuron.notes", "নীলাং স্মার্ট নোটবুক (.nilax)", COLOR_AMBER),
-        (
-            "org.onuron.calculator",
-            "আলাপ সায়েন্টিফিক ক্যালকুলেটর (.nilax)",
-            COLOR_BLUE,
-        ),
-        (
-            "org.onuron.hello",
-            "অনুরণ নেটিভ স্যান্ডবক্স ডেমো (.nilax)",
-            COLOR_CYAN,
-        ),
-        ("org.videolan.vlc", "ভিএলসি মিডিয়া প্লেয়ার (VLC)", COLOR_VLC),
-        (
-            "org.mozilla.fenix",
-            "নীলজার ওয়েব ব্রাউজার (Chromium)",
-            COLOR_FOX,
-        ),
-    ];
-
-    let mut y = 76;
-    for (id_name, desc, tag_color) in packages {
-        p.fill_rect(16, y, card_w, 62, COLOR_SURFACE);
-        p.draw_rect_outline(16, y, card_w, 62, COLOR_BORDER);
-        p.fill_rect(16, y, 4, 62, tag_color);
-
-        let is_installed = state.is_pkg_installed(id_name);
-        p.draw_text_smooth(26, y + 10, 14.0, id_name, COLOR_TEXT_HIGH, false);
-        p.draw_text_smooth(26, y + 34, 12.0, desc, COLOR_TEXT_MED, false);
-
-        if is_installed {
-            p.draw_button(
-                (p.width as i16) - 148,
-                y + 15,
-                62,
-                30,
-                "ওপেন",
-                COLOR_ACCENT_BG,
-                COLOR_CYAN,
-                &format!("pkg_act_{}", id_name),
-            );
-            p.draw_button(
-                (p.width as i16) - 80,
-                y + 15,
-                64,
-                30,
-                "মুছুন",
-                COLOR_SURFACE_ALT,
-                COLOR_RED,
-                &format!("pkg_rem_{}", id_name),
-            );
-        } else {
-            p.draw_button(
-                (p.width as i16) - 96,
-                y + 15,
-                80,
-                30,
-                "ইনস্টল",
-                COLOR_GREEN,
-                0xFFFFFF,
-                &format!("pkg_act_{}", id_name),
-            );
-        }
-        y += 70;
-    }
-}
-
-// ─── 11. SoftBus Distributed Device Mesh Screen ───────────────────────────────
-fn render_app_softbus(p: &mut FramePainter, state: &SimState) {
-    p.draw_text_smooth(16, 44, 20.0, "সফটবাস ডিভাইস মেশ", COLOR_CYAN, false);
-    p.draw_text_smooth(
-        250,
-        44,
-        12.0,
-        if state.softbus_enabled {
-            "মেশ সক্রিয়"
-        } else {
-            "মেশ বন্ধ"
-        },
-        if state.softbus_enabled {
-            COLOR_GREEN
-        } else {
-            COLOR_RED
-        },
-        false,
-    );
-    p.draw_text_smooth(16, 70, 12.0, &state.softbus_status, COLOR_TEXT_MED, false);
-
-    let card_w = (p.width - 32) as u16;
-    let devices = [
-        (
-            "onuron-host-node",
-            "লোকাল হোস্ট নোড — ফাইল ড্রপ ও ক্লিপবোর্ড প্রস্তুত",
-            COLOR_GREEN,
-            "host",
-        ),
-        (
-            "onuron-qemu-vm",
-            "QEMU ভার্চুয়াল নোড (QUIC :7979) — হ্যান্ডঅফ প্রস্তুত",
-            COLOR_CYAN,
-            "qemu",
-        ),
-        (
-            "onuron-s25-lab",
-            "S25 হোস্টেড রানটাইম ব্রিজ — ডিসপ্লে শেয়ারিং",
-            COLOR_AMBER,
-            "s25",
-        ),
-    ];
-
-    let mut y = 98;
-    for (name, caps, color, short) in devices {
-        p.fill_rect(16, y, card_w, 72, COLOR_SURFACE);
-        p.draw_rect_outline(16, y, card_w, 72, COLOR_BORDER);
-        p.fill_rounded_rect(16, y, 4, 72, 2, color);
-
-        p.draw_text_smooth(28, y + 12, 15.0, name, COLOR_TEXT_HIGH, false);
-        p.draw_text_smooth(28, y + 34, 11.5, caps, COLOR_TEXT_MED, false);
-
-        let btn_x = (p.width as i16) - 100;
-        p.draw_button(
-            btn_x,
-            y + 18,
-            84,
-            32,
-            "ফাইল ড্রপ",
-            COLOR_ACCENT_BG,
-            COLOR_CYAN,
-            &format!("sb_drop_{}", short),
-        );
-        y += 82;
-    }
-
-    let act_y = y + 10;
-    p.draw_button(
-        16,
-        act_y,
-        card_w,
-        42,
-        "নেটওয়ার্ক ও নোড স্ক্যান করুন (Scan Mesh)",
-        COLOR_SURFACE_ALT,
-        COLOR_CYAN,
-        "sb_scan",
-    );
-}
-
-fn render_app_android(p: &mut FramePainter, state: &SimState) {
-    let pw = p.width as i16;
-    let ph = p.height as i16;
-
-    // 1. If an Android app is currently running inside the container, render its top chrome + embedded WebView2 viewport
-    if let Some(idx) = state.android_running_app {
-        if let Some(app) = state.android_store_apps.get(idx) {
-            p.fill_rect(0, 32, pw as u16, 48, 0xFFFFFF);
-            p.fill_rect(0, 79, pw as u16, 1, COLOR_BORDER);
-
-            // Back to Store button
-            p.draw_button(
-                8,
-                40,
-                68,
-                32,
-                "< স্টোর",
-                0xE8EDF4,
-                COLOR_TEXT_HIGH,
-                "android_close_app",
-            );
-
-            // App Icon badge + Name + Package ID
-            p.fill_rounded_rect(82, 40, 32, 32, 8, app.accent);
-            let ilw = p.text_width(11.0, &app.icon_label, true);
-            p.draw_text_smooth(
-                82 + (32 - ilw) / 2,
-                48,
-                11.0,
-                &app.icon_label,
-                0xFFFFFF,
-                true,
-            );
-
-            p.draw_text_smooth(120, 39, 13.5, &app.name, COLOR_TEXT_HIGH, false);
-            p.draw_text_smooth(
-                120,
-                57,
-                10.0,
-                &format!("{} · v{}", app.pkg_id, app.version),
-                COLOR_GREEN,
-                true,
-            );
-
-            // Reload button on right
-            p.draw_button(
-                pw - 64,
-                40,
-                54,
-                32,
-                "রিলোড",
-                COLOR_ACCENT_BG,
-                COLOR_BLUE,
-                "android_reload_app",
-            );
-
-            // Viewport container for live Android app execution (y = 82 .. ph - 54)
-            let vw = (pw - 8) as u16;
-            let vh = (ph - 82 - 54).max(200) as u16;
-            p.fill_rect(4, 82, vw, vh, 0xFFFFFF);
-            p.draw_rect_outline(3, 81, vw + 2, vh + 2, COLOR_BORDER);
-            p.draw_text_smooth(
-                20,
-                106,
-                13.5,
-                &format!("চালু হচ্ছে: {} ({})...", app.name, app.runtime_url),
-                COLOR_TEXT_MED,
-                false,
-            );
-            return;
-        }
-    }
-
-    // 2. Google Play Store Header & Search Bar
-    p.fill_rect(0, 32, pw as u16, 88, 0xFFFFFF);
-    p.fill_rect(0, 119, pw as u16, 1, COLOR_BORDER);
-
-    // Play Store triangle badge (drawn as anti-aliased right-pointing triangle)
-    p.fill_rounded_rect(14, 40, 28, 28, 7, 0x01875F);
-    draw_line_aa(p, 24.0, 48.0, 33.0, 54.0, 1.8, 0xFFFFFF);
-    draw_line_aa(p, 33.0, 54.0, 24.0, 60.0, 1.8, 0xFFFFFF);
-    draw_line_aa(p, 24.0, 60.0, 24.0, 48.0, 1.8, 0xFFFFFF);
-    p.draw_text_smooth(48, 40, 17.5, "Google Play ও F-Droid স্টোর", 0x01875F, false);
-    p.draw_text_smooth(48, 60, 10.5, &state.android_status, COLOR_TEXT_MED, false);
-
-    // Server Sync Button
-    p.draw_button(
-        pw - 86,
-        40,
-        74,
-        28,
-        "সিঙ্ক করুন",
-        0xE6F4EA,
-        0x01875F,
-        "android_sync_server",
-    );
-
-    // Search bar + Category Filter Tabs
-    let search_w = (pw - 28) as u16;
-    p.fill_rounded_rect(14, 78, search_w, 34, 17, 0xF1F3F4);
-    p.draw_rect_outline(
-        14,
-        78,
-        search_w,
-        34,
-        if state.android_search_focused {
-            0x01875F
-        } else {
-            0xE1E5EC
-        },
-    );
-    let cursor = if state.android_search_focused && (state.term_cursor_ticks / 25).is_multiple_of(2) {
-        "|"
-    } else {
-        ""
-    };
-    let search_txt = if state.android_search_query.is_empty() && !state.android_search_focused {
-        "অ্যাপ বা গেম খুঁজুন (Search Play Store)...".to_string()
-    } else {
-        format!("{}{}", state.android_search_query, cursor)
-    };
-    let s_fg = if state.android_search_query.is_empty() && !state.android_search_focused {
-        COLOR_TEXT_DIM
-    } else {
-        COLOR_TEXT_HIGH
-    };
-    p.draw_text_smooth(28, 87, 12.5, &search_txt, s_fg, false);
-    p.register_button(14, 78, search_w - 48, 34, "android_search_box");
-    if !state.android_search_query.is_empty() {
-        p.draw_button(
-            pw - 56,
-            81,
-            38,
-            28,
-            "X",
-            0xE2E8F0,
-            COLOR_RED,
-            "android_search_clear",
-        );
-    }
-
-    // Category tabs
-    let tabs = [
-        (0usize, "সব অ্যাপ"),
-        (1usize, "ইনস্টল করা"),
-        (2usize, "সোশ্যাল ও মিডিয়া"),
-        (3usize, "গেমস ও টুলস"),
-    ];
-    let mut tx = 14i16;
-    let tab_y = 126i16;
-    for &(t_idx, lbl) in tabs.iter() {
-        let tw = (p.text_width(11.5, lbl, false) + 20) as u16;
-        let active = state.android_tab == t_idx;
-        let bg = if active { 0x01875F } else { 0xFFFFFF };
-        let fg = if active { 0xFFFFFF } else { COLOR_TEXT_MED };
-        p.fill_rounded_rect(tx, tab_y, tw, 28, 14, bg);
-        if !active {
-            p.draw_rect_outline(tx, tab_y, tw, 28, COLOR_BORDER);
-        }
-        p.draw_text_smooth(tx + 10, tab_y + 6, 11.5, lbl, fg, false);
-        p.register_button(tx, tab_y, tw, 28, &format!("android_tab_{}", t_idx));
-        tx += tw as i16 + 6;
-    }
-
-    // App List Cards
-    let card_w = (pw - 28) as u16;
-    let mut y = 162i16;
-    let q_lower = state.android_search_query.trim().to_lowercase();
-    let mut match_count = 0usize;
-
-    for (idx, app) in state.android_store_apps.iter().enumerate() {
-        let installed = state.is_android_installed(&app.pkg_id);
-        if state.android_tab == 1 && !installed {
-            continue;
-        }
-        if state.android_tab == 2 && app.category != "সোশ্যাল" && app.category != "মিডিয়া"
-        {
-            continue;
-        }
-        if state.android_tab == 3 && app.category != "গেমস" && app.category != "টুলস"
-        {
-            continue;
-        }
-        if !q_lower.is_empty()
-            && !app.name.to_lowercase().contains(&q_lower)
-            && !app.pkg_id.to_lowercase().contains(&q_lower)
-            && !app.developer.to_lowercase().contains(&q_lower)
-        {
-            continue;
-        }
-        match_count += 1;
-
-        if y + 66 > ph - 54 {
-            break;
-        }
-
-        p.fill_rounded_rect(14, y, card_w, 64, 12, 0xFFFFFF);
-        p.draw_rect_outline(14, y, card_w, 64, COLOR_BORDER);
-
-        // Squircle App Icon
-        p.fill_rounded_rect(24, y + 10, 44, 44, 11, app.accent);
-        let ilw = p.text_width(13.0, &app.icon_label, true);
-        p.draw_text_smooth(
-            24 + (44 - ilw) / 2,
-            y + 23,
-            13.0,
-            &app.icon_label,
-            0xFFFFFF,
-            true,
-        );
-
-        // App Title, Developer, Rating & Size
-        let app_title_short = safe_truncate(&app.name, 26);
-        p.draw_text_smooth(78, y + 8, 13.2, &app_title_short, COLOR_TEXT_HIGH, false);
-        p.draw_text_smooth(
-            78,
-            y + 27,
-            11.0,
-            &format!("{} · {}", app.developer, app.category),
-            COLOR_TEXT_MED,
-            false,
-        );
-        p.draw_text_smooth(
-            78,
-            y + 44,
-            10.5,
-            &format!("{}  ·  {}  ·  v{}", app.rating, app.size, app.version),
-            0x01875F,
-            false,
-        );
-
-        if installed {
-            // Open (চালান) and Uninstall (মুছুন) buttons
-            p.draw_button(
-                pw - 138,
-                y + 17,
-                60,
-                30,
-                "চালান",
-                0x01875F,
-                0xFFFFFF,
-                &format!("android_open_{}", idx),
-            );
-            p.draw_button(
-                pw - 72,
-                y + 17,
-                50,
-                30,
-                "মুছুন",
-                0xFEE2E2,
-                COLOR_RED,
-                &format!("android_uninst_{}", idx),
-            );
-        } else {
-            // Install (ইনস্টল) button
-            p.draw_button(
-                pw - 96,
-                y + 17,
-                74,
-                30,
-                "ইনস্টল",
-                0x01875F,
-                0xFFFFFF,
-                &format!("android_inst_{}", idx),
-            );
-        }
-
-        y += 70;
-    }
-
-    // Dynamic Global Play Store & F-Droid Server Search fallback card when a query isn't in local list
-    if !q_lower.is_empty() && (match_count == 0 || y + 106 <= ph - 54) {
-        p.fill_rounded_rect(14, y, card_w, 96, 14, 0xE6F4EA);
-        p.draw_rect_outline(14, y, card_w, 96, 0x01875F);
-        p.draw_text_smooth(
-            26,
-            y + 12,
-            13.5,
-            &format!(
-                "গ্লোবাল Play Store রেপোতে '{}' খুঁজছেন?",
-                state.android_search_query.trim()
-            ),
-            0x01875F,
-            false,
-        );
-        p.draw_text_smooth(
-            26,
-            y + 32,
-            11.5,
-            "সার্ভার থেকে সরাসরি APK ডাউনলোড ও আলাদা স্যান্ডবক্সে ইনস্টল করুন",
-            COLOR_TEXT_MED,
-            false,
-        );
-        p.draw_button(
-            26,
-            y + 54,
-            card_w - 24,
-            32,
-            "সার্ভার থেকে খুঁজে স্টোরে আনুন ও ইনস্টল করুন",
-            0x01875F,
-            0xFFFFFF,
-            "android_fetch_remote",
-        );
-    }
-}
-
 // ─── Input Callback Handler ───────────────────────────────────────────────────
 struct InputHandler {
     typed_chars: Arc<Mutex<Vec<char>>>,
@@ -8583,13 +5706,8 @@ fn export_ui(
             state.theme_mode = pal as u8;
             buffer.fill(get_theme(pal).bg);
             {
-                let mut painter = FramePainter::new(
-                    &mut buffer,
-                    SCREEN_WIDTH,
-                    SCREEN_HEIGHT,
-                    fonts,
-                    pal,
-                );
+                let mut painter =
+                    FramePainter::new(&mut buffer, SCREEN_WIDTH, SCREEN_HEIGHT, fonts, pal);
                 paint_screen(&mut painter, state);
             }
             save_bmp(
@@ -8640,9 +5758,7 @@ fn paint_screen(painter: &mut FramePainter, state: &SimState) {
         Screen::SettingsBattery => screens::render_settings_battery(painter, state),
         Screen::SettingsStorage => screens::render_settings_storage(painter, state),
         Screen::SettingsLanguage => screens::render_settings_language(painter, state),
-        Screen::SettingsAccessibility => {
-            screens::render_settings_accessibility(painter, state)
-        }
+        Screen::SettingsAccessibility => screens::render_settings_accessibility(painter, state),
         Screen::SettingsVpn => screens::render_settings_vpn(painter, state),
         Screen::SettingsBackup => screens::render_settings_backup(painter, state),
         Screen::SettingsUpdate => screens::render_settings_update(painter, state),
@@ -8857,6 +5973,7 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
     } else if id == "home_page_prev" {
         state.home_page = 0;
     } else if id == "nav_home" {
+        state.show_touch_kbd = false;
         state.screen = Screen::Home;
     } else if id == "nav_back" {
         if state.screen == Screen::InCall {
@@ -8911,9 +6028,7 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
         } else if state.screen == Screen::AppAndroid {
             if state.android_running_app.is_some() {
                 state.android_running_app = None;
-            } else if !state.android_search_query.is_empty()
-                || state.android_search_focused
-            {
+            } else if !state.android_search_query.is_empty() || state.android_search_focused {
                 state.android_search_query.clear();
                 state.android_search_focused = false;
             } else if state.android_tab != 0 {
@@ -8929,6 +6044,7 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
             state.screen = Screen::Home;
         }
     } else if id == "nav_lock" {
+        state.show_touch_kbd = false;
         state.pin_input.clear();
         state.lock_error = false;
         state.screen = Screen::Lockscreen;
@@ -8952,8 +6068,7 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
             if idx < state.recent_apps.len() {
                 state.recent_apps.remove(idx);
                 let max_sc = recent_max_scroll(state);
-                state.recents_scroll_offset =
-                    state.recents_scroll_offset.min(max_sc);
+                state.recents_scroll_offset = state.recents_scroll_offset.min(max_sc);
             }
         }
     } else if id.starts_with("recent_open_") {
@@ -9018,13 +6133,11 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
         }
     } else if id == "disp_bright_slider" {
         let card_w = ((SCREEN_WIDTH as i16) - 48).max(1) as u32;
-        let ratio =
-            (((px - 42).max(0) as u32) * 100 / (card_w - 36)).clamp(15, 100);
+        let ratio = (((px - 42).max(0) as u32) * 100 / (card_w - 36)).clamp(15, 100);
         state.brightness_level = ratio as u8;
     } else if id == "disp_font_slider" {
         let card_w = ((SCREEN_WIDTH as i16) - 48).max(1) as u32;
-        let ratio =
-            (((px - 42).max(0) as u32) * 100 / (card_w - 36)).clamp(25, 150);
+        let ratio = (((px - 42).max(0) as u32) * 100 / (card_w - 36)).clamp(25, 150);
         state.font_size_pct = ratio as u8;
     } else if id == "theme_light" {
         state.theme_mode = 0;
@@ -9063,18 +6176,19 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
     } else if id == "sub_back" {
         state.screen = Screen::AppSettings;
     } else if id == "bright_bar" {
-        let ratio = (((px - 28).max(0) as u32) * 100
-            / ((SCREEN_WIDTH as u32) - 56).max(1))
-        .clamp(15, 100);
+        let ratio =
+            (((px - 28).max(0) as u32) * 100 / ((SCREEN_WIDTH as u32) - 56).max(1)).clamp(15, 100);
         state.brightness_level = ratio as u8;
     } else if id == "vol_bar" {
-        let ratio = (((px - 28).max(0) as u32) * 100
-            / ((SCREEN_WIDTH as u32) - 56).max(1))
-        .clamp(0, 100);
+        let ratio =
+            (((px - 28).max(0) as u32) * 100 / ((SCREEN_WIDTH as u32) - 56).max(1)).clamp(0, 100);
         state.volume_level = ratio as u8;
         #[cfg(target_os = "windows")]
         {
-            let js = format!("document.querySelectorAll('video, audio').forEach(m => {{ m.volume = {:.2}; }});", state.volume_level as f32 / 100.0);
+            let js = format!(
+                "document.querySelectorAll('video, audio').forEach(m => {{ m.volume = {:.2}; }});",
+                state.volume_level as f32 / 100.0
+            );
             wv.eval_all(&js);
         }
     } else if id.starts_with("home_android_") {
@@ -9145,17 +6259,14 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
     } else if id == "mem_back" {
         state.mem_opening = false;
     } else if id == "mem_prev" {
-        state.mem_idx = (state.mem_idx + memories::MEMORIES_COUNT - 1)
-            % memories::MEMORIES_COUNT;
+        state.mem_idx = (state.mem_idx + memories::MEMORIES_COUNT - 1) % memories::MEMORIES_COUNT;
     } else if id == "mem_next" {
         state.mem_idx = (state.mem_idx + 1) % memories::MEMORIES_COUNT;
     } else if id == "mem_rail_prev" {
-        state.mem_rail_offset = (state.mem_rail_offset + memories::MEMORIES_COUNT
-            - 1)
-            % memories::MEMORIES_COUNT;
-    } else if id == "mem_rail_next" {
         state.mem_rail_offset =
-            (state.mem_rail_offset + 1) % memories::MEMORIES_COUNT;
+            (state.mem_rail_offset + memories::MEMORIES_COUNT - 1) % memories::MEMORIES_COUNT;
+    } else if id == "mem_rail_next" {
+        state.mem_rail_offset = (state.mem_rail_offset + 1) % memories::MEMORIES_COUNT;
     } else if id == "mem_share" {
         state.mem_toast = 110;
     } else if let Some(rest) = id.strip_prefix("mem_tab_") {
@@ -9184,12 +6295,7 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
         state.sms_composing = false;
         state.sms_selected_idx = None;
         state.screen = Screen::AppMessages;
-        state.record_recent_app(
-            "app_messages",
-            "বার্তা (SMS)",
-            "সুরক্ষিত বার্তা ও চ্যাট",
-            COLOR_AMBER,
-        );
+        state.record_recent_app("app_messages", "বার্তা (SMS)", "সুরক্ষিত বার্তা ও চ্যাট", COLOR_AMBER);
     } else if id == "msg_new" {
         state.sms_composing = true;
         state.sms_selected_idx = None;
@@ -9248,12 +6354,7 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
     } else if id == "app_notes" {
         state.notes_editing = false;
         state.screen = Screen::AppNotes;
-        state.record_recent_app(
-            "app_notes",
-            "স্মার্ট নোটস",
-            "নীলাং ডকুমেন্ট ও নোটবুক",
-            COLOR_AMBER,
-        );
+        state.record_recent_app("app_notes", "স্মার্ট নোটস", "নীলাং ডকুমেন্ট ও নোটবুক", COLOR_AMBER);
     } else if id == "notes_new" {
         state.notes_editing = true;
         state.notes_editing_title = true;
@@ -9407,10 +6508,8 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
                 }
                 state.browser_web_lines = web_lines;
                 if state.browser_active_tab < state.browser_tabs.len() {
-                    state.browser_tabs[state.browser_active_tab].title =
-                        name.to_string();
-                    state.browser_tabs[state.browser_active_tab].url =
-                        html_url.clone();
+                    state.browser_tabs[state.browser_active_tab].title = name.to_string();
+                    state.browser_tabs[state.browser_active_tab].url = html_url.clone();
                 }
                 wv.navigate_main(&html_url);
                 state.screen = Screen::AppBrowser;
@@ -9579,8 +6678,7 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
             }
         }
     } else if id == "aosp_restart" {
-        state.android_status =
-            format!("প্রোফাইল যাচাইকৃত ও সক্রিয় ({})", get_ist_time_str());
+        state.android_status = format!("প্রোফাইল যাচাইকৃত ও সক্রিয় ({})", get_ist_time_str());
     } else if id == "app_terminal" {
         state.screen = Screen::AppTerminal;
     } else if id == "term_toggle_python" {
@@ -9603,10 +6701,8 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
         wv.navigate_main("https://youtube.com");
     } else if id == "home_weather_card" {
         state.screen = Screen::AppBrowser;
-        state.browser_url =
-            "https://www.google.com/search?q=siliguri+weather".into();
-        state.browser_url_input =
-            "https://www.google.com/search?q=siliguri+weather".into();
+        state.browser_url = "https://www.google.com/search?q=siliguri+weather".into();
+        state.browser_url_input = "https://www.google.com/search?q=siliguri+weather".into();
         state.browser_is_editing_url = false;
         wv.navigate_main("https://www.google.com/search?q=siliguri+weather");
     } else if id == "tab_add" {
@@ -9630,10 +6726,8 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
         let query = state.browser_url_input.clone();
         state.browser_fetch_live(&query);
         if state.browser_active_tab < state.browser_tabs.len() {
-            state.browser_tabs[state.browser_active_tab].url =
-                state.browser_url.clone();
-            state.browser_tabs[state.browser_active_tab].title =
-                state.browser_title.clone();
+            state.browser_tabs[state.browser_active_tab].url = state.browser_url.clone();
+            state.browser_tabs[state.browser_active_tab].title = state.browser_title.clone();
         }
         wv.navigate_main(&state.browser_url);
     } else if id == "browser_url_bar" {
@@ -9662,15 +6756,13 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
                 get_ist_time_str()
             ),
         );
-        state.softbus_status =
-            format!("'{}' নোডে ফাইল ড্রপ সফল ({})", dev, get_ist_time_str());
+        state.softbus_status = format!("'{}' নোডে ফাইল ড্রপ সফল ({})", dev, get_ist_time_str());
         state.push_term_line(
             format!("[সফটবাস] '{}' ডিভাইসে ফাইল সফলভাবে ড্রপ করা হয়েছে!", dev),
             COLOR_GREEN,
         );
     } else if id == "sb_scan" {
-        state.softbus_status =
-            format!("৩টি অনলাইন নোড যাচাইকৃত ({})", get_ist_time_str());
+        state.softbus_status = format!("৩টি অনলাইন নোড যাচাইকৃত ({})", get_ist_time_str());
         state.push_term_line(
             "[সফটবাস] মেশ নেটওয়ার্কে ৩টি অ্যাক্টিভ ডিভাইস পাওয়া গেছে।".into(),
             COLOR_CYAN,
@@ -9763,11 +6855,8 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
         }
     } else if id == "phone_add_contact" {
         if !state.dial_number.is_empty() {
-            if let Some(existing) =
-                state.find_existing_contact_name(&state.dial_number)
-            {
-                state.phone_toast =
-                    format!("এই নম্বরটি ইতিমধ্যে '{}' নামে সেভ আছে!", existing);
+            if let Some(existing) = state.find_existing_contact_name(&state.dial_number) {
+                state.phone_toast = format!("এই নম্বরটি ইতিমধ্যে '{}' নামে সেভ আছে!", existing);
                 state.phone_toast_is_error = true;
             } else {
                 state.phone_saving_contact = true;
@@ -9786,15 +6875,13 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
             {
                 if c.2.contains("[VIP]") {
                     let existing_name = c.2.clone();
-                    state.phone_toast =
-                        format!("'{}'-এ ইতিমধ্যে [VIP] ট্যাগ যুক্ত আছে!", existing_name);
+                    state.phone_toast = format!("'{}'-এ ইতিমধ্যে [VIP] ট্যাগ যুক্ত আছে!", existing_name);
                     state.phone_toast_is_error = true;
                 } else {
                     c.2 = format!("{} [VIP]", c.2);
                     let updated_name = c.2.clone();
                     state.save_contacts_to_disk();
-                    state.phone_toast =
-                        format!("'{}'-এ [VIP] ট্যাগ যুক্ত হয়েছে", updated_name);
+                    state.phone_toast = format!("'{}'-এ [VIP] ট্যাগ যুক্ত হয়েছে", updated_name);
                     state.phone_toast_is_error = false;
                 }
             } else {
@@ -9816,8 +6903,7 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
             }
         }
     } else if id.starts_with("phone_qname_") {
-        state.phone_contact_name_input =
-            id.trim_start_matches("phone_qname_").to_string();
+        state.phone_contact_name_input = id.trim_start_matches("phone_qname_").to_string();
     } else if id == "phone_toast_close" {
         state.phone_toast.clear();
     } else if id.starts_with("dial_key_") {
@@ -9896,6 +6982,26 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
         state.set_theme_from_mode();
     } else if id == "toggle_torch" {
         state.torch_enabled = !state.torch_enabled;
+    } else if id == "kbd:toggle" {
+        state.show_touch_kbd = !state.show_touch_kbd;
+    } else if id == "kbd:hide" {
+        state.show_touch_kbd = false;
+    } else if id == "kbd:sym" {
+        state.kbd_symbols = !state.kbd_symbols;
+    } else if id == "kbd:ime" {
+        state.apply_ime_commit();
+        state.sim_ime_lang = (state.sim_ime_lang + 1) % 3;
+        state.toast(&format!("কীবোর্ড: {}", state.ime_lang_label()));
+    } else if id == "kbd:bksp" {
+        state.backspace_active_input();
+    } else if id == "kbd:enter" {
+        state.enter_active_input();
+    } else if id == "kbd:space" {
+        state.insert_active_char(' ');
+    } else if let Some(s) = id.strip_prefix("kbd:ch:") {
+        for ch in s.chars() {
+            state.insert_active_char(ch);
+        }
     } else if id.starts_with("term_chip_") {
         let cmd = id.trim_start_matches("term_chip_").to_string();
         if cmd == "nano" {
@@ -9973,10 +7079,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .ok();
     #[cfg(target_os = "windows")]
-    let android_sandboxes: std::collections::HashMap<
-        String,
-        nilbrowser::chromium::NilBrowser,
-    > = std::collections::HashMap::new();
+    let android_sandboxes: std::collections::HashMap<String, nilbrowser::chromium::NilBrowser> =
+        std::collections::HashMap::new();
     // Host-webview side-effect hooks: the interactive Windows host owns the
     // embedded Chromium views; the headless selftest runs the same
     // dispatcher with a no-op context.
@@ -10068,79 +7172,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--dump-ui") {
         let out_dir = std::env::temp_dir().join("onuron_ui_dumps");
         let _ = fs::create_dir_all(&out_dir);
-        let save_bmp = |path: &Path, buf: &[u32]| {
-            let w = SCREEN_WIDTH as u32;
-            let h = SCREEN_HEIGHT as u32;
-            let row_stride = (w * 3 + 3) & !3;
-            let data_size = row_stride * h;
-            let file_size = 54 + data_size;
-            let mut bmp = Vec::with_capacity(file_size as usize);
-            bmp.extend_from_slice(b"BM");
-            bmp.extend_from_slice(&file_size.to_le_bytes());
-            bmp.extend_from_slice(&0u32.to_le_bytes());
-            bmp.extend_from_slice(&54u32.to_le_bytes());
-            bmp.extend_from_slice(&40u32.to_le_bytes());
-            bmp.extend_from_slice(&w.to_le_bytes());
-            bmp.extend_from_slice(&(-(h as i32)).to_le_bytes()); // top-down
-            bmp.extend_from_slice(&1u16.to_le_bytes());
-            bmp.extend_from_slice(&24u16.to_le_bytes());
-            bmp.extend_from_slice(&0u32.to_le_bytes());
-            bmp.extend_from_slice(&data_size.to_le_bytes());
-            bmp.extend_from_slice(&2835u32.to_le_bytes());
-            bmp.extend_from_slice(&2835u32.to_le_bytes());
-            bmp.extend_from_slice(&0u32.to_le_bytes());
-            bmp.extend_from_slice(&0u32.to_le_bytes());
-            for y in 0..(h as usize) {
-                for x in 0..(w as usize) {
-                    let px = buf[y * (w as usize) + x];
-                    bmp.push((px & 0xFF) as u8);
-                    bmp.push(((px >> 8) & 0xFF) as u8);
-                    bmp.push(((px >> 16) & 0xFF) as u8);
-                }
-                if row_stride > w * 3 {
-                    bmp.resize(bmp.len() + (row_stride - w * 3) as usize, 0);
-                }
+        let render_dump = |state: &mut SimState, buf: &mut [u32], pal: ui::Palette, file: &str| {
+            state.theme_mode = pal as u8;
+            state.amoled = pal == ui::Palette::Amoled;
+            state.dark_mode = pal.is_dark();
+            buf.fill(get_theme(pal).bg);
+            {
+                let mut p = FramePainter::new(buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, pal);
+                paint_screen(&mut p, state);
             }
-            let _ = fs::write(path, bmp);
+            apply_theme_and_brightness(buf, state.dark_mode, state.brightness_level);
+            save_bmp(&out_dir.join(file), buf, SCREEN_WIDTH, SCREEN_HEIGHT);
         };
 
         // 1. Dialer empty
         state.screen = Screen::AppPhone;
         state.dial_number.clear();
         state.phone_tab = 0;
-        let th_bg = get_theme(state.palette()).bg;
-        buffer.fill(th_bg);
-        {
-            let mut p = FramePainter::new(
-                &mut buffer,
-                SCREEN_WIDTH,
-                SCREEN_HEIGHT,
-                &fonts,
-                state.palette(),
-            );
-            render_app_phone(&mut p, &state);
-            render_status_bar(&mut p, &state);
-            render_bottom_nav(&mut p, &state.screen);
-        }
-        save_bmp(&out_dir.join("dialer_empty.bmp"), &buffer);
+        render_dump(
+            &mut state,
+            &mut buffer,
+            ui::Palette::Light,
+            "dialer_empty.bmp",
+        );
 
         // 2. Dialer typed '3'
         state.dial_number = "3".into();
-        let th_bg = get_theme(state.palette()).bg;
-        buffer.fill(th_bg);
-        {
-            let mut p = FramePainter::new(
-                &mut buffer,
-                SCREEN_WIDTH,
-                SCREEN_HEIGHT,
-                &fonts,
-                state.palette(),
-            );
-            render_app_phone(&mut p, &state);
-            render_status_bar(&mut p, &state);
-            render_bottom_nav(&mut p, &state.screen);
-        }
-        save_bmp(&out_dir.join("dialer_typed.bmp"), &buffer);
+        render_dump(
+            &mut state,
+            &mut buffer,
+            ui::Palette::Light,
+            "dialer_typed.bmp",
+        );
 
         // 3. Notes editing with cursor in middle of line
         state.screen = Screen::AppNotes;
@@ -10152,207 +7215,107 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into();
         state.notes_cursor_pos = 79;
         state.term_cursor_ticks = 0;
-        let th_bg = get_theme(state.palette()).bg;
-        buffer.fill(th_bg);
-        {
-            let mut p = FramePainter::new(
-                &mut buffer,
-                SCREEN_WIDTH,
-                SCREEN_HEIGHT,
-                &fonts,
-                state.palette(),
-            );
-            render_app_notes(&mut p, &state);
-            render_status_bar(&mut p, &state);
-            render_bottom_nav(&mut p, &state.screen);
-        }
-        save_bmp(&out_dir.join("notes_cursor.bmp"), &buffer);
+        render_dump(
+            &mut state,
+            &mut buffer,
+            ui::Palette::Light,
+            "notes_cursor.bmp",
+        );
 
         // 4. Home screen at 390x796 with installed Android apps
         state.install_android_app(5); // Call of Duty Mobile
         state.screen = Screen::Home;
-        let th_bg = get_theme(state.palette()).bg;
-        buffer.fill(th_bg);
-        {
-            let mut p = FramePainter::new(
-                &mut buffer,
-                SCREEN_WIDTH,
-                SCREEN_HEIGHT,
-                &fonts,
-                state.palette(),
-            );
-            render_home(&mut p, &state);
-            render_status_bar(&mut p, &state);
-            render_bottom_nav(&mut p, &state.screen);
-        }
-        save_bmp(&out_dir.join("home_medium.bmp"), &buffer);
+        render_dump(
+            &mut state,
+            &mut buffer,
+            ui::Palette::Light,
+            "home_medium.bmp",
+        );
 
         // 5. Android Play Store screen
         state.screen = Screen::AppAndroid;
         state.android_running_app = None;
-        let th_bg = get_theme(state.palette()).bg;
-        buffer.fill(th_bg);
-        {
-            let mut p = FramePainter::new(
-                &mut buffer,
-                SCREEN_WIDTH,
-                SCREEN_HEIGHT,
-                &fonts,
-                state.palette(),
-            );
-            render_app_android(&mut p, &state);
-            render_status_bar(&mut p, &state);
-            render_bottom_nav(&mut p, &state.screen);
-        }
-        save_bmp(&out_dir.join("android_store.bmp"), &buffer);
+        render_dump(
+            &mut state,
+            &mut buffer,
+            ui::Palette::Light,
+            "android_store.bmp",
+        );
 
         // 6. Browser screen at 390x796
         state.screen = Screen::AppBrowser;
-        let th_bg = get_theme(state.palette()).bg;
-        buffer.fill(th_bg);
-        {
-            let mut p = FramePainter::new(
-                &mut buffer,
-                SCREEN_WIDTH,
-                SCREEN_HEIGHT,
-                &fonts,
-                state.palette(),
-            );
-            render_app_browser(&mut p, &state);
-            render_status_bar(&mut p, &state);
-            render_bottom_nav(&mut p, &state.screen);
-        }
-        save_bmp(&out_dir.join("browser_medium.bmp"), &buffer);
+        render_dump(
+            &mut state,
+            &mut buffer,
+            ui::Palette::Light,
+            "browser_medium.bmp",
+        );
 
         // 7. Control Center with Media Notification Player (simulating active Spotify track)
         state.screen = Screen::ControlCenter;
         state.music_playing = true;
         state.media_source_app = "Spotify Music (স্পটিফাই)".into();
         state.media_live_title = "Kesariya - Arijit Singh".into();
-        let th_bg = get_theme(state.palette()).bg;
-        buffer.fill(th_bg);
-        {
-            let mut p = FramePainter::new(
-                &mut buffer,
-                SCREEN_WIDTH,
-                SCREEN_HEIGHT,
-                &fonts,
-                state.palette(),
-            );
-            render_control_center(&mut p, &state);
-            render_status_bar(&mut p, &state);
-        }
-        save_bmp(&out_dir.join("control_media.bmp"), &buffer);
+        render_dump(
+            &mut state,
+            &mut buffer,
+            ui::Palette::Light,
+            "control_media.bmp",
+        );
 
         // 8. Recent Apps Switcher
         state.screen = Screen::Recents;
-        let th_bg = get_theme(state.palette()).bg;
-        buffer.fill(th_bg);
-        {
-            let mut p = FramePainter::new(
-                &mut buffer,
-                SCREEN_WIDTH,
-                SCREEN_HEIGHT,
-                &fonts,
-                state.palette(),
-            );
-            render_recents(&mut p, &state);
-            render_status_bar(&mut p, &state);
-            render_bottom_nav(&mut p, &state.screen);
-        }
-        save_bmp(&out_dir.join("recents_screen.bmp"), &buffer);
+        render_dump(
+            &mut state,
+            &mut buffer,
+            ui::Palette::Light,
+            "recents_screen.bmp",
+        );
 
         // 9. Lockscreen PIN mode (lower-half layout, no artifacts)
         state.screen = Screen::Lockscreen;
         state.lock_mode = 0;
-        let th_bg = get_theme(state.palette()).bg;
-        buffer.fill(th_bg);
-        {
-            let mut p = FramePainter::new(
-                &mut buffer,
-                SCREEN_WIDTH,
-                SCREEN_HEIGHT,
-                &fonts,
-                state.palette(),
-            );
-            render_lockscreen(&mut p, &state);
-            render_status_bar(&mut p, &state);
-        }
-        save_bmp(&out_dir.join("lock_pin.bmp"), &buffer);
+        render_dump(&mut state, &mut buffer, ui::Palette::Light, "lock_pin.bmp");
 
         // 10. Lockscreen Pattern mode
         state.lock_mode = 2;
         state.pattern_input = vec![1, 2, 5];
-        let th_bg = get_theme(state.palette()).bg;
-        buffer.fill(th_bg);
-        {
-            let mut p = FramePainter::new(
-                &mut buffer,
-                SCREEN_WIDTH,
-                SCREEN_HEIGHT,
-                &fonts,
-                state.palette(),
-            );
-            render_lockscreen(&mut p, &state);
-            render_status_bar(&mut p, &state);
-        }
-        save_bmp(&out_dir.join("lock_pattern.bmp"), &buffer);
+        render_dump(
+            &mut state,
+            &mut buffer,
+            ui::Palette::Light,
+            "lock_pattern.bmp",
+        );
 
         // 11. Calculator full-height layout
         state.screen = Screen::AppCalculator;
-        let th_bg = get_theme(state.palette()).bg;
-        buffer.fill(th_bg);
-        {
-            let mut p = FramePainter::new(
-                &mut buffer,
-                SCREEN_WIDTH,
-                SCREEN_HEIGHT,
-                &fonts,
-                state.palette(),
-            );
-            render_app_calculator(&mut p, &state);
-            render_status_bar(&mut p, &state);
-            render_bottom_nav(&mut p, &state.screen);
-        }
-        save_bmp(&out_dir.join("calc_full.bmp"), &buffer);
+        render_dump(&mut state, &mut buffer, ui::Palette::Light, "calc_full.bmp");
 
         // 12. Settings with Screen Lock mode selector
         state.screen = Screen::AppSettings;
-        let th_bg = get_theme(state.palette()).bg;
-        buffer.fill(th_bg);
-        {
-            let mut p = FramePainter::new(
-                &mut buffer,
-                SCREEN_WIDTH,
-                SCREEN_HEIGHT,
-                &fonts,
-                state.palette(),
-            );
-            render_app_settings(&mut p, &state);
-            render_status_bar(&mut p, &state);
-            render_bottom_nav(&mut p, &state.screen);
-        }
-        save_bmp(&out_dir.join("settings_lock.bmp"), &buffer);
+        render_dump(
+            &mut state,
+            &mut buffer,
+            ui::Palette::Light,
+            "settings_lock.bmp",
+        );
 
         // 13. Control Center in Dark Mode (testing crisp dark theme)
         state.screen = Screen::ControlCenter;
-        state.amoled = false;
-        state.dark_mode = true;
-        let th_bg = get_theme(state.palette()).bg;
-        buffer.fill(th_bg);
-        {
-            let mut p = FramePainter::new(
-                &mut buffer,
-                SCREEN_WIDTH,
-                SCREEN_HEIGHT,
-                &fonts,
-                state.palette(),
-            );
-            render_control_center(&mut p, &state);
-            render_status_bar(&mut p, &state);
-        }
-        apply_theme_and_brightness(&mut buffer, true, 100);
-        save_bmp(&out_dir.join("control_dark.bmp"), &buffer);
+        render_dump(
+            &mut state,
+            &mut buffer,
+            ui::Palette::Dark,
+            "control_dark.bmp",
+        );
+
+        // 14. Control Center in AMOLED Mode
+        render_dump(
+            &mut state,
+            &mut buffer,
+            ui::Palette::Amoled,
+            "control_amoled.bmp",
+        );
 
         println!("UI dumps written to {}", out_dir.display());
         return Ok(());
@@ -10424,17 +7387,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 state.screen = Screen::Lockscreen;
             }
             if !ctrl && window.is_key_pressed(Key::Escape, KeyRepeat::No) {
+                state.show_touch_kbd = false;
                 if state.screen == Screen::AppBrowser && state.browser_is_editing_url {
                     state.browser_is_editing_url = false;
                 } else {
                     apps::handle_action(&mut state, "gesture:back");
                 }
-            }
-            if window.is_key_pressed(Key::Backspace, KeyRepeat::No)
-                && matches!(state.screen, Screen::Lockscreen)
-            {
-                state.pin_input.pop();
-                state.lock_error = false;
             }
         }
 
@@ -10521,129 +7479,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        // 2. Process Physical Keyboard Characters
+        // 2. Process Physical Keyboard Characters (shared input router)
         if let Ok(mut chars) = typed_chars.lock() {
             for ch in chars.drain(..) {
-                match state.screen {
-                    Screen::AppTerminal => {
-                        state.term_insert_char(ch);
-                    }
-                    Screen::AppBrowser => {
-                        state.browser_url_insert_char(ch);
-                    }
-
-                    Screen::NanoEditor => {
-                        state.nano_insert_char(ch);
-                    }
-                    Screen::AppNotes => {
-                        if state.notes_editing {
-                            state.note_insert_char(ch);
-                        } else if state.search_focused && ch != '\n' && ch != '\r' {
-                            if ch == ' ' {
-                                state.apply_ime_commit();
-                            }
-                            state.search_query.push(ch);
-                        }
-                    }
-                    Screen::AppMessages => {
-                        if state.sms_composing {
-                            state.sms_insert_char(ch);
-                        } else if state.search_focused && ch != '\n' && ch != '\r' {
-                            if ch == ' ' {
-                                state.apply_ime_commit();
-                            }
-                            state.search_query.push(ch);
-                        }
-                    }
-                    Screen::AppNilPkg => {
-                        if state.search_focused && ch != '\n' && ch != '\r' {
-                            if ch == ' ' {
-                                state.apply_ime_commit();
-                            }
-                            state.search_query.push(ch);
-                        }
-                    }
-                    Screen::AppCalculator => {
-                        if ch.is_ascii_digit()
-                            || ch == '+'
-                            || ch == '-'
-                            || ch == '*'
-                            || ch == '/'
-                            || ch == '.'
-                            || ch == '%'
-                            || ch == '('
-                            || ch == ')'
-                            || ('০'..='৯').contains(&ch)
-                        {
-                            let digit_str = match ch {
-                                '*' => "×".to_string(),
-                                '/' => "÷".to_string(),
-                                other => other.to_string(),
-                            };
-                            state.exec_calc_press(&digit_str);
-                        }
-                    }
-                    Screen::Lockscreen => {
-                        if state.lock_mode == 1 {
-                            if ch != '\n' {
-                                state.password_input.push(ch);
-                                state.lock_error = false;
-                            }
-                        } else if (ch.is_ascii_digit() || ('০'..='৯').contains(&ch))
-                            && state.pin_input.len() < 4
-                        {
-                            let digit_char = match ch {
-                                '০' => '0',
-                                '১' => '1',
-                                '২' => '2',
-                                '৩' => '3',
-                                '৪' => '4',
-                                '৫' => '5',
-                                '৬' => '6',
-                                '৭' => '7',
-                                '৮' => '8',
-                                '৯' => '9',
-                                _ => ch,
-                            };
-                            state.pin_input.push(digit_char);
-                            if state.pin_input.len() == 4 {
-                                if state.pin_input == state.pin {
-                                    state.screen = Screen::Home;
-                                    state.pin_input.clear();
-                                    state.lock_error = false;
-                                } else {
-                                    state.lock_error = true;
-                                }
-                            }
-                        }
-                    }
-                    Screen::AppPhone => {
-                        if state.phone_saving_contact {
-                            if ch != '\n' {
-                                state.phone_contact_name_input.push(ch);
-                            }
-                        } else if ch.is_ascii_digit()
-                            || ch == '*'
-                            || ch == '#'
-                            || ch == '+'
-                            || ('০'..='৯').contains(&ch)
-                        {
-                            state.dial_number.push(ch);
-                            state.phone_toast.clear();
-                        }
-                    }
-                    Screen::AppAndroid
-                        if state.android_running_app.is_none()
-                            && state.android_search_focused
-                            && ch != '\n' =>
-                    {
-                        if ch == ' ' {
-                            state.apply_ime_commit();
-                        }
-                        state.android_search_query.push(ch);
-                    }
-                    _ => {}
-                }
+                state.insert_active_char(ch);
             }
         }
 
@@ -10651,6 +7490,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // 3. Process Special Keys
         for key in window.get_keys_pressed(KeyRepeat::Yes) {
+            match key {
+                Key::Backspace => {
+                    state.backspace_active_input();
+                    continue;
+                }
+                Key::Enter
+                    if !matches!(
+                        state.screen,
+                        Screen::Home | Screen::AppMemories | Screen::Recents
+                    ) =>
+                {
+                    state.enter_active_input();
+                    continue;
+                }
+                _ => {}
+            }
             match state.screen {
                 Screen::Home => match key {
                     Key::Left => {
@@ -10662,24 +7517,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => {}
                 },
                 Screen::AppBrowser => match key {
-                    Key::Enter => {
-                        let query = state.browser_url_input.clone();
-                        if !query.trim().is_empty() {
-                            state.browser_fetch_live(&query);
-                            state.browser_is_editing_url = false;
-                            state.browser_page_open = true;
-                            if state.browser_active_tab < state.browser_tabs.len() {
-                                state.browser_tabs[state.browser_active_tab].url =
-                                    state.browser_url.clone();
-                            }
-                            wv.navigate_main(&state.browser_url);
-                        } else {
-                            state.browser_is_editing_url = false;
-                        }
-                    }
-                    Key::Backspace => {
-                        state.browser_url_backspace();
-                    }
                     Key::PageDown | Key::Down => {
                         state.browser_scroll_offset = state.browser_scroll_offset.saturating_add(3);
                     }
@@ -10697,12 +7534,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     Key::X if ctrl_down => {
                         state.screen = Screen::AppTerminal;
-                    }
-                    Key::Enter => {
-                        state.nano_enter();
-                    }
-                    Key::Backspace => {
-                        state.nano_backspace();
                     }
                     Key::Left => {
                         state.nano_col = state.nano_col.saturating_sub(1);
@@ -10742,14 +7573,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Key::Delete => {
                         state.term_delete();
                     }
-                    Key::Enter => {
-                        let cmd = std::mem::take(&mut state.term_input);
-                        state.term_cursor_pos = 0;
-                        state.exec_term_command(&cmd);
-                    }
-                    Key::Backspace => {
-                        state.term_backspace();
-                    }
                     Key::Up => {
                         if !state.term_history.is_empty() {
                             let new_idx = match state.term_history_idx {
@@ -10785,20 +7608,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Screen::AppNotes => {
                     if state.notes_editing {
                         match key {
-                            Key::Backspace => {
-                                state.note_backspace();
-                            }
                             Key::Tab => {
                                 state.apply_ime_commit();
                                 state.notes_editing_title = !state.notes_editing_title;
-                            }
-                            Key::Enter => {
-                                if state.notes_editing_title {
-                                    state.apply_ime_commit();
-                                    state.notes_editing_title = false;
-                                } else {
-                                    state.note_insert_char('\n');
-                                }
                             }
                             Key::Left => {
                                 state.notes_cursor_pos = state.notes_cursor_pos.saturating_sub(1);
@@ -10811,135 +7623,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             _ => {}
                         }
-                    } else if state.search_focused {
-                        match key {
-                            Key::Backspace => {
-                                state.search_query.pop();
-                            }
-                            Key::Enter | Key::Escape => {
-                                state.apply_ime_commit();
-                                state.search_focused = false;
-                            }
-                            _ => {}
-                        }
+                    } else if state.search_focused && key == Key::Escape {
+                        state.apply_ime_commit();
+                        state.search_focused = false;
+                        state.show_touch_kbd = false;
                     }
                 }
                 Screen::AppMessages => {
                     if state.sms_composing {
-                        match key {
-                            Key::Backspace => {
-                                state.sms_backspace();
-                            }
-                            Key::Tab => {
-                                state.apply_ime_commit();
-                                state.sms_focus_to = !state.sms_focus_to;
-                            }
-                            Key::Enter => {
-                                state.apply_ime_commit();
-                            }
-                            _ => {}
+                        if key == Key::Tab {
+                            state.apply_ime_commit();
+                            state.sms_focus_to = !state.sms_focus_to;
                         }
-                    } else if state.search_focused {
-                        match key {
-                            Key::Backspace => {
-                                state.search_query.pop();
-                            }
-                            Key::Enter | Key::Escape => {
-                                state.apply_ime_commit();
-                                state.search_focused = false;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                Screen::AppCalculator => match key {
-                    Key::Enter => {
-                        state.exec_calc_press("=");
-                    }
-                    Key::Backspace => {
-                        if state.calc_expr.chars().count() > 1 {
-                            state.calc_expr.pop();
-                        } else {
-                            state.calc_expr = "০".into();
-                        }
-                    }
-                    _ => {}
-                },
-                Screen::Lockscreen => match key {
-                    Key::Enter => {
-                        if state.lock_mode == 1 {
-                            if state.password_input == state.password {
-                                state.screen = Screen::Home;
-                                state.password_input.clear();
-                                state.lock_error = false;
-                            } else {
-                                state.lock_error = true;
-                            }
-                        } else if state.lock_mode == 2 {
-                            if state.pattern_input == state.pattern_secret {
-                                state.screen = Screen::Home;
-                                state.pattern_input.clear();
-                                state.lock_error = false;
-                            } else {
-                                state.lock_error = true;
-                            }
-                        } else if state.pin_input == state.pin {
-                            state.screen = Screen::Home;
-                            state.pin_input.clear();
-                            state.lock_error = false;
-                        } else {
-                            state.lock_error = true;
-                        }
-                    }
-                    Key::Backspace => {
-                        if state.lock_mode == 1 {
-                            state.password_input.pop();
-                        } else if state.lock_mode == 2 {
-                            state.pattern_input.pop();
-                        } else {
-                            state.pin_input.pop();
-                        }
-                    }
-                    _ => {}
-                },
-                Screen::AppAndroid => match key {
-                    Key::Backspace => {
-                        if state.android_running_app.is_none() && state.android_search_focused {
-                            state.android_search_query.pop();
-                        }
-                    }
-                    Key::Enter => {
-                        state.apply_ime_commit();
-                        state.android_search_focused = false;
-                        state.search_and_add_android_app();
-                    }
-                    _ => {}
-                },
-                Screen::AppNilPkg => match key {
-                    Key::Backspace => {
-                        if state.search_focused {
-                            state.search_query.pop();
-                        }
-                    }
-                    Key::Enter | Key::Escape => {
+                    } else if state.search_focused && key == Key::Escape {
                         state.apply_ime_commit();
                         state.search_focused = false;
+                        state.show_touch_kbd = false;
                     }
-                    _ => {}
-                },
+                }
+                Screen::AppNilPkg => {
+                    if key == Key::Escape {
+                        state.apply_ime_commit();
+                        state.search_focused = false;
+                        state.show_touch_kbd = false;
+                    }
+                }
                 Screen::AppPhone => match key {
-                    Key::Backspace => {
-                        if state.phone_saving_contact {
-                            state.phone_contact_name_input.pop();
-                        } else {
-                            state.dial_number.pop();
-                        }
-                    }
-                    Key::Enter => {
-                        if state.phone_saving_contact {
-                            state.confirm_save_contact();
-                        }
-                    }
                     Key::Up => {
                         if state.phone_tab == 2 && !state.phone_saving_contact {
                             state.phone_scroll_offset = state.phone_scroll_offset.saturating_sub(1);
@@ -11105,7 +7814,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         || (my >= (SCREEN_HEIGHT as f32 - 32.0)
                             && !matches!(state.screen, Screen::Lockscreen | Screen::Oobe(_)));
 
-                    if let Some(btn) = buttons.iter().find(|b| b.contains(px, py)) {
+                    let hit_btn = if state.show_touch_kbd {
+                        buttons
+                            .iter()
+                            .rfind(|b| b.id.starts_with("kbd:") && b.contains(px, py))
+                            .or_else(|| buttons.iter().find(|b| b.contains(px, py)))
+                    } else {
+                        buttons.iter().find(|b| b.contains(px, py))
+                    };
+                    if let Some(btn) = hit_btn {
                         let id = &btn.id;
                         if state.screen == Screen::Recents {
                             if let Some(app_id) = id.strip_prefix("rec:") {
@@ -11115,7 +7832,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .position(|(aid, _, _, _)| aid == app_id);
                             }
                             pending_tap = Some((id.clone(), px));
-                        } else if defer_tap {
+                        } else if !id.starts_with("kbd:") && defer_tap {
                             pending_tap = Some((id.clone(), px));
                         } else {
                             // One dispatcher serves the live window and the
@@ -11307,13 +8024,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     drag_prog,
                                 ));
                             } else {
-                                let bg = if control_backdrop_raw.len()
-                                    == SCREEN_WIDTH * SCREEN_HEIGHT
-                                {
-                                    control_backdrop_raw.clone()
-                                } else {
-                                    overlay_preview_buf.clone()
-                                };
+                                let bg =
+                                    if control_backdrop_raw.len() == SCREEN_WIDTH * SCREEN_HEIGHT {
+                                        control_backdrop_raw.clone()
+                                    } else {
+                                        overlay_preview_buf.clone()
+                                    };
                                 if bg.len() == SCREEN_WIDTH * SCREEN_HEIGHT {
                                     active_transition = Some(ScreenTransition::new(
                                         TransitionKind::ControlOpen,
@@ -11386,11 +8102,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     } else {
                                         TransitionKind::PopSlide
                                     };
-                                    active_transition = Some(ScreenTransition::new(
-                                        kind,
-                                        buffer.clone(),
-                                        0.0,
-                                    ));
+                                    active_transition =
+                                        Some(ScreenTransition::new(kind, buffer.clone(), 0.0));
                                 }
                             } else if state.screen == Screen::Recents {
                                 if state.recents_drag_dy < -65.0
@@ -11413,9 +8126,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         if idx < state.recent_apps.len() {
                                             let rail_x =
                                                 state.recents_rail_x - state.recents_drag_dx;
-                                            let card_x = (60.0 - rail_x + idx as f32 * 286.0)
-                                                .round()
-                                                as i16;
+                                            let card_x =
+                                                (60.0 - rail_x + idx as f32 * 286.0).round() as i16;
                                             let card_y =
                                                 (90.0 + state.recents_drag_dy).round() as i16;
                                             state.emit_dissolve(card_x, card_y, 268, 470);
@@ -11493,10 +8205,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             - 1)
                                             % memories::MEMORIES_COUNT;
                                     } else {
-                                        state.mem_rail_offset = (state.mem_rail_offset
-                                            + memories::MEMORIES_COUNT
-                                            - 1)
-                                            % memories::MEMORIES_COUNT;
+                                        state.mem_rail_offset =
+                                            (state.mem_rail_offset + memories::MEMORIES_COUNT - 1)
+                                                % memories::MEMORIES_COUNT;
                                     }
                                 }
                             } else if state.screen == Screen::AppPhone
@@ -11546,12 +8257,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             if let Some(ref mut b) = wv.browser {
-                // The start page, transitions, live drags, and URL-bar editing
-                // are drawn by the shell; hide the native WebView HWND so it
-                // never floats over transitions, Control Center, Recents, or URL editing.
+                // The start page, transitions, live drags, URL-bar editing, and
+                // virtual touch keyboard are drawn by the shell; hide the native
+                // WebView HWND so it never floats over overlays or the keyboard.
                 let show_browser = state.screen == Screen::AppBrowser
                     && state.browser_page_open
                     && !state.browser_is_editing_url
+                    && !state.show_touch_kbd
                     && !ui_overlay_active;
                 if show_browser {
                     let (vx, vy, vw, vh) = (
@@ -11601,8 +8313,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             for (pkg_id, sb) in wv.sandboxes.iter_mut() {
-                let is_active =
-                    !ui_overlay_active && active_android_pkg.as_deref() == Some(pkg_id.as_str());
+                let is_active = !ui_overlay_active
+                    && !state.show_touch_kbd
+                    && active_android_pkg.as_deref() == Some(pkg_id.as_str());
                 if is_active {
                     let (vx, vy, vw, vh) = (
                         8,
@@ -11733,13 +8446,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             overlay_preview_screen = None;
             if let Some(ref mut tr) = active_transition {
                 if let Some(t) = tr.advance_and_progress() {
-                    composite_transition(
-                        tr.kind,
-                        &tr.prev_frame,
-                        &buffer,
-                        &mut composited_buf,
-                        t,
-                    );
+                    composite_transition(tr.kind, &tr.prev_frame, &buffer, &mut composited_buf, t);
                 } else {
                     composited_buf.copy_from_slice(&buffer);
                     active_transition = None;
@@ -12302,13 +9009,10 @@ fn run_selftest() -> i32 {
         fl.phone_contact_name_input = "ওয়াকথ্রু পরিচিতি".into();
         shell_tap(&mut fl, "phone_save_confirm", 200, &mut wv);
         let contact_saved = !fl.phone_saving_contact
-            && fl
-                .phone_contacts
-                .iter()
-                .any(|(_, _, name, _, _, raw)| {
-                    name.contains("ওয়াকথ্রু পরিচিতি")
-                        && SimState::normalize_phone(raw) == SimState::normalize_phone("17005559999")
-                });
+            && fl.phone_contacts.iter().any(|(_, _, name, _, _, raw)| {
+                name.contains("ওয়াকথ্রু পরিচিতি")
+                    && SimState::normalize_phone(raw) == SimState::normalize_phone("17005559999")
+            });
         check("dialer contact save flow", dlg_up && contact_saved);
 
         // HarmonyOS-style Indian & Global Services Hub + Super Device flow
@@ -12321,8 +9025,8 @@ fn run_selftest() -> i32 {
         apps_mod_handle(&mut fl, "svc:upi_dispatch");
         let upi_routed = fl.service_intent_status.contains("রাউটেড");
         apps_mod_handle(&mut fl, "svc:navic_probe");
-        let navic_ok = fl.navic_fix_summary.contains("NavIC")
-            && fl.navic_fix_summary.contains("[SIMULATED]");
+        let navic_ok =
+            fl.navic_fix_summary.contains("NavIC") && fl.navic_fix_summary.contains("[SIMULATED]");
         apps_mod_handle(&mut fl, "svc:emergency_112");
         let erss_ok = fl.screen == Screen::AppPhone && fl.dial_number == "112";
         apps_mod_handle(&mut fl, "softbus:quick0");
@@ -12332,7 +9036,13 @@ fn run_selftest() -> i32 {
         let locale_ok = fl.locale_code == "hi-IN";
         check(
             "Services Hub (UPI intent, NavIC NMEA, 112 ERSS, SoftBus handoff, Hindi locale)",
-            on_services && upi_no_psp && upi_routed && navic_ok && erss_ok && handoff_ok && locale_ok,
+            on_services
+                && upi_no_psp
+                && upi_routed
+                && navic_ok
+                && erss_ok
+                && handoff_ok
+                && locale_ok,
         );
 
         // Restore the stores the flow checks touched.
@@ -12731,13 +9441,7 @@ fn composite_vertical_layer(
     }
 }
 
-fn composite_transition(
-    kind: TransitionKind,
-    prev: &[u32],
-    curr: &[u32],
-    out: &mut [u32],
-    t: f32,
-) {
+fn composite_transition(kind: TransitionKind, prev: &[u32], curr: &[u32], out: &mut [u32], t: f32) {
     let n = SCREEN_WIDTH * SCREEN_HEIGHT;
     if prev.len() < n || curr.len() < n || out.len() < n {
         let len = out.len().min(curr.len());
@@ -12986,18 +9690,33 @@ mod tests {
         let fonts = FontEngine::load();
         let mut buf = vec![0x0B0F22u32; SCREEN_WIDTH * SCREEN_HEIGHT];
         let mut emitter = ui::ParticleEmitter::new();
-        emitter.spawn_rect(16, 446, ui::CARD_W, 68, ui::tokens(ui::Palette::Dark, false));
+        emitter.spawn_rect(
+            16,
+            446,
+            ui::CARD_W,
+            68,
+            ui::tokens(ui::Palette::Dark, false),
+        );
         for _ in 0..6 {
             emitter.tick();
         }
         assert!(!emitter.is_empty());
         {
-            let mut painter =
-                FramePainter::new(&mut buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, ui::Palette::Dark);
+            let mut painter = FramePainter::new(
+                &mut buf,
+                SCREEN_WIDTH,
+                SCREEN_HEIGHT,
+                &fonts,
+                ui::Palette::Dark,
+            );
             emitter.render(&mut painter);
         }
         let changed = buf.iter().filter(|&&px| px != 0x0B0F22).count();
-        assert!(changed > 50, "expected rendered particle pixels, got {}", changed);
+        assert!(
+            changed > 50,
+            "expected rendered particle pixels, got {}",
+            changed
+        );
     }
 
     #[test]
@@ -13209,5 +9928,55 @@ mod tests {
         assert_eq!(st.recents_drag_dx, 0.0);
         assert_eq!(st.recents_drag_dy, 0.0);
         assert_eq!(st.recents_drag_idx, None);
+    }
+
+    #[test]
+    fn test_shared_input_routing_and_telephonyd_modules() {
+        let mut st = SimState::new();
+        assert!(!st.show_touch_kbd);
+        assert!(!st.kbd_symbols);
+        assert_eq!(
+            st.alert_cap_summary,
+            "Sachet CAP ১.২: কোনো সক্রিয় সতর্কতা নেই [SIMULATED]"
+        );
+        assert!(st.passkey_sig_preview.is_empty());
+
+        // Shared input routing + IME commit on space/enter across screens
+        st.screen = Screen::AppNotes;
+        st.notes_editing = true;
+        st.notes_editing_title = false;
+        st.notes_edit_content.clear();
+        st.notes_cursor_pos = 0;
+        st.sim_ime_lang = 1; // Bengali
+        for ch in "bangla".chars() {
+            st.insert_active_char(ch);
+        }
+        st.enter_active_input();
+        assert_eq!(st.notes_edit_content, "বাংলা\n");
+        st.backspace_active_input();
+        assert_eq!(st.notes_edit_content, "বাংলা");
+
+        st.screen = Screen::AppBrowser;
+        st.browser_url_input = "https://onuron".into();
+        st.browser_cursor_pos = st.browser_url_input.chars().count();
+        st.insert_active_char('s');
+        st.backspace_active_input();
+        assert_eq!(st.browser_url_input, "https://onuron");
+
+        // Verify mounted telephonyd emergency & CAP modules work with zero extra deps
+        let erss = sim_emergency::classify_emergency_number("112");
+        assert!(erss.is_emergency && erss.bypass_lockscreen);
+        let cap = sim_cbs::CapAlert {
+            identifier: "sachet-test-1".into(),
+            sender: "ndma@sachet.gov.in".into(),
+            sent: "2026-12-04T12:00:00+05:30".into(),
+            status: "Actual".into(),
+            msg_type: "Alert".into(),
+            scope: "Public".into(),
+            references: None,
+            cbs_channel: Some(4370),
+            infos: vec![],
+        };
+        assert_eq!(cap.parsed_status(), sim_cbs::CapStatus::Actual);
     }
 }

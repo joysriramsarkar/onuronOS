@@ -3,14 +3,21 @@
 // and security lockout policies for OnuronOS lockscreen and authentication prompts.
 
 use getrandom::getrandom;
+use nilprotocol::{
+    AuthPasskeyAssertionPayload, AuthPasskeyRegisterPayload, AuthPasskeyResultPayload,
+    AuthPasskeySignPayload, AuthPasskeySummaryPayload, AuthStatusPayload, Frame, MessageType,
+    ServiceStatusPayload,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub mod passkey;
+use passkey::{PasskeyAssertion, PasskeyStore, PasskeySummary};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const AUTH_SOCK_PATH: &str = "/run/nilos/auth.sock";
 pub const FP_DEV_PATH_FPC: &str = "/dev/fpc1020";
@@ -73,11 +80,15 @@ pub struct AuthdState {
 
 pub struct AuthdService {
     pub state: Arc<Mutex<AuthdState>>,
+    pub passkeys: Mutex<PasskeyStore>,
     pub storage_dir: PathBuf,
+    started_at: Instant,
+    request_count: AtomicU64,
 }
 
 impl AuthdService {
     pub fn new(storage_dir: PathBuf) -> Self {
+        let passkeys = PasskeyStore::load(storage_dir.clone());
         let mut svc = Self {
             state: Arc::new(Mutex::new(AuthdState {
                 templates: Vec::new(),
@@ -85,7 +96,10 @@ impl AuthdService {
                 locked_until_ts: 0,
                 next_template_id: 1,
             })),
+            passkeys: Mutex::new(passkeys),
             storage_dir,
+            started_at: Instant::now(),
+            request_count: AtomicU64::new(0),
         };
         svc.load_templates();
         svc
@@ -256,6 +270,232 @@ impl AuthdService {
             }
         }
     }
+
+    pub fn handle_frame(&self, frame: &Frame) -> Frame {
+        let req_count = self.request_count.fetch_add(1, Ordering::Relaxed) + 1;
+        match MessageType::from(frame.message_type) {
+            MessageType::Ping => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
+            MessageType::ServiceStatusRequest => {
+                let hw = detect_fingerprint_hardware();
+                let payload = ServiceStatusPayload {
+                    service_name: "authd".to_string(),
+                    is_ready: true,
+                    is_simulated: hw.is_none(),
+                    backend_name: hw.unwrap_or("simulated").to_string(),
+                    uptime_secs: self.started_at.elapsed().as_secs(),
+                    request_count: req_count,
+                    last_error: None,
+                };
+                encode_json_frame(
+                    MessageType::ServiceStatusResponse,
+                    frame.request_id,
+                    &payload,
+                )
+            }
+            MessageType::AuthGetStatus => {
+                let hw_detected = detect_fingerprint_hardware().is_some();
+                let now_ts = current_unix_secs();
+                let (enrolled_fingerprints, locked_out) = {
+                    let st = self.state.lock().unwrap();
+                    (st.templates.len() as u32, now_ts < st.locked_until_ts)
+                };
+                let enrolled_passkeys = self.passkeys.lock().unwrap().list_summaries().len() as u32;
+                let payload = AuthStatusPayload {
+                    hardware_detected: hw_detected,
+                    enrolled_fingerprints,
+                    enrolled_passkeys,
+                    locked_out,
+                    is_simulated: !hw_detected,
+                };
+                encode_json_frame(MessageType::AuthStatusInfo, frame.request_id, &payload)
+            }
+            MessageType::AuthPasskeyRegister => {
+                let req: AuthPasskeyRegisterPayload = match frame.parse_json() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return error_frame(
+                            frame.request_id,
+                            format!("invalid register payload: {e}"),
+                        );
+                    }
+                };
+                let res = self
+                    .passkeys
+                    .lock()
+                    .unwrap()
+                    .register(&req.rp_id, &req.user_handle);
+                match res {
+                    Ok(summary) => {
+                        let payload = AuthPasskeyResultPayload {
+                            ok: true,
+                            summary: Some(summary_to_wire(summary)),
+                            summaries: Vec::new(),
+                            assertion: None,
+                            verified: None,
+                            error: None,
+                        };
+                        encode_json_frame(
+                            MessageType::AuthPasskeyResult,
+                            frame.request_id,
+                            &payload,
+                        )
+                    }
+                    Err(err) => error_frame(frame.request_id, err),
+                }
+            }
+            MessageType::AuthPasskeyList => {
+                let summaries = self
+                    .passkeys
+                    .lock()
+                    .unwrap()
+                    .list_summaries()
+                    .into_iter()
+                    .map(summary_to_wire)
+                    .collect();
+                let payload = AuthPasskeyResultPayload {
+                    ok: true,
+                    summary: None,
+                    summaries,
+                    assertion: None,
+                    verified: None,
+                    error: None,
+                };
+                encode_json_frame(MessageType::AuthPasskeyResult, frame.request_id, &payload)
+            }
+            MessageType::AuthPasskeySign => {
+                let req: AuthPasskeySignPayload = match frame.parse_json() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return error_frame(frame.request_id, format!("invalid sign payload: {e}"));
+                    }
+                };
+                let res = self
+                    .passkeys
+                    .lock()
+                    .unwrap()
+                    .sign_assertion(&req.rp_id, &req.challenge);
+                match res {
+                    Ok(assertion) => {
+                        let payload = AuthPasskeyResultPayload {
+                            ok: true,
+                            summary: None,
+                            summaries: Vec::new(),
+                            assertion: Some(assertion_to_wire(assertion)),
+                            verified: None,
+                            error: None,
+                        };
+                        encode_json_frame(
+                            MessageType::AuthPasskeyResult,
+                            frame.request_id,
+                            &payload,
+                        )
+                    }
+                    Err(err) => error_frame(frame.request_id, err),
+                }
+            }
+            MessageType::AuthPasskeyVerify => {
+                let req: AuthPasskeyAssertionPayload = match frame.parse_json() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return error_frame(
+                            frame.request_id,
+                            format!("invalid verify payload: {e}"),
+                        );
+                    }
+                };
+                let assertion = assertion_from_wire(req);
+                let res = self.passkeys.lock().unwrap().verify_assertion(&assertion);
+                match res {
+                    Ok(valid) => {
+                        let payload = AuthPasskeyResultPayload {
+                            ok: valid,
+                            summary: None,
+                            summaries: Vec::new(),
+                            assertion: None,
+                            verified: Some(valid),
+                            error: if valid {
+                                None
+                            } else {
+                                Some("signature verification failed".to_string())
+                            },
+                        };
+                        encode_json_frame(
+                            MessageType::AuthPasskeyResult,
+                            frame.request_id,
+                            &payload,
+                        )
+                    }
+                    Err(err) => error_frame(frame.request_id, err),
+                }
+            }
+            _ => Frame::new(
+                MessageType::ErrorResponse,
+                frame.request_id,
+                b"unsupported message type".to_vec(),
+            ),
+        }
+    }
+}
+
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn encode_json_frame<T: Serialize>(msg_type: MessageType, request_id: u64, value: &T) -> Frame {
+    Frame::with_json(msg_type, request_id, value).unwrap_or_else(|e| {
+        Frame::new(
+            MessageType::ErrorResponse,
+            request_id,
+            format!("encode error: {e}").into_bytes(),
+        )
+    })
+}
+
+fn error_frame(request_id: u64, msg: String) -> Frame {
+    Frame::new(MessageType::ErrorResponse, request_id, msg.into_bytes())
+}
+
+fn summary_to_wire(s: PasskeySummary) -> AuthPasskeySummaryPayload {
+    AuthPasskeySummaryPayload {
+        credential_id: s.credential_id,
+        rp_id: s.rp_id,
+        user_handle: s.user_handle,
+        public_key_hex: s.public_key_hex,
+        sign_count: s.sign_count,
+    }
+}
+
+fn assertion_to_wire(a: PasskeyAssertion) -> AuthPasskeyAssertionPayload {
+    AuthPasskeyAssertionPayload {
+        credential_id: a.credential_id,
+        rp_id: a.rp_id,
+        authenticator_data: a.authenticator_data,
+        client_data_hash: a.client_data_hash,
+        signature_hex: a.signature_hex,
+        sign_count: a.sign_count,
+    }
+}
+
+fn assertion_from_wire(a: AuthPasskeyAssertionPayload) -> PasskeyAssertion {
+    PasskeyAssertion {
+        credential_id: a.credential_id,
+        rp_id: a.rp_id,
+        authenticator_data: a.authenticator_data,
+        client_data_hash: a.client_data_hash,
+        signature_hex: a.signature_hex,
+        sign_count: a.sign_count,
+    }
+}
+
+#[cfg(unix)]
+fn ipc_socket_path() -> String {
+    std::env::var("ONURON_AUTH_SOCKET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| AUTH_SOCK_PATH.to_string())
 }
 
 /// Checks if hardware fingerprint device exists in devfs
@@ -270,15 +510,78 @@ pub fn detect_fingerprint_hardware() -> Option<&'static str> {
 }
 
 fn main() {
-    println!("[authd] Fingerprint Biometric Authentication Daemon starting...");
+    println!("[authd] Fingerprint Biometric & Passkey Authentication Daemon starting...");
     let hw = detect_fingerprint_hardware().unwrap_or("simulated / mock");
     println!("[authd] Hardware driver interface: {}", hw);
 
     let storage_dir = PathBuf::from("/data/system/auth");
-    let service = AuthdService::new(storage_dir);
+    let service = Arc::new(AuthdService::new(storage_dir));
 
     let count = service.state.lock().unwrap().templates.len();
-    println!("[authd] Loaded {} enrolled fingerprint templates.", count);
+    let pk_count = service.passkeys.lock().unwrap().list_summaries().len();
+    println!(
+        "[authd] Loaded {} enrolled fingerprint templates and {} passkeys.",
+        count, pk_count
+    );
+
+    #[cfg(unix)]
+    {
+        let sock_path = ipc_socket_path();
+        let ipc_bound = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let svc_ipc = Arc::clone(&service);
+        let bound = Arc::clone(&ipc_bound);
+        let bind_path = sock_path.clone();
+
+        std::thread::spawn(move || {
+            let listener = match nilsd::first_listener_or_bind(&bind_path) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!(
+                        "[authd] [ FAIL ] Could not bind IPC socket {}: {}",
+                        bind_path, e
+                    );
+                    return;
+                }
+            };
+            bound.store(true, Ordering::SeqCst);
+            println!("[authd] [  OK  ] IPC Server listening on {}", bind_path);
+
+            for mut sock in listener.incoming().flatten() {
+                let svc = Arc::clone(&svc_ipc);
+                std::thread::spawn(move || {
+                    while let Ok(frame) = Frame::read_from(&mut sock) {
+                        let resp = svc.handle_frame(&frame);
+                        if let Err(e) = resp.write_to(&mut sock) {
+                            eprintln!("[authd] IPC send error: {}", e);
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        for _ in 0..100 {
+            if ipc_bound.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        if ipc_bound.load(Ordering::SeqCst) {
+            let _ = nilsd::notify_ready("authd", Some(&sock_path));
+            println!("[authd] [  OK  ] Auth daemon active ({})", sock_path);
+        } else {
+            eprintln!(
+                "[authd] [ FAIL ] IPC unavailable on {}; auth service cannot be queried",
+                sock_path
+            );
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        println!("[authd] Unix IPC listener inactive on non-Unix host; running wait loop.");
+    }
 
     loop {
         std::thread::sleep(Duration::from_secs(60));
@@ -368,6 +671,199 @@ mod tests {
         let r_recovered = svc.authenticate(1000, &bad_probe, 1005 + 31);
         assert!(!r_recovered.locked_out); // lockout ended
 
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn test_handle_frame_ping_and_status() {
+        let tmp = std::env::temp_dir().join(format!("test_authd_status_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let svc = AuthdService::new(tmp.clone());
+
+        let pong = svc.handle_frame(&Frame::new(MessageType::Ping, 1, Vec::new()));
+        assert_eq!(MessageType::from(pong.message_type), MessageType::Pong);
+        assert_eq!(pong.request_id, 1);
+        assert_eq!(pong.payload, b"pong");
+
+        let svc_status = svc.handle_frame(&Frame::new(
+            MessageType::ServiceStatusRequest,
+            2,
+            Vec::new(),
+        ));
+        assert_eq!(
+            MessageType::from(svc_status.message_type),
+            MessageType::ServiceStatusResponse
+        );
+        let status_payload: ServiceStatusPayload = svc_status.parse_json().unwrap();
+        assert_eq!(status_payload.service_name, "authd");
+        assert!(status_payload.is_ready);
+        assert!(status_payload.request_count >= 2);
+
+        let auth_status = svc.handle_frame(&Frame::new(MessageType::AuthGetStatus, 3, Vec::new()));
+        assert_eq!(
+            MessageType::from(auth_status.message_type),
+            MessageType::AuthStatusInfo
+        );
+        let auth_payload: AuthStatusPayload = auth_status.parse_json().unwrap();
+        assert_eq!(auth_payload.enrolled_fingerprints, 0);
+        assert_eq!(auth_payload.enrolled_passkeys, 0);
+        assert!(!auth_payload.locked_out);
+
+        let unknown = svc.handle_frame(&Frame::new(MessageType::Custom(0x7777), 4, Vec::new()));
+        assert_eq!(
+            MessageType::from(unknown.message_type),
+            MessageType::ErrorResponse
+        );
+
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn test_handle_frame_passkey_lifecycle_and_tamper_rejection() {
+        let tmp = std::env::temp_dir().join(format!("test_authd_passkey_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let svc = AuthdService::new(tmp.clone());
+
+        // 1. Register passkey
+        let reg_req = Frame::with_json(
+            MessageType::AuthPasskeyRegister,
+            10,
+            &AuthPasskeyRegisterPayload {
+                rp_id: "upi.npci.org.in".into(),
+                user_handle: "joy@onuron".into(),
+            },
+        )
+        .unwrap();
+        let reg_resp = svc.handle_frame(&reg_req);
+        assert_eq!(
+            MessageType::from(reg_resp.message_type),
+            MessageType::AuthPasskeyResult
+        );
+        let reg_res: AuthPasskeyResultPayload = reg_resp.parse_json().unwrap();
+        assert!(reg_res.ok);
+        let summary = reg_res.summary.expect("summary returned");
+        assert_eq!(summary.rp_id, "upi.npci.org.in");
+        assert_eq!(summary.sign_count, 0);
+
+        // 2. List passkeys
+        let list_resp = svc.handle_frame(&Frame::new(MessageType::AuthPasskeyList, 11, Vec::new()));
+        assert_eq!(
+            MessageType::from(list_resp.message_type),
+            MessageType::AuthPasskeyResult
+        );
+        let list_res: AuthPasskeyResultPayload = list_resp.parse_json().unwrap();
+        assert!(list_res.ok);
+        assert_eq!(list_res.summaries.len(), 1);
+        assert_eq!(list_res.summaries[0].credential_id, summary.credential_id);
+
+        // 3. AuthGetStatus reflects enrolled passkey count
+        let status_resp = svc.handle_frame(&Frame::new(MessageType::AuthGetStatus, 12, Vec::new()));
+        let status: AuthStatusPayload = status_resp.parse_json().unwrap();
+        assert_eq!(status.enrolled_passkeys, 1);
+
+        // 4. Sign assertion
+        let sign_req = Frame::with_json(
+            MessageType::AuthPasskeySign,
+            13,
+            &AuthPasskeySignPayload {
+                rp_id: "upi.npci.org.in".into(),
+                challenge: b"challenge-nonce-99".to_vec(),
+            },
+        )
+        .unwrap();
+        let sign_resp = svc.handle_frame(&sign_req);
+        assert_eq!(
+            MessageType::from(sign_resp.message_type),
+            MessageType::AuthPasskeyResult
+        );
+        let sign_res: AuthPasskeyResultPayload = sign_resp.parse_json().unwrap();
+        assert!(sign_res.ok);
+        let mut assertion = sign_res.assertion.expect("assertion returned");
+        assert_eq!(assertion.sign_count, 1);
+
+        // 5. Verify valid assertion
+        let verify_req = Frame::with_json(MessageType::AuthPasskeyVerify, 14, &assertion).unwrap();
+        let verify_resp = svc.handle_frame(&verify_req);
+        let verify_res: AuthPasskeyResultPayload = verify_resp.parse_json().unwrap();
+        assert!(verify_res.ok);
+        assert_eq!(verify_res.verified, Some(true));
+
+        // 6. Tamper rejection
+        assertion.client_data_hash[0] ^= 0xff;
+        let tamper_req = Frame::with_json(MessageType::AuthPasskeyVerify, 15, &assertion).unwrap();
+        let tamper_resp = svc.handle_frame(&tamper_req);
+        assert_eq!(
+            MessageType::from(tamper_resp.message_type),
+            MessageType::AuthPasskeyResult
+        );
+        let tamper_res: AuthPasskeyResultPayload = tamper_resp.parse_json().unwrap();
+        assert!(!tamper_res.ok);
+        assert_eq!(tamper_res.verified, Some(false));
+
+        // 7. Unknown RP returns ErrorResponse
+        let bad_sign = Frame::with_json(
+            MessageType::AuthPasskeySign,
+            16,
+            &AuthPasskeySignPayload {
+                rp_id: "unknown.example".into(),
+                challenge: b"123".to_vec(),
+            },
+        )
+        .unwrap();
+        let bad_resp = svc.handle_frame(&bad_sign);
+        assert_eq!(
+            MessageType::from(bad_resp.message_type),
+            MessageType::ErrorResponse
+        );
+
+        // 8. Reload from disk preserves passkeys.json
+        let reloaded = AuthdService::new(tmp.clone());
+        let reload_list =
+            reloaded.handle_frame(&Frame::new(MessageType::AuthPasskeyList, 17, Vec::new()));
+        let reload_res: AuthPasskeyResultPayload = reload_list.parse_json().unwrap();
+        assert_eq!(reload_res.summaries.len(), 1);
+        assert_eq!(reload_res.summaries[0].sign_count, 1);
+
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unix_socket_ipc_roundtrip() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let tmp = std::env::temp_dir().join(format!("test_authd_sock_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let sock_path = tmp.join("auth.sock");
+
+        let svc = Arc::new(AuthdService::new(tmp.clone()));
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let svc_srv = Arc::clone(&svc);
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                while let Ok(frame) = Frame::read_from(&mut stream) {
+                    let resp = svc_srv.handle_frame(&frame);
+                    if resp.write_to(&mut stream).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mut client = UnixStream::connect(&sock_path).unwrap();
+        Frame::new(MessageType::AuthGetStatus, 1, Vec::new())
+            .write_to(&mut client)
+            .unwrap();
+        let resp = Frame::read_from(&mut client).unwrap();
+        assert_eq!(
+            MessageType::from(resp.message_type),
+            MessageType::AuthStatusInfo
+        );
+        let status: AuthStatusPayload = resp.parse_json().unwrap();
+        assert_eq!(status.enrolled_passkeys, 0);
+        drop(client);
+        let _ = handle.join();
         let _ = fs::remove_dir_all(tmp);
     }
 }

@@ -85,7 +85,7 @@ simulated = false
 [[entries]]
 name = "Shell Design System (OnuronOS 2.0 / HarmonyUX)"
 tier = "functional-prototype"
-details = "Sampled 2.0 \"নীল-শাঁখা\" 4-theme tokens (Light/Dark/AMOLED/Auto), measured 390x796 metrics, vector icon set, HarmonyUX live Service Cards, floating bottom dock, split Control Center, Super Device Hub, and Indian & Global Services Hub (`AppServices`); 39 shell screens covered in the simulator walkthrough (702 registered controls via `shell_tap`, 32-check selftest) and 37 screens x 3 palettes exported headlessly; not yet validated on physical display hardware"
+details = "Sampled 2.0 \"নীল-শাঁখা\" 4-theme tokens (Light/Dark/AMOLED/Auto), measured 390x796 metrics, vector icon set, HarmonyUX live Service Cards, floating bottom dock, split Control Center, Super Device Hub, Indian & Global Services Hub (`AppServices` with UPI intent, ERSS 112/911, Sachet CAP 1.2 probe, NavIC probe, Passkey preview), toggleable HarmonyUX on-screen touch keyboard (`kbd:toggle` with QWERTY/symbol layouts & Indic IME commit), and Lockscreen ERSS `112` emergency bypass (`lock:emergency` without unlocking normal apps); 39 shell screens covered in the simulator walkthrough (715 registered controls via `shell_tap`, 33-check selftest) and 37 screens x 3 palettes exported headlessly; not yet validated on physical display hardware"
 evidence = ["nilsim/src/ui.rs", "nilsim/src/screens.rs", "nilsim/src/apps.rs", "nilsim/src/main.rs", "docs/ui-design-spec.md", "docs/design/ui-2.0.md", "docs/design/harmony-ux.md", "docs/adr/0010-shell-design-system.md", "docs/adr/0011-shell-visual-language-2.md", "docs/adr/0012-four-themes-recents-tap.md", "docs/adr/0013-openharmony-inspired-shell-and-services.md"]
 simulated = false
 
@@ -164,7 +164,7 @@ simulated = false
 [[entries]]
 name = "SoftBus Distributed Mesh"
 tier = "functional-prototype"
-details = "Real mDNS-SD peer discovery + Quinn QUIC/TLS 1.3 transport; typed Super Device peer capability profiles (`SoftBusPeerProfile`, `SoftBusDeviceKind`, `SoftBusCapability`) and continuity handoff (`SoftBusHandoffEnvelope`/`SoftBusHandoffAck`) over `nilprotocol` (`0x0B01`–`0x0B05`) with local paired-peer persistence; `list_super_device_peers()` sets `is_simulated = true`, `send_handoff_envelope()` fails closed, and the UI marks offline peers/handoffs [SIMULATED]"
+details = "Real mDNS-SD peer discovery + Quinn QUIC/TLS 1.3 transport; typed Super Device peer capability profiles (`SoftBusPeerProfile`, `SoftBusDeviceKind`, `SoftBusCapability`) and continuity handoff (`SoftBusHandoffEnvelope`/`SoftBusHandoffAck`) over `nilprotocol` (`0x0C01`–`0x0C05`) with local paired-peer persistence; `list_super_device_peers()` sets `is_simulated = true`, `send_handoff_envelope()` fails closed, and the UI marks offline peers/handoffs [SIMULATED]"
 evidence = ["softbus/src/", "runtime/nilbus-client/src/lib.rs", "protocol/src/lib.rs", "nilsim/src/apps.rs"]
 simulated = true
 ui_screens = ["softbus"]
@@ -385,8 +385,8 @@ simulated = false
 [[entries]]
 name = "Biometric & Passkey Auth (authd)"
 tier = "functional-prototype"
-details = "Salted SHA-256 fingerprint template matching with lockout policy plus Ed25519 + SHA-256 FIDO2/WebAuthn-style passkey store (`PasskeyStore`) with per-RP assertion signing, monotonic `sign_count`, and strict verification; no physical fingerprint sensor devfs node validated in container"
-evidence = ["services/authd/src/main.rs", "services/authd/src/passkey.rs"]
+details = "Salted SHA-256 fingerprint template matching with lockout policy plus Ed25519 + SHA-256 FIDO2/WebAuthn-style passkey store (`PasskeyStore`) with per-RP assertion signing, monotonic `sign_count`, and strict verification; wired over canonical framed `nilprotocol` IPC (`0x0610..=0x0616` on `/run/nilos/auth.sock`) and typed `runtime/nilauth::AuthClient` client boundary (`try_*` strict IPC calls + `status()` returning `AuthStatusPayload` with `is_simulated = true` honest fallback when unreachable); no physical fingerprint sensor validated in container"
+evidence = ["services/authd/src/main.rs", "services/authd/src/passkey.rs", "runtime/nilauth/src/lib.rs", "protocol/src/lib.rs"]
 simulated = false
 
 [[entries]]

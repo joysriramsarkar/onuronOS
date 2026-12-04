@@ -234,7 +234,11 @@ pub fn render_home(p: &mut FramePainter, state: &SimState) {
         32,
         28,
         10,
-        if state.music_playing { th.accent } else { th.tile },
+        if state.music_playing {
+            th.accent
+        } else {
+            th.tile
+        },
     );
     icon(
         p,
@@ -267,7 +271,15 @@ pub fn render_home(p: &mut FramePainter, state: &SimState) {
     icon(p, "shield", 225.0, 167.0, 18.0, th.accent);
     text(p, 250, 151, 13.0, "সেবা কেন্দ্র", th.text, true);
     text(p, 250, 170, 10.5, "ভারত ও বিশ্ব", th.dim, false);
-    text(p, 208, 192, 11.0, "UPI · ১১২ · NavIC · Passkey", th.med, false);
+    text(
+        p,
+        208,
+        192,
+        11.0,
+        "UPI · ১১২ · NavIC · Passkey",
+        th.med,
+        false,
+    );
     p.register_button(198, 140, 176, 76, "app:services");
 
     // ── Native 4-Column App Grid (12 core tiles) ────────────────────────────
@@ -279,14 +291,7 @@ pub fn render_home(p: &mut FramePainter, state: &SimState) {
         let y = 230 + row * 84;
         let s = 54u16;
         rr(p, x + 2, y, s, s, 17, th.tile);
-        icon(
-            p,
-            a.icon,
-            (x + 29) as f32,
-            (y + 27) as f32,
-            24.0,
-            th.icon,
-        );
+        icon(p, a.icon, (x + 29) as f32, (y + 27) as f32, 24.0, th.icon);
         text_center(p, x + 29, y + 58, 12.0, a.label, th.med, false);
         p.register_button(x, y, s + 4, s + 16, &id);
     }
@@ -295,15 +300,7 @@ pub fn render_home(p: &mut FramePainter, state: &SimState) {
     card_full(p, 492, 60);
     icon_tile(p, 28, 502, "apk");
     text(p, 78, 504, 14.0, "অ্যান্ড্রয়েড সামঞ্জস্য", th.text, true);
-    text(
-        p,
-        78,
-        526,
-        11.5,
-        "আলাদা স্যান্ডবক্স · নিজস্ব অনুমতি",
-        th.dim,
-        false,
-    );
+    text(p, 78, 526, 11.5, "আলাদা স্যান্ডবক্স · নিজস্ব অনুমতি", th.dim, false);
     icon(p, "chevron_r", 345.0, 522.0, 14.0, th.dim);
     p.register_button(16, 492, CARD_W, 60, "android_shelf");
 
@@ -331,7 +328,10 @@ pub fn render_home(p: &mut FramePainter, state: &SimState) {
         ("স্টোরেজ", used_label),
         (
             "প্যাকেজ",
-            format!("{}টি", to_bengali_digits(&state.installed_pkgs.len().max(1).to_string())),
+            format!(
+                "{}টি",
+                to_bengali_digits(&state.installed_pkgs.len().max(1).to_string())
+            ),
         ),
     ];
     for (i, (label, value)) in stats.iter().enumerate() {
@@ -402,7 +402,10 @@ pub fn render_lockscreen(p: &mut FramePainter, state: &SimState) {
                 39,
                 248,
                 13.5,
-                &format!("{} টি নতুন বার্তা — দেখতে আনলক করুন", bn(state.notifications.len())),
+                &format!(
+                    "{} টি নতুন বার্তা — দেখতে আনলক করুন",
+                    bn(state.notifications.len())
+                ),
                 th.med,
                 true,
             );
@@ -443,10 +446,17 @@ pub fn render_lockscreen(p: &mut FramePainter, state: &SimState) {
     // Clean PIN/unlock hint well below keypad bottom (y=647), zero collision.
     let hint_w = 236u16;
     let hint_x = (SW - hint_w as i16) / 2;
-    let hint_y = 688i16;
+    let hint_y = 668i16;
     rr(p, hint_x, hint_y, hint_w, 34, 17, th.card);
     rrb(p, hint_x, hint_y, hint_w, 34, 17, th.border);
-    icon(p, "lock", (hint_x + 22) as f32, (hint_y + 17) as f32, 13.0, th.accent);
+    icon(
+        p,
+        "lock",
+        (hint_x + 22) as f32,
+        (hint_y + 17) as f32,
+        13.0,
+        th.accent,
+    );
     text(
         p,
         hint_x + 36,
@@ -457,6 +467,25 @@ pub fn render_lockscreen(p: &mut FramePainter, state: &SimState) {
         false,
     );
     p.register_button(hint_x, hint_y, hint_w, 34, "lock:pin_hint");
+
+    // Lockscreen Indian ERSS 112 emergency bypass pill (y=712..746, zero overlap).
+    let em_label = "জরুরি কল · ১১২";
+    let em_tw = text_w(p, 12.0, em_label, true);
+    let em_w = (em_tw + 44).max(164) as u16;
+    let em_x = (SW - em_w as i16) / 2;
+    let em_y = 712i16;
+    rr(p, em_x, em_y, em_w, 34, 17, th.card);
+    rrb(p, em_x, em_y, em_w, 34, 17, th.danger);
+    icon(
+        p,
+        "phone",
+        (em_x + 20) as f32,
+        (em_y + 17) as f32,
+        13.0,
+        th.danger,
+    );
+    text(p, em_x + 34, em_y + 9, 12.0, em_label, th.danger, true);
+    p.register_button(em_x, em_y, em_w, 34, "lock:emergency");
 
     // Quiet bottom lock bar (visual anchor; gesture_bar is hidden on Lockscreen).
     rr(p, SW / 2 - 44, 772, 88, 4, 2, th.border);
@@ -556,7 +585,11 @@ pub fn render_control_center(p: &mut FramePainter, state: &SimState) {
         36,
         22,
         8,
-        if state.music_playing { th.accent } else { th.tile },
+        if state.music_playing {
+            th.accent
+        } else {
+            th.tile
+        },
     );
     icon(
         p,
@@ -811,21 +844,49 @@ fn render_recents_preview(
                 text_center(p, bx + kw as i16 / 2, by + 5, 10.5, k, th.text, true);
             }
             let call_y = top + 234;
-            disc(p, (cx + cw as i16 / 2) as f32, call_y as f32, 16.0, 0x2FBF71);
-            icon(p, "phone", (cx + cw as i16 / 2) as f32, call_y as f32, 13.0, 0x08301C);
+            disc(
+                p,
+                (cx + cw as i16 / 2) as f32,
+                call_y as f32,
+                16.0,
+                0x2FBF71,
+            );
+            icon(
+                p,
+                "phone",
+                (cx + cw as i16 / 2) as f32,
+                call_y as f32,
+                13.0,
+                0x08301C,
+            );
         }
         "messages" => {
             text(p, cx + 2, top, 13.0, "বার্তা", th.text, true);
             rr(p, cx, top + 22, cw, 24, 12, th.card);
             rrb(p, cx, top + 22, cw, 24, 12, th.border);
-            icon(p, "search", (cx + 14) as f32, (top + 34) as f32, 10.0, th.dim);
+            icon(
+                p,
+                "search",
+                (cx + 14) as f32,
+                (top + 34) as f32,
+                10.0,
+                th.dim,
+            );
             text(p, cx + 26, top + 28, 9.5, "থ্রেড খুঁজুন", th.dim, false);
             let count = state.sms_threads.len().clamp(1, 3);
             let card_h = (count as u16) * 48;
             rr(p, cx, top + 54, cw, card_h, 11, th.card);
             rrb(p, cx, top + 54, cw, card_h, 11, th.border);
             if state.sms_threads.is_empty() {
-                text_center(p, cx + cw as i16 / 2, top + 72, 10.5, "কোনো বার্তা নেই", th.dim, false);
+                text_center(
+                    p,
+                    cx + cw as i16 / 2,
+                    top + 72,
+                    10.5,
+                    "কোনো বার্তা নেই",
+                    th.dim,
+                    false,
+                );
             } else {
                 for (row_i, (name, body, tm)) in state.sms_threads.iter().take(3).enumerate() {
                     let ry = top + 54 + row_i as i16 * 48;
@@ -844,7 +905,15 @@ fn render_recents_preview(
             }
             let fy = top + 238;
             rr(p, cx + cw as i16 - 72, fy, 72, 24, 12, th.accent);
-            text_center(p, cx + cw as i16 - 36, fy + 6, 9.5, "+ নতুন", th.on_accent, true);
+            text_center(
+                p,
+                cx + cw as i16 - 36,
+                fy + 6,
+                9.5,
+                "+ নতুন",
+                th.on_accent,
+                true,
+            );
         }
         "notes" => {
             text(p, cx + 2, top, 13.0, "নোট", th.text, true);
@@ -853,7 +922,15 @@ fn render_recents_preview(
             for (ci, cl) in chips.iter().enumerate() {
                 let active = state.notes_filter == ci;
                 let w_ch = text_w(p, 9.5, cl, true) + 14;
-                rr(p, ch_x, top + 22, w_ch as u16, 18, 9, if active { th.accent } else { th.tile });
+                rr(
+                    p,
+                    ch_x,
+                    top + 22,
+                    w_ch as u16,
+                    18,
+                    9,
+                    if active { th.accent } else { th.tile },
+                );
                 text_center(
                     p,
                     ch_x + w_ch / 2,
@@ -876,7 +953,15 @@ fn render_recents_preview(
                 text(p, cx + 17, ny + 26, 9.5, &cf, th.med, false);
             }
             if state.notes.is_empty() {
-                text_center(p, cx + cw as i16 / 2, top + 110, 10.5, "কোনো নোট নেই", th.dim, false);
+                text_center(
+                    p,
+                    cx + cw as i16 / 2,
+                    top + 110,
+                    10.5,
+                    "কোনো নোট নেই",
+                    th.dim,
+                    false,
+                );
             }
         }
         "music" => {
@@ -899,8 +984,24 @@ fn render_recents_preview(
                     .unwrap_or_else(|| "আমার সোনার বাংলা".to_string())
             };
             let t_fit = fit_text(p, &track, 11.5, true, cw as i16 - 8);
-            text_center(p, cx + cw as i16 / 2, top + 156, 11.5, &t_fit, th.text, true);
-            text_center(p, cx + cw as i16 / 2, top + 174, 9.5, "/data/music", th.dim, false);
+            text_center(
+                p,
+                cx + cw as i16 / 2,
+                top + 156,
+                11.5,
+                &t_fit,
+                th.text,
+                true,
+            );
+            text_center(
+                p,
+                cx + cw as i16 / 2,
+                top + 174,
+                9.5,
+                "/data/music",
+                th.dim,
+                false,
+            );
             rr(p, cx + 6, top + 194, cw - 12, 4, 2, th.track);
             let played = if state.music_playing {
                 ((state.media_progress_ticks as i16) % (cw as i16 - 12).max(1)).max(16) as u16
@@ -925,7 +1026,14 @@ fn render_recents_preview(
             text(p, cx + 2, top, 13.0, "ব্রাউজার", th.text, true);
             rr(p, cx, top + 22, cw, 26, 10, th.card);
             rrb(p, cx, top + 22, cw, 26, 10, th.border);
-            icon(p, "globe", (cx + 15) as f32, (top + 35) as f32, 11.0, th.accent);
+            icon(
+                p,
+                "globe",
+                (cx + 15) as f32,
+                (top + 35) as f32,
+                11.0,
+                th.accent,
+            );
             let url = if state.browser_url.is_empty() {
                 "onuron://start"
             } else {
@@ -943,20 +1051,48 @@ fn render_recents_preview(
                 rr(p, cx + 20, top + 148, cw - 40, 6, 3, th.border);
                 rr(p, cx + 32, top + 162, cw - 64, 6, 3, th.border);
             } else {
-                let shortcuts = [("bookmark", "বুকমার্ক"), ("globe", "ওয়েব"), ("note", "সংবাদ"), ("globe", "মানচিত্র")];
+                let shortcuts = [
+                    ("bookmark", "বুকমার্ক"),
+                    ("globe", "ওয়েব"),
+                    ("note", "সংবাদ"),
+                    ("globe", "মানচিত্র"),
+                ];
                 let sw_tile = ((cw as i16 - 18) / 4).max(36) as u16;
                 for (si, (ic, lbl)) in shortcuts.iter().enumerate() {
                     let sx = cx + si as i16 * (sw_tile as i16 + 6);
                     rr(p, sx, top + 56, sw_tile, 38, 10, th.card);
                     rrb(p, sx, top + 56, sw_tile, 38, 10, th.border);
-                    icon(p, ic, (sx + sw_tile as i16 / 2) as f32, (top + 75) as f32, 14.0, th.icon);
+                    icon(
+                        p,
+                        ic,
+                        (sx + sw_tile as i16 / 2) as f32,
+                        (top + 75) as f32,
+                        14.0,
+                        th.icon,
+                    );
                     let lf = fit_text(p, lbl, 8.5, false, sw_tile as i16 + 2);
-                    text_center(p, sx + sw_tile as i16 / 2, top + 97, 8.5, &lf, th.med, false);
+                    text_center(
+                        p,
+                        sx + sw_tile as i16 / 2,
+                        top + 97,
+                        8.5,
+                        &lf,
+                        th.med,
+                        false,
+                    );
                 }
                 rr(p, cx, top + 118, cw, 104, 10, th.card);
                 rrb(p, cx, top + 118, cw, 104, 10, th.border);
                 if state.browser_history.is_empty() {
-                    text_center(p, cx + cw as i16 / 2, top + 160, 10.0, "কোনো ইতিহাস নেই", th.dim, false);
+                    text_center(
+                        p,
+                        cx + cw as i16 / 2,
+                        top + 160,
+                        10.0,
+                        "কোনো ইতিহাস নেই",
+                        th.dim,
+                        false,
+                    );
                 } else {
                     for (hi, h) in state.browser_history.iter().rev().take(2).enumerate() {
                         let hy = top + 122 + hi as i16 * 48;
@@ -1032,8 +1168,16 @@ fn render_recents_preview(
         }
         "settings" => {
             text(p, cx + 2, top, 13.0, "সেটিংস", th.text, true);
-            let wifi_s = if state.wifi_enabled { "চালু" } else { "বন্ধ" };
-            let bt_s = if state.bt_enabled { "চালু" } else { "বন্ধ" };
+            let wifi_s = if state.wifi_enabled {
+                "চালু"
+            } else {
+                "বন্ধ"
+            };
+            let bt_s = if state.bt_enabled {
+                "চালু"
+            } else {
+                "বন্ধ"
+            };
             let theme_s = match state.theme_mode {
                 0 => "লাইট",
                 2 => "AMOLED",
@@ -1102,7 +1246,11 @@ fn render_recents_preview(
                 cx + cw as i16 - 10,
                 sy + 10,
                 10.0,
-                if state.clipboard_sync { "চালু" } else { "বন্ধ" },
+                if state.clipboard_sync {
+                    "চালু"
+                } else {
+                    "বন্ধ"
+                },
                 th.accent,
                 true,
             );
@@ -1119,7 +1267,11 @@ fn render_recents_preview(
                 &state.service_intent_status,
                 None,
             );
-            let psp = if state.service_psp_registered { "PSP যুক্ত" } else { "NPCI" };
+            let psp = if state.service_psp_registered {
+                "PSP যুক্ত"
+            } else {
+                "NPCI"
+            };
             rr(p, cx + 10, top + 68, 72, 16, 8, th.accent);
             text_center(p, cx + 46, top + 70, 8.5, psp, th.on_accent, true);
 
@@ -1142,7 +1294,14 @@ fn render_recents_preview(
                 "lock",
                 "NavIC ও Passkey",
                 &state.navic_fix_summary,
-                Some((if state.passkey_enrolled { "সক্রিয়" } else { "প্রস্তুত" }, th.accent)),
+                Some((
+                    if state.passkey_enrolled {
+                        "সক্রিয়"
+                    } else {
+                        "প্রস্তুত"
+                    },
+                    th.accent,
+                )),
             );
         }
         "camera" => {
@@ -1159,7 +1318,15 @@ fn render_recents_preview(
             );
             let z_y = top + vf_h as i16 - 26;
             rr(p, cx + cw as i16 / 2 - 18, z_y, 36, 18, 9, 0x0D1220);
-            text_center(p, cx + cw as i16 / 2, z_y + 3, 9.5, &state.camera_zoom, th.med, false);
+            text_center(
+                p,
+                cx + cw as i16 / 2,
+                z_y + 3,
+                9.5,
+                &state.camera_zoom,
+                th.med,
+                false,
+            );
             let sy = top + vf_h as i16 + 32;
             disc(p, (cx + cw as i16 / 2) as f32, sy as f32, 18.0, th.accent);
             disc(p, (cx + cw as i16 / 2) as f32, sy as f32, 14.0, 0xFFF9EC);
@@ -1217,7 +1384,11 @@ fn render_recents_preview(
                 cx + cw as i16 - 10,
                 ky + 10,
                 9.5,
-                if state.publisher_verified { "যাচাই করা" } else { "যাচাই বাকি" },
+                if state.publisher_verified {
+                    "যাচাই করা"
+                } else {
+                    "যাচাই বাকি"
+                },
                 th.med,
                 false,
             );
@@ -1257,23 +1428,50 @@ fn render_recents_preview(
                 let ty = top + 24 + r * (tile_h as i16 + 8);
                 rr(p, tx, ty, tile_w, tile_h, 10, *tint);
                 rrb(p, tx, ty, tile_w, tile_h, 10, th.border);
-                icon(p, "image", (tx + tile_w as i16 / 2) as f32, (ty + tile_h as i16 / 2) as f32, 22.0, th.icon);
+                icon(
+                    p,
+                    "image",
+                    (tx + tile_w as i16 / 2) as f32,
+                    (ty + tile_h as i16 / 2) as f32,
+                    22.0,
+                    th.icon,
+                );
             }
             rr(p, cx, top + 220, cw, 32, 10, th.card);
             rrb(p, cx, top + 220, cw, 32, 10, th.border);
-            text_center(p, cx + cw as i16 / 2, top + 229, 10.0, "ফটো অ্যালবাম ও ক্লাউড ব্যাকআপ", th.med, false);
+            text_center(
+                p,
+                cx + cw as i16 / 2,
+                top + 229,
+                10.0,
+                "ফটো অ্যালবাম ও ক্লাউড ব্যাকআপ",
+                th.med,
+                false,
+            );
         }
         "android" => {
             text(p, cx + 2, top, 13.0, "অ্যান্ড্রয়েড", th.text, true);
             rr(p, cx, top + 22, cw, 36, 10, th.card);
             rrb(p, cx, top + 22, cw, 36, 10, th.border);
-            text(p, cx + 10, top + 33, 10.0, "কম্প্যাটিবিলিটি স্যান্ডবক্স", th.text, true);
+            text(
+                p,
+                cx + 10,
+                top + 33,
+                10.0,
+                "কম্প্যাটিবিলিটি স্যান্ডবক্স",
+                th.text,
+                true,
+            );
             text_right(
                 p,
                 cx + cw as i16 - 10,
                 top + 33,
                 9.5,
-                if state.android_enabled { "চালু" } else { "বন্ধ" },
+                if state.android_enabled {
+                    "চালু"
+                } else {
+                    "বন্ধ"
+                },
                 th.accent,
                 true,
             );
@@ -1287,7 +1485,15 @@ fn render_recents_preview(
                 rrb(p, cx, top + 66, cw, 160, 11, th.border);
                 let nf = fit_text(p, name, 12.0, true, cw as i16 - 20);
                 text_center(p, cx + cw as i16 / 2, top + 124, 12.0, &nf, th.text, true);
-                text_center(p, cx + cw as i16 / 2, top + 146, 9.5, "বিচ্ছিন্ন স্যান্ডবক্সে চলছে", th.dim, false);
+                text_center(
+                    p,
+                    cx + cw as i16 / 2,
+                    top + 146,
+                    9.5,
+                    "বিচ্ছিন্ন স্যান্ডবক্সে চলছে",
+                    th.dim,
+                    false,
+                );
             } else {
                 let apps = state.android_installed_apps();
                 let ah = (apps.len().clamp(1, 3) as u16) * 48;
@@ -1310,7 +1516,15 @@ fn render_recents_preview(
             }
             let by = top + 228;
             rr(p, cx + cw as i16 - 86, by, 86, 24, 12, th.accent);
-            text_center(p, cx + cw as i16 - 43, by + 6, 9.5, "APK ইনস্টল", th.on_accent, true);
+            text_center(
+                p,
+                cx + cw as i16 - 43,
+                by + 6,
+                9.5,
+                "APK ইনস্টল",
+                th.on_accent,
+                true,
+            );
         }
         "update" => {
             text(p, cx + 2, top, 13.0, "সিস্টেম আপডেট", th.text, true);
@@ -1320,10 +1534,26 @@ fn render_recents_preview(
             rr(p, cx, top + 92, cw, 74, 10, th.card);
             rrb(p, cx, top + 92, cw, 74, 10, th.border);
             text(p, cx + 10, top + 102, 10.5, "বর্তমান সংস্করণ", th.text, false);
-            text_right(p, cx + cw as i16 - 10, top + 102, 10.5, "১.৭.০", th.med, false);
+            text_right(
+                p,
+                cx + cw as i16 - 10,
+                top + 102,
+                10.5,
+                "১.৭.০",
+                th.med,
+                false,
+            );
             divider(p, cx + 10, top + 129, cw - 20);
             text(p, cx + 10, top + 139, 10.5, "শেষ পরীক্ষা", th.text, false);
-            text_right(p, cx + cw as i16 - 10, top + 139, 10.5, &state.update_checked, th.med, false);
+            text_right(
+                p,
+                cx + cw as i16 - 10,
+                top + 139,
+                10.5,
+                &state.update_checked,
+                th.med,
+                false,
+            );
             let us = fit_text(p, &state.update_status, 10.0, false, cw as i16 - 8);
             text_center(p, cx + cw as i16 / 2, top + 184, 10.0, &us, th.med, false);
         }
@@ -1462,15 +1692,7 @@ pub fn render_recents(p: &mut FramePainter, state: &SimState) {
             false,
         );
     } else {
-        text_center(
-            p,
-            SW / 2,
-            626,
-            11.0,
-            "বন্ধ করতে কার্ড উপরে টানুন",
-            th.dim,
-            false,
-        );
+        text_center(p, SW / 2, 626, 11.0, "বন্ধ করতে কার্ড উপরে টানুন", th.dim, false);
     }
 
     // Position dots: the active page is a brass pill, the rest quiet dots.
@@ -1478,7 +1700,9 @@ pub fn render_recents(p: &mut FramePainter, state: &SimState) {
     if len > 1 {
         let active_dot = ((rail_x / 286.0).round() as isize).clamp(0, max_offset as isize) as usize;
         let gap = 10i16;
-        let widths: Vec<i16> = (0..len).map(|i| if i == active_dot { 16 } else { 6 }).collect();
+        let widths: Vec<i16> = (0..len)
+            .map(|i| if i == active_dot { 16 } else { 6 })
+            .collect();
         let total: i16 = widths.iter().sum::<i16>() + gap * (len as i16 - 1);
         let mut dx = SW / 2 - total / 2;
         for (i, &w_) in widths.iter().enumerate() {
@@ -1586,7 +1810,11 @@ pub fn render_oobe(p: &mut FramePainter, state: &SimState, step: u8) {
                         cx as f32,
                         160.0,
                         5.5,
-                        if p.palette.is_dark() { 0xD9C6FF } else { 0xB79BFF },
+                        if p.palette.is_dark() {
+                            0xD9C6FF
+                        } else {
+                            0xB79BFF
+                        },
                     );
                 } else {
                     circle(p, cx as f32, 160.0, 5.0, 1.6, th.dim);
@@ -1859,15 +2087,7 @@ pub fn render_settings_sound(p: &mut FramePainter, state: &SimState) {
     switch_card(p, 366, "কস্পন", state.vibration_enabled, "tg:vibration");
     card_full(p, 430, 54);
     text(p, 34, 448, 15.0, "রিংটোন", tp(p).text, true);
-    text_right(
-        p,
-        SW - 34,
-        449,
-        14.0,
-        &state.ringtone,
-        tp(p).med,
-        false,
-    );
+    text_right(p, SW - 34, 449, 14.0, &state.ringtone, tp(p).med, false);
     p.register_button(16, 430, CARD_W, 54, "opt:ringtone");
 }
 
