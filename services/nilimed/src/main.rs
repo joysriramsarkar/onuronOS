@@ -5,9 +5,12 @@
 use std::io::{Read, Write};
 
 mod engine;
-pub use engine::PhoneticEngine;
+pub use engine::{ImeLanguage, PhoneticEngine};
 
-use nilprotocol::{Frame, ImeTransliteratePayload, ImeTransliterateResultPayload, MessageType};
+use nilprotocol::{
+    Frame, ImeTransliterateLangPayload, ImeTransliteratePayload, ImeTransliterateResultPayload,
+    MessageType,
+};
 
 pub fn handle_ipc_request(engine: &PhoneticEngine, frame: &Frame) -> Frame {
     let msg_type = MessageType::from(frame.message_type);
@@ -20,6 +23,32 @@ pub fn handle_ipc_request(engine: &PhoneticEngine, frame: &Frame) -> Frame {
                 String::from_utf8_lossy(&frame.payload).trim().to_string()
             };
             let output = engine.transliterate(&input);
+            let payload = ImeTransliterateResultPayload {
+                transliterated: output,
+            };
+            Frame::with_json(
+                MessageType::ImeTransliterateResult,
+                frame.request_id,
+                &payload,
+            )
+            .unwrap_or_else(|_| {
+                Frame::new(
+                    MessageType::ErrorResponse,
+                    frame.request_id,
+                    b"encode error".to_vec(),
+                )
+            })
+        }
+        MessageType::ImeTransliterateLang => {
+            let Ok(req) = frame.parse_json::<ImeTransliterateLangPayload>() else {
+                return Frame::new(
+                    MessageType::ErrorResponse,
+                    frame.request_id,
+                    b"invalid ImeTransliterateLang payload".to_vec(),
+                );
+            };
+            let lang = ImeLanguage::from_code(&req.lang);
+            let output = engine.transliterate_with_lang(&req.text, lang);
             let payload = ImeTransliterateResultPayload {
                 transliterated: output,
             };
@@ -116,5 +145,26 @@ mod tests {
         let pong = handle_ipc_request(&engine, &ping);
         assert_eq!(pong.message_type, u16::from(MessageType::Pong));
         assert_eq!(pong.payload, b"pong");
+    }
+
+    #[test]
+    fn test_ime_ipc_hindi_transliteration() {
+        let engine = PhoneticEngine::new();
+        let req = Frame::with_json(
+            MessageType::ImeTransliterateLang,
+            13,
+            &ImeTransliterateLangPayload {
+                text: "namaste bharat".to_string(),
+                lang: "hi".to_string(),
+            },
+        )
+        .unwrap();
+        let resp = handle_ipc_request(&engine, &req);
+        assert_eq!(
+            resp.message_type,
+            u16::from(MessageType::ImeTransliterateResult)
+        );
+        let res = resp.parse_json::<ImeTransliterateResultPayload>().unwrap();
+        assert_eq!(res.transliterated, "नमस्ते भारत");
     }
 }

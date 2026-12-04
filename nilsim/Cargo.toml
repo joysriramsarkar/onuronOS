@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+nilrt = { path = "../runtime/nilrt" }
+nilhal = { path = "../runtime/nilhal" }
+nilbus-client = { path = "../runtime/nilbus-client" }
 minifb = "0.27"
 fontdue = "0.9"
 rustybuzz = "0.14"

@@ -360,7 +360,7 @@ pub fn synthesize_phonemes_to_pcm(
 
         if seg.symbol == "SIL" {
             // Silence
-            samples.extend(std::iter::repeat(0i16).take(num_samples));
+            samples.extend(std::iter::repeat_n(0i16, num_samples));
             continue;
         }
 

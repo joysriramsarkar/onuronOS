@@ -208,8 +208,10 @@ mod tests {
         profile2.namespaces.mount_namespace = false;
         assert!(profile2.validate_isolation().is_err());
 
-        let mut profile3 = ContainerProfile::default();
-        profile3.selinux_context = "u:r:kernel:s0".to_string();
+        let profile3 = ContainerProfile {
+            selinux_context: "u:r:kernel:s0".to_string(),
+            ..Default::default()
+        };
         assert!(profile3.validate_isolation().is_err());
     }
 }

@@ -11,12 +11,9 @@ pub struct State {
 }
 
 pub fn update(state: &mut State, ev: Ev) {
-    match ev {
-        Ev::Click(1) => {
-            state.count += 1;
-            state.message = format!("NilOS Button Tapped {} times!", state.count);
-        }
-        _ => {}
+    if let Ev::Click(1) = ev {
+        state.count += 1;
+        state.message = format!("NilOS Button Tapped {} times!", state.count);
     }
 }
 

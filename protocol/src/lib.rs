@@ -129,6 +129,7 @@ pub enum MessageType {
     // IME Service (0x0800 - 0x08FF)
     ImeTransliterate = 0x0801,
     ImeTransliterateResult = 0x0802,
+    ImeTransliterateLang = 0x0803,
 
     // Bluetooth Service (0x0900 - 0x09FF)
     BtGetState = 0x0901,
@@ -146,6 +147,13 @@ pub enum MessageType {
     CameraSetTorch = 0x0A05,
     CameraStartPreview = 0x0A06,
     CameraStopPreview = 0x0A07,
+
+    // SoftBus Distributed Super Device & Continuity (0x0C00 - 0x0CFF)
+    SoftBusListPeers = 0x0C01,
+    SoftBusPeersInfo = 0x0C02,
+    SoftBusHandoffTask = 0x0C03,
+    SoftBusHandoffResult = 0x0C04,
+    SoftBusClipboardSync = 0x0C05,
 
     // Unknown/Custom
     Custom(u16),
@@ -191,6 +199,7 @@ impl From<u16> for MessageType {
             0x0705 => MessageType::AudioSetRoute,
             0x0801 => MessageType::ImeTransliterate,
             0x0802 => MessageType::ImeTransliterateResult,
+            0x0803 => MessageType::ImeTransliterateLang,
             0x0901 => MessageType::BtGetState,
             0x0902 => MessageType::BtStateInfo,
             0x0903 => MessageType::BtScan,
@@ -204,6 +213,11 @@ impl From<u16> for MessageType {
             0x0A05 => MessageType::CameraSetTorch,
             0x0A06 => MessageType::CameraStartPreview,
             0x0A07 => MessageType::CameraStopPreview,
+            0x0C01 => MessageType::SoftBusListPeers,
+            0x0C02 => MessageType::SoftBusPeersInfo,
+            0x0C03 => MessageType::SoftBusHandoffTask,
+            0x0C04 => MessageType::SoftBusHandoffResult,
+            0x0C05 => MessageType::SoftBusClipboardSync,
             other => MessageType::Custom(other),
         }
     }
@@ -249,6 +263,7 @@ impl From<MessageType> for u16 {
             MessageType::AudioSetRoute => 0x0705,
             MessageType::ImeTransliterate => 0x0801,
             MessageType::ImeTransliterateResult => 0x0802,
+            MessageType::ImeTransliterateLang => 0x0803,
             MessageType::BtGetState => 0x0901,
             MessageType::BtStateInfo => 0x0902,
             MessageType::BtScan => 0x0903,
@@ -262,6 +277,11 @@ impl From<MessageType> for u16 {
             MessageType::CameraSetTorch => 0x0A05,
             MessageType::CameraStartPreview => 0x0A06,
             MessageType::CameraStopPreview => 0x0A07,
+            MessageType::SoftBusListPeers => 0x0C01,
+            MessageType::SoftBusPeersInfo => 0x0C02,
+            MessageType::SoftBusHandoffTask => 0x0C03,
+            MessageType::SoftBusHandoffResult => 0x0C04,
+            MessageType::SoftBusClipboardSync => 0x0C05,
             MessageType::Custom(c) => c,
         }
     }
@@ -484,8 +504,65 @@ pub struct ImeTransliteratePayload {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImeTransliterateLangPayload {
+    pub text: String,
+    pub lang: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImeTransliterateResultPayload {
     pub transliterated: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SoftBusDeviceKind {
+    Phone,
+    Tablet,
+    Laptop,
+    SmartDisplay,
+    AudioWearable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SoftBusCapability {
+    ClipboardSync,
+    TaskHandoff,
+    AudioSink,
+    DisplayMirror,
+    FileDrop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftBusPeerProfile {
+    pub device_id: String,
+    pub display_name: String,
+    pub kind: SoftBusDeviceKind,
+    pub addr: String,
+    pub quic_port: u16,
+    pub trusted: bool,
+    pub capabilities: Vec<SoftBusCapability>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftBusPeersPayload {
+    pub local_device_id: String,
+    pub peers: Vec<SoftBusPeerProfile>,
+    pub is_simulated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftBusHandoffEnvelope {
+    pub target_device_id: String,
+    pub app_id: String,
+    pub capability: SoftBusCapability,
+    pub state_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftBusHandoffAck {
+    pub accepted: bool,
+    pub target_device_id: String,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

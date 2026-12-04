@@ -4,6 +4,7 @@
 - **Owning layer:** `nilshell` / NilUI shell chrome (`nilsim/src/ui.rs`, `screens.rs`,
   `apps.rs`). Android compatibility screens are unaffected in architecture.
 - **Supersedes visually:** the 1.7 violet system recorded in `docs/ui-design-spec.md`.
+- **Extended by:** [`docs/design/harmony-ux.md`](./harmony-ux.md) (`ADR-0013` — Home live service cards, floating bottom dock, split Control Center, Super Device Hub, and Indian/Global Services Hub).
 - **Canvas:** unchanged — 390×796 logical px (2× the 780×1592 reference art).
 
 ## 1. কেন বদলাল
@@ -104,11 +105,10 @@ path-এও একই ফন্ট বিল্ড হয় এবং বাং
 
 **যাচাই (এই ওয়ার্কস্পেসে চালানো):**
 
-- `cargo build -p nilsim` — সফল, নতুন warning নেই।
-- `nilsim --export-ui <dir>` — 36 পর্দা × ৩ থিম = 108 BMP, সব রেন্ডার হয় (ADR-0012-এ AMOLED যোগ হয়)।
-- `nilsim --selftest` — **21 passed, 0 failed** (রাউটিং, টগল, স্লাইডার, পিন,
-  নোট persistence, recents সীমা, Android শর্টকাট, prefs, AMOLED/অটো resolution)।
-- `cargo test -p nilsim` — 3 passed, 0 failed।
+- `cargo test -p nilsim` — **3 passed, 0 failed**।
+- `nilsim --export-ui <dir>` — 37 পর্দা × ৩ থিম = 111 BMP, সব রেন্ডার হয় (ADR-0012-এ AMOLED এবং ADR-0013-এ `services` পর্দা যুক্ত)।
+- `nilsim --selftest` — **32 passed, 0 failed** (39 পর্দায় 702টি কন্ট্রোল ওয়াকথ্রু, রাউটিং, টগল, স্লাইডার, পিন,
+  নোট/SMS/পরিচিতি persistence, recents সীমা, Android শর্টকাট, prefs, AMOLED/অটো resolution, এবং Services Hub / SoftBus / `hi-IN` লোকাল প্রবাহ)।
 - টোকেনের সব টেক্সট-জোড়ার contrast পরিমাপ করা (§2); AMOLED-এর ivory/brass
   জোড়া Dark-এর মতোই (ground 0x000000, surface #0F0F14/#16161D — §2 প্রয়োগযোগ্য)।
 

@@ -2,6 +2,7 @@
 // Supports Mode 1 (QEMU/Simulator), Mode 2 (Android Hosted S25), and Mode 3 (Linux / Native ARM64).
 
 pub mod backends;
+pub mod gnss;
 pub mod traits;
 
 pub use backends::{android, fake, linux, qemu, BackendType};
@@ -314,8 +315,8 @@ mod tests {
         let wrong_version_module = NilHalModule {
             api_version: 999,
             hal_type: 1,
-            name: b"mock_device\0".as_ptr() as *const c_char,
-            author: b"Onuron\0".as_ptr() as *const c_char,
+            name: c"mock_device".as_ptr(),
+            author: c"Onuron".as_ptr(),
             init: None,
             deinit: None,
             reserved: [ptr::null_mut(); 8],
@@ -330,8 +331,8 @@ mod tests {
         let valid_module = NilHalModule {
             api_version: NIL_HAL_API_VERSION,
             hal_type: 1,
-            name: b"sensor_hub\0".as_ptr() as *const c_char,
-            author: b"Onuron Team\0".as_ptr() as *const c_char,
+            name: c"sensor_hub".as_ptr(),
+            author: c"Onuron Team".as_ptr(),
             init: None,
             deinit: None,
             reserved: [ptr::null_mut(); 8],

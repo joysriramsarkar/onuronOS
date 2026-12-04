@@ -29,6 +29,12 @@ pub struct PowerGovernor {
     perf_mode: nilhal::traits::PerformanceMode,
 }
 
+impl Default for PowerGovernor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PowerGovernor {
     pub fn new() -> Self {
         Self {
@@ -462,7 +468,7 @@ mod tests {
         let bat = BatteryInfo::default();
         assert_eq!(bat.capacity, 85);
         assert_eq!(bat.status, "Discharging");
-        assert_eq!(bat.is_charging, false);
+        assert!(!bat.is_charging);
         assert!(bat.is_simulated);
     }
 

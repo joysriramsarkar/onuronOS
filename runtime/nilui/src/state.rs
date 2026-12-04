@@ -37,7 +37,7 @@ impl SnapshotPayload {
         buf
     }
 
-    pub fn deserialize(mut slice: &[u8]) -> Result<Self, String> {
+    pub fn deserialize(slice: &[u8]) -> Result<Self, String> {
         const MAX_APP_LEN: usize = 256;
         const MAX_DATA_LEN: usize = 64 * 1024 * 1024; // 64 MiB cap
         if slice.len() < 32 {

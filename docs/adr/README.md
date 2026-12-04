@@ -55,6 +55,10 @@ How will the decision be tested or falsified?
 | [ADR-0007](./0007-first-native-reference-phone.md) | First Native Reference Phone Selection | Accepted | 2026-10-09 |
 | [ADR-0008](./0008-release-artifacts-and-signing.md) | Release Artifacts and Cryptographic Signing Policy | Accepted | 2026-10-09 |
 | [ADR-0009](./0009-alap-framework-role-and-boundaries.md) | Alap Framework Role, Boundaries, and Platform Integration | Accepted | 2026-10-10 |
+| [ADR-0010](./0010-shell-design-system.md) | Shell design system and the 1.7 screen implementation | Accepted | 2026-10-22 |
+| [ADR-0011](./0011-shell-visual-language-2.md) | Shell visual language 2.0 (“নীল-শাঁখা”) | Accepted | 2026-11-14 |
+| [ADR-0012](./0012-four-themes-recents-tap.md) | Four Themes & Recents Tap Semantics | Accepted | 2026-11-25 |
+| [ADR-0013](./0013-openharmony-inspired-shell-and-services.md) | OpenHarmony-inspired Shell UX, Distributed Continuity, and Indian/Global OS Standards | Accepted | 2026-12-02 |
 
 Do not use ADRs to silently override the canonical architecture. A decision that
 changes a fixed architectural choice requires explicit maintainer approval.

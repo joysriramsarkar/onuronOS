@@ -40,7 +40,7 @@ impl AudioRoute {
         }
     }
 
-    pub fn from_str(s: &str) -> Self {
+    pub fn parse(s: &str) -> Self {
         match s.to_lowercase().as_str() {
             "earpiece" => AudioRoute::Earpiece,
             "headset" => AudioRoute::Headset,
@@ -287,7 +287,7 @@ pub fn handle_ipc_request(server: &mut AudioServer, frame: &Frame) -> Frame {
         }
         MessageType::AudioSetRoute => {
             if let Ok(req) = frame.parse_json::<AudioSetRoutePayload>() {
-                server.set_route(AudioRoute::from_str(&req.route));
+                server.set_route(AudioRoute::parse(&req.route));
             }
             let payload = server.get_status_payload();
             Frame::with_json(MessageType::AudioStatusInfo, frame.request_id, &payload)

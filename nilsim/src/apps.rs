@@ -17,6 +17,175 @@ fn clear(p: &mut FramePainter) {
     p.fill_rect(0, 0, SW as u16, SH as u16, th.bg);
 }
 
+fn ime_switcher_pill(p: &mut FramePainter, state: &SimState, y: i16) {
+    let th = tp(p);
+    let label = state.ime_lang_label();
+    let active = state.sim_ime_lang > 0;
+    let tw = text_w(p, 11.5, label, true);
+    let w = (tw + 30).max(56) as u16;
+    let h = 28u16;
+    let x = SW - MARGIN - w as i16;
+    rr(p, x, y, w, h, 14, if active { th.accent } else { th.tile });
+    if !active {
+        rrb(p, x, y, w, h, 14, th.border);
+    }
+    let fg = if active { th.on_accent } else { th.text };
+    disc(
+        p,
+        (x + 12) as f32,
+        (y + 14) as f32,
+        3.0,
+        if active { th.on_accent } else { th.accent },
+    );
+    text(p, x + 20, y + 7, 11.5, label, fg, true);
+    p.register_button(x, y, w, h, "ime:cycle");
+}
+
+struct InputCardSpec<'a> {
+    y: i16,
+    value: &'a str,
+    placeholder: &'a str,
+    size: f32,
+    bold: bool,
+    focused: bool,
+    show_caret: bool,
+    id: &'a str,
+}
+
+fn focus_input_card(p: &mut FramePainter, spec: InputCardSpec<'_>) {
+    let th = tp(p);
+    rr(p, MARGIN, spec.y, CARD_W, 44, CARD_R, th.card);
+    rrb(
+        p,
+        MARGIN,
+        spec.y,
+        CARD_W,
+        44,
+        CARD_R,
+        if spec.focused { th.accent } else { th.border },
+    );
+    let text_x = MARGIN + 18;
+    let text_y = spec.y + 13;
+    let max_w = CARD_W as i16 - 44;
+    if spec.value.is_empty() {
+        if spec.focused && spec.show_caret {
+            text(p, text_x, text_y, spec.size, "|", th.accent, true);
+            let ph = fit_text(p, spec.placeholder, spec.size, spec.bold, max_w - 10);
+            text(p, text_x + 8, text_y, spec.size, &ph, th.dim, spec.bold);
+        } else {
+            let ph = fit_text(p, spec.placeholder, spec.size, spec.bold, max_w);
+            text(p, text_x, text_y, spec.size, &ph, th.dim, spec.bold);
+        }
+    } else {
+        let fitted = fit_text(p, spec.value, spec.size, spec.bold, max_w);
+        let end_x = text(p, text_x, text_y, spec.size, &fitted, th.text, spec.bold);
+        if spec.focused && spec.show_caret {
+            let cx = end_x.min(MARGIN + CARD_W as i16 - 14);
+            text(p, cx, text_y, spec.size, "|", th.accent, true);
+        }
+    }
+    p.register_button(MARGIN, spec.y, CARD_W, 44, spec.id);
+}
+
+struct MultilineCardSpec<'a> {
+    y: i16,
+    h: u16,
+    value: &'a str,
+    placeholder: &'a str,
+    size: f32,
+    focused: bool,
+    show_caret: bool,
+    cursor_pos: Option<usize>,
+    ime_label: &'a str,
+    id: &'a str,
+}
+
+fn focus_multiline_card(p: &mut FramePainter, spec: MultilineCardSpec<'_>) {
+    let th = tp(p);
+    rr(p, MARGIN, spec.y, CARD_W, spec.h, CARD_R, th.card);
+    rrb(
+        p,
+        MARGIN,
+        spec.y,
+        CARD_W,
+        spec.h,
+        CARD_R,
+        if spec.focused { th.accent } else { th.border },
+    );
+
+    let text_x = MARGIN + 18;
+    let max_w = CARD_W as i16 - 36;
+    let line_h = 21i16;
+    let footer_h = 30i16;
+    let max_lines = (((spec.h as i16 - 16 - footer_h).max(line_h)) / line_h) as usize;
+
+    if spec.value.is_empty() {
+        let ly = spec.y + 16;
+        if spec.focused && spec.show_caret {
+            text(p, text_x, ly, spec.size, "|", th.accent, true);
+            let ph = fit_text(p, spec.placeholder, spec.size, false, max_w - 10);
+            text(p, text_x + 8, ly, spec.size, &ph, th.dim, false);
+        } else {
+            let ph = fit_text(p, spec.placeholder, spec.size, false, max_w);
+            text(p, text_x, ly, spec.size, &ph, th.dim, false);
+        }
+    } else {
+        let spans = wrap_text_spans(p, spec.value, spec.size, false, max_w);
+        let char_len = spec.value.chars().count();
+        let cursor = spec.cursor_pos.unwrap_or(char_len).min(char_len);
+
+        let mut caret_line = spans.len().saturating_sub(1);
+        for (idx, (_, start, end)) in spans.iter().enumerate() {
+            if cursor <= *end && cursor >= *start {
+                caret_line = idx;
+                if idx + 1 < spans.len() && spans[idx + 1].1 == cursor && cursor == *end {
+                    continue;
+                }
+                break;
+            }
+        }
+
+        let win_start = if spans.len() > max_lines && caret_line >= max_lines {
+            (caret_line + 1 - max_lines).min(spans.len() - max_lines)
+        } else {
+            0
+        };
+
+        for (vis_i, (line, start, _)) in spans.iter().enumerate().skip(win_start).take(max_lines) {
+            let ly = spec.y + 16 + ((vis_i - win_start) as i16) * line_h;
+            text(p, text_x, ly, spec.size, line, th.text, false);
+            if spec.focused && spec.show_caret && vis_i == caret_line {
+                let col = cursor.saturating_sub(*start);
+                let prefix: String = line.chars().take(col).collect();
+                let cx = (text_x + text_w(p, spec.size, &prefix, false))
+                    .min(MARGIN + CARD_W as i16 - 14);
+                text(p, cx, ly, spec.size, "|", th.accent, true);
+            }
+        }
+    }
+
+    let fy = spec.y + spec.h as i16 - 24;
+    text(
+        p,
+        text_x,
+        fy,
+        11.0,
+        &format!("কীবোর্ড: {}", spec.ime_label),
+        th.dim,
+        false,
+    );
+    text_right(
+        p,
+        SW - MARGIN - 18,
+        fy,
+        11.0,
+        &format!("{} অক্ষর", bn(spec.value.chars().count())),
+        th.dim,
+        false,
+    );
+    p.register_button(MARGIN, spec.y, CARD_W, spec.h, spec.id);
+}
+
 // ─── Phone ──────────────────────────────────────────────────────────────────
 pub fn render_app_phone(p: &mut FramePainter, state: &SimState) {
     let th = tp(p);
@@ -103,43 +272,52 @@ pub fn render_app_messages(p: &mut FramePainter, state: &SimState) {
     clear(p);
 
     if state.sms_composing {
+        let show_caret = (state.term_cursor_ticks / 25).is_multiple_of(2);
         screen_title(p, "নতুন বার্তা", Some("back"));
-        card_full(p, 104, 44);
-        text(
+        ime_switcher_pill(p, state, 62);
+        focus_input_card(
             p,
-            34,
-            117,
-            13.0,
-            if state.sms_input_to.is_empty() {
-                "প্রাপক"
-            } else {
-                &state.sms_input_to
+            InputCardSpec {
+                y: 104,
+                value: &state.sms_input_to,
+                placeholder: "প্রাপক",
+                size: 13.0,
+                bold: false,
+                focused: state.sms_focus_to,
+                show_caret,
+                id: "sms:focus_to",
             },
-            th.text,
-            false,
         );
-        card_full(p, 160, 160);
-        text(
+
+        let quick_contacts = ["মা", "অর্জুন", "নীলহেল্প", "১১২"];
+        let mut qx = MARGIN;
+        let mut qy = 158i16;
+        for label in quick_contacts {
+            let active = state.sms_input_to == label;
+            let cw = text_w(p, 13.5, label, active) + 32;
+            if qx > MARGIN && qx + cw > SW - MARGIN {
+                qx = MARGIN;
+                qy += 40;
+            }
+            let id = format!("sms:quick:{}", label);
+            qx += chip(p, qx, qy, label, active, &id) + 8;
+        }
+
+        let body_y = qy + 44;
+        focus_multiline_card(
             p,
-            34,
-            175,
-            13.0,
-            if state.sms_input_body.is_empty() {
-                "বার্তা লিখুন…"
-            } else {
-                &state.sms_input_body
+            MultilineCardSpec {
+                y: body_y,
+                h: 210,
+                value: &state.sms_input_body,
+                placeholder: "বার্তা লিখুন…",
+                size: 13.5,
+                focused: !state.sms_focus_to,
+                show_caret,
+                cursor_pos: None,
+                ime_label: state.ime_lang_label(),
+                id: "sms:focus_body",
             },
-            th.text,
-            false,
-        );
-        text_right(
-            p,
-            SW - 34,
-            298,
-            11.0,
-            &format!("{} অক্ষর", bn(state.sms_input_body.chars().count())),
-            th.dim,
-            false,
         );
         primary_button(p, 708, "পাঠান", "sms:send");
         return;
@@ -161,23 +339,21 @@ pub fn render_app_messages(p: &mut FramePainter, state: &SimState) {
         text_center(p, SW - 36, 117, 13.0, "×", th.med, true);
     }
 
-    let q = state.search_query.to_lowercase();
-    let threads: Vec<(usize, &(String, String, String))> = state
-        .sms_threads
-        .iter()
-        .enumerate()
-        .filter(|(_, (name, preview, _))| {
-            q.is_empty() || name.to_lowercase().contains(&q) || preview.to_lowercase().contains(&q)
-        })
-        .take(5)
-        .collect();
+    let threads = visible_sms_threads(state);
     card_full(p, 160, 360);
     for (row_idx, (orig_idx, (name, preview, time))) in threads.iter().enumerate() {
         let y = 160 + row_idx as i16 * 72;
         icon_tile(p, 35, y + 16, "chat");
-        text(p, 85, y + 13, 15.0, name, th.text, true);
-        text(p, 85, y + 38, 12.0, preview, th.med, false);
-        text_right(p, SW - 34, y + 15, 11.5, time, th.med, false);
+        let time_w = text_w(p, 11.5, time, false);
+        let name_fit = fit_text(p, name, 15.0, true, (SW - 64 - time_w - 85).max(60));
+        let preview_fit = fit_text(p, preview, 12.0, false, SW - 34 - 85);
+        text(p, 85, y + 13, 15.0, &name_fit, th.text, true);
+        text(p, 85, y + 38, 12.0, &preview_fit, th.med, false);
+        text_right(p, SW - 56, y + 15, 11.5, time, th.med, false);
+        // Delete pill registered before the row button so hit-testing wins.
+        rr(p, SW - 46, y + 10, 22, 22, 11, th.tile);
+        icon(p, "close", (SW - 35) as f32, (y + 21) as f32, 11.0, th.med);
+        p.register_button(SW - 50, y + 6, 30, 30, &format!("sms:del:{}", orig_idx));
         let id = format!("sms:thread{}", orig_idx);
         p.register_button(16, y, CARD_W, 72, &id);
     }
@@ -213,8 +389,10 @@ pub fn render_app_files(p: &mut FramePainter, state: &SimState) {
             continue;
         }
         icon_tile(p, 35, y + 16, if *is_dir { "folder" } else { "file" });
-        text(p, 85, y + 13, 14.5, name, th.text, true);
-        text(p, 85, y + 38, 11.5, meta, th.med, false);
+        let fname_fit = fit_text(p, name, 14.5, true, SW - 95 - 85);
+        let fmeta_fit = fit_text(p, meta, 11.5, false, SW - 95 - 85);
+        text(p, 85, y + 13, 14.5, &fname_fit, th.text, true);
+        text(p, 85, y + 38, 11.5, &fmeta_fit, th.med, false);
         text_right(
             p,
             SW - 34,
@@ -239,30 +417,37 @@ pub fn render_app_notes(p: &mut FramePainter, state: &SimState) {
     clear(p);
 
     if state.notes_editing {
+        let show_caret = (state.term_cursor_ticks / 25).is_multiple_of(2);
         screen_title(p, "নোট সম্পাদনা", Some("note:cancel"));
-        card_full(p, 104, 44);
-        text(
+        ime_switcher_pill(p, state, 62);
+        focus_input_card(
             p,
-            34,
-            117,
-            14.0,
-            if state.notes_edit_title.is_empty() {
-                "শিরোনাম"
-            } else {
-                &state.notes_edit_title
+            InputCardSpec {
+                y: 104,
+                value: &state.notes_edit_title,
+                placeholder: "শিরোনাম",
+                size: 14.0,
+                bold: true,
+                focused: state.notes_editing_title,
+                show_caret,
+                id: "note:focus_title",
             },
-            th.text,
-            true,
         );
-        card_full(p, 160, 300);
-        let mut y = 176;
-        for line in state.notes_edit_content.split('\n').take(12) {
-            text(p, 34, y, 13.0, line, th.text, false);
-            y += 22;
-        }
-        if state.notes_edit_content.is_empty() {
-            text(p, 34, 176, 13.0, "নোট লিখুন…", th.dim, false);
-        }
+        focus_multiline_card(
+            p,
+            MultilineCardSpec {
+                y: 160,
+                h: 340,
+                value: &state.notes_edit_content,
+                placeholder: "নোট লিখুন…",
+                size: 13.0,
+                focused: !state.notes_editing_title,
+                show_caret,
+                cursor_pos: Some(state.notes_cursor_pos),
+                ime_label: state.ime_lang_label(),
+                id: "note:focus_body",
+            },
+        );
         primary_button(p, 708, "সংরক্ষণ", "note:save");
         return;
     }
@@ -290,23 +475,7 @@ pub fn render_app_notes(p: &mut FramePainter, state: &SimState) {
         x += chip(p, x, 158, f, state.notes_filter == i, &id) + 8;
     }
 
-    let nq = state.search_query.to_lowercase();
-    let visible: Vec<&Note> = state
-        .notes
-        .iter()
-        .filter(|n| match state.notes_filter {
-            1 => n.category == "কাজ",
-            2 => n.category == "ব্যক্তিগত",
-            3 => n.category == "জরুরি",
-            _ => true,
-        })
-        .filter(|n| {
-            nq.is_empty()
-                || n.title.to_lowercase().contains(&nq)
-                || n.content.to_lowercase().contains(&nq)
-        })
-        .collect();
-
+    let visible = visible_notes(state);
     let rows = visible.len() as i16;
     let max_scroll = (208 + rows * 100 - 700).max(0);
     let off = state.scroll_y.clamp(0, max_scroll);
@@ -317,14 +486,22 @@ pub fn render_app_notes(p: &mut FramePainter, state: &SimState) {
             continue;
         }
         card_full(p, y, 90);
-        text(p, 34, y + 12, 14.5, &n.title, th.text, true);
-        text(p, 34, y + 40, 12.0, &n.content, th.med, false);
         let (label, color) = match n.category.as_str() {
             "জরুরি" => ("উচ্চ", th.warn),
             "কাজ" => ("মাঝারি", th.warn),
             _ => ("নিম্ন", th.warn),
         };
-        text_right(p, SW - 34, y + 13, 11.5, label, color, false);
+        let label_w = text_w(p, 11.5, label, false);
+        let title_fit = fit_text(p, &n.title, 14.5, true, (SW - 64 - label_w - 34).max(60));
+        let first_line = n.content.lines().next().unwrap_or("");
+        let body_fit = fit_text(p, first_line, 12.0, false, CARD_W as i16 - 36);
+        text(p, 34, y + 12, 14.5, &title_fit, th.text, true);
+        text(p, 34, y + 40, 12.0, &body_fit, th.med, false);
+        text_right(p, SW - 56, y + 13, 11.5, label, color, false);
+        // Delete pill registered before the row card so hit-testing wins.
+        rr(p, SW - 46, y + 8, 22, 22, 11, th.tile);
+        icon(p, "close", (SW - 35) as f32, (y + 19) as f32, 11.0, th.med);
+        p.register_button(SW - 50, y + 4, 30, 30, &format!("note:del:{}", n.id));
         let id = format!("note:open{}", n.id);
         p.register_button(16, y, CARD_W, 90, &id);
         y += 100;
@@ -452,7 +629,8 @@ pub fn render_app_music(p: &mut FramePainter, state: &SimState) {
     } else {
         state.media_live_title.clone()
     };
-    text_center(p, SW / 2, 378, 17.0, &now_title, th.text, true);
+    let now_fit = fit_text(p, &now_title, 17.0, true, CARD_W as i16 - 24);
+    text_center(p, SW / 2, 378, 17.0, &now_fit, th.text, true);
     text_center(p, SW / 2, 404, 12.5, "/data/music", th.med, false);
 
     let total = 342i16;
@@ -484,7 +662,8 @@ pub fn render_app_music(p: &mut FramePainter, state: &SimState) {
     for (i, (title, dur)) in tracks.iter().take(2).enumerate() {
         let y = 560 + i as i16 * 72;
         icon_tile(p, 35, y + 16, "music");
-        text(p, 85, y + 13, 14.5, title, th.text, true);
+        let title_fit = fit_text(p, title, 14.5, true, SW - 95 - 85);
+        text(p, 85, y + 13, 14.5, &title_fit, th.text, true);
         text(p, 85, y + 38, 11.5, "অ্যালবাম", th.med, false);
         text_right(p, SW - 34, y + 26, 12.0, dur, th.med, false);
         let id = format!("music:track{}", i);
@@ -516,24 +695,60 @@ pub fn render_app_browser(p: &mut FramePainter, state: &SimState) {
     screen_title(p, "ব্রাউজার", None);
 
     // Address / search field
-    card_full(p, 104, 44);
+    let show_caret = (state.term_cursor_ticks / 25).is_multiple_of(2);
+    rr(p, MARGIN, 104, CARD_W, 44, CARD_R, th.card);
+    rrb(
+        p,
+        MARGIN,
+        104,
+        CARD_W,
+        44,
+        CARD_R,
+        if state.browser_is_editing_url {
+            th.accent
+        } else {
+            th.border
+        },
+    );
     icon(p, "search", 42.0, 126.0, 17.0, th.dim);
-    let addr = if state.browser_url.is_empty() {
-        "ঠিকানা লিখুন বা খুঁজুন"
+
+    let max_url_w = if state.browser_page_open {
+        CARD_W as i16 - 44 - 64
     } else {
-        &state.browser_url
+        CARD_W as i16 - 64
     };
-    let addr_color = if state.browser_url.is_empty() {
-        th.med
+    if state.browser_is_editing_url {
+        let raw = &state.browser_url_input;
+        if raw.is_empty() {
+            if show_caret {
+                text(p, 60, 117, 13.5, "|", th.accent, true);
+            }
+            let ph = fit_text(p, "ঠিকানা লিখুন বা খুঁজুন", 13.5, false, max_url_w - 10);
+            text(p, 68, 117, 13.5, &ph, th.dim, false);
+        } else {
+            let fitted = fit_text(p, raw, 13.5, false, max_url_w - 8);
+            let end_x = text(p, 60, 117, 13.5, &fitted, th.text, false);
+            if show_caret {
+                let cx = end_x.min(60 + max_url_w);
+                text(p, cx, 117, 13.5, "|", th.accent, true);
+            }
+        }
     } else {
-        th.text
-    };
-    text(p, 60, 117, 13.5, addr, addr_color, false);
+        let (addr, addr_color) = if state.browser_url.is_empty() {
+            ("ঠিকানা লিখুন বা খুঁজুন", th.med)
+        } else {
+            (state.browser_url.as_str(), th.text)
+        };
+        let fitted = fit_text(p, addr, 13.5, false, max_url_w);
+        text(p, 60, 117, 13.5, &fitted, addr_color, false);
+    }
+
     if state.browser_page_open {
-        // close (back to start page)
+        // close (back to start page) — registered before omni bar for crisp hit-testing
         icon(p, "close", (SW - 34) as f32, 126.0, 14.0, th.med);
         p.register_button(SW - 56, 104, 44, 44, "browser:close");
     }
+    p.register_button(16, 104, CARD_W - 44, 44, "browser:omni");
 
     if state.browser_page_open {
         // The native WebView2 surface is positioned by the host at
@@ -541,8 +756,10 @@ pub fn render_app_browser(p: &mut FramePainter, state: &SimState) {
         let panel = th.tile;
         rr(p, 8, 152, 374, 548, 10, panel);
         rrb(p, 8, 152, 374, 548, 10, th.border);
-        text_center(p, SW / 2, 300, 15.0, &state.browser_title, th.text, true);
-        text_center(p, SW / 2, 326, 12.0, &state.browser_url, th.med, false);
+        let bt = fit_text(p, &state.browser_title, 15.0, true, 340);
+        let bu = fit_text(p, &state.browser_url, 12.0, false, 340);
+        text_center(p, SW / 2, 300, 15.0, &bt, th.text, true);
+        text_center(p, SW / 2, 326, 12.0, &bu, th.med, false);
         text_center(p, SW / 2, 356, 11.5, "পৃষ্ঠা রেন্ডার হচ্ছে…", th.dim, false);
 
         // Toolbar: back, reload, bookmark
@@ -556,8 +773,6 @@ pub fn render_app_browser(p: &mut FramePainter, state: &SimState) {
         return;
     }
 
-    p.register_button(16, 104, CARD_W - 40, 44, "browser:omni");
-
     let shortcuts = [
         (
             "bookmark",
@@ -565,7 +780,7 @@ pub fn render_app_browser(p: &mut FramePainter, state: &SimState) {
             "https://bn.m.wikipedia.org",
             "উইকিপিডিয়া",
         ),
-        ("globe", "স্ক্রিন", "https://www.google.com", "Google"),
+        ("globe", "গুগল", "https://www.google.com", "Google"),
         ("note", "সংবাদ", "https://news.google.com", "সংবাদ"),
         ("globe", "মানচিত্র", "https://www.openstreetmap.org", "মানচিত্র"),
     ];
@@ -594,8 +809,10 @@ pub fn render_app_browser(p: &mut FramePainter, state: &SimState) {
     for (i, (title, url)) in hist.iter().enumerate() {
         let y = 276 + i as i16 * 72;
         icon_tile(p, 35, y + 16, "globe");
-        text(p, 85, y + 13, 14.0, title, th.text, true);
-        text(p, 85, y + 38, 11.0, url, th.med, false);
+        let ht = fit_text(p, title, 14.0, true, SW - 86 - 85);
+        let hu = fit_text(p, url, 11.0, false, SW - 34 - 85);
+        text(p, 85, y + 13, 14.0, &ht, th.text, true);
+        text(p, 85, y + 38, 11.0, &hu, th.med, false);
         text_right(
             p,
             SW - 34,
@@ -676,46 +893,139 @@ pub fn render_app_camera(p: &mut FramePainter, state: &SimState) {
     p.register_button(SW - 76, 666, 48, 48, "camera:switch");
 }
 
-// ─── SoftBus ────────────────────────────────────────────────────────────────
+// ─── SoftBus (HarmonyOS-style Super Device Hub) ─────────────────────────────
 pub fn render_app_softbus(p: &mut FramePainter, state: &SimState) {
     let th = tp(p);
     clear(p);
-    screen_title(p, "সফটবাস", None);
+    screen_title(p, "সুপার ডিভাইস", None);
 
-    card_full(p, 104, 76);
-    text(p, 34, 118, 15.0, "আপনার ডিভাইস", th.text, true);
+    card_full(p, 100, 82);
+    icon_tile(p, 32, 118, "triangle");
+    text(p, 82, 114, 15.0, "এই ডিভাইস · Onuron", th.text, true);
+    let handoff_fit = fit_text(p, &state.softbus_handoff_status, 11.5, false, SW - 32 - 82);
+    text(p, 82, 138, 11.5, &handoff_fit, th.med, false);
     text(
         p,
-        34,
-        144,
-        12.5,
+        82,
+        158,
+        10.5,
         &format!(
-            "নিকটবর্তী ডিভাইস দেখা যাচ্ছে: {}টি",
+            "নিকটবর্তী পিয়ার: {}টি · mDNS + QUIC TLS 1.3",
             bn(state.softbus_peers.len())
         ),
-        th.med,
+        th.dim,
         false,
     );
 
-    card_full(p, 196, (state.softbus_peers.len() as u16 * 72).max(72));
+    let list_h = (state.softbus_peers.len() as u16 * 70).max(70);
+    card_full(p, 194, list_h);
     for (i, (name, status)) in state.softbus_peers.iter().enumerate() {
-        let y = 196 + i as i16 * 72;
-        icon_tile(p, 35, y + 16, "triangle");
-        text(p, 85, y + 13, 14.5, name, th.text, true);
-        text(p, 85, y + 38, 11.5, "কাছাকাছি", th.med, false);
-        text_right(p, SW - 34, y + 26, 12.0, status, th.med, false);
+        let y = 194 + i as i16 * 70;
+        icon_tile(p, 32, y + 15, if i == 2 { "tv" } else { "triangle" });
+        let pname_fit = fit_text(p, name, 14.0, true, SW - 108 - 82);
+        text(p, 82, y + 12, 14.0, &pname_fit, th.text, true);
+        text(p, 82, y + 36, 11.0, "ক্লিপবোর্ড · অডিও · টাস্ক হ্যান্ডঅফ", th.dim, false);
+        text_right(p, SW - 32, y + 25, 11.5, status, th.accent, true);
         let id = format!("softbus:peer{}", i);
-        p.register_button(16, y, CARD_W, 72, &id);
+        p.register_button(16, y, CARD_W, 70, &id);
     }
 
-    switch_card(
-        p,
-        196 + (state.softbus_peers.len() as i16 * 72).max(72) + 12,
-        "ক্লিপবোর্ড সিঙ্ক",
-        state.clipboard_sync,
-        "tg:clipboard",
-    );
+    let sw_y = 194 + list_h as i16 + 12;
+    switch_card(p, sw_y, "ক্লিপবোর্ড সিঙ্ক (SoftBus)", state.clipboard_sync, "tg:clipboard");
+
+    // Quick task handoff button
+    card_full(p, sw_y + 68, 54);
+    text_center(p, SW / 2, sw_y + 86, 13.5, "সক্রিয় টাস্ক ও মিউজিক হ্যান্ডঅফ", th.text, true);
+    p.register_button(16, sw_y + 68, CARD_W, 54, "softbus:handoff_music");
+
     fab(p, "ফাইল পাঠান", "softbus:send");
+}
+
+// ─── Indian & Global Services Hub (Atomic Services & Open Standards) ─────────
+pub fn render_app_services(p: &mut FramePainter, state: &SimState) {
+    let th = tp(p);
+    clear(p);
+    screen_title(p, "সেবা কেন্দ্র", Some("back"));
+
+    // Card 1: UPI & Deep-Link Intent Router (NPCI Spec + RFC URIs)
+    card_full(p, 100, 168);
+    icon_tile(p, 32, 114, "shield");
+    text(p, 82, 113, 14.5, "UPI ও ইন্টেন্ট রাউটার", th.text, true);
+    text(p, 82, 134, 11.0, "NPCI upi://pay · geo: · tel: · onuron://", th.dim, false);
+    text(
+        p,
+        32,
+        162,
+        10.5,
+        &safe_truncate(&state.service_upi_uri, 46),
+        th.med,
+        false,
+    );
+    text(
+        p,
+        32,
+        182,
+        11.0,
+        &safe_truncate(&state.service_intent_status, 48),
+        th.accent,
+        true,
+    );
+
+    let psp_label = if state.service_psp_registered {
+        "PSP হ্যান্ডলার: যুক্ত"
+    } else {
+        "PSP হ্যান্ডলার: নেই"
+    };
+    let x1 = 28 + chip(p, 28, 224, "UPI যাচাই", false, "svc:upi_dispatch") + 8;
+    let x2 = x1 + chip(p, x1, 224, psp_label, state.service_psp_registered, "svc:toggle_psp") + 8;
+    let _ = chip(p, x2, 224, "নোট/Geo", false, "svc:geo_test");
+
+    // Card 2: Emergency & Public Safety (112 India / 911 Global)
+    card_full(p, 280, 96);
+    icon_tile(p, 32, 294, "phone");
+    text(p, 82, 294, 14.5, "জরুরি সেবা (ভারত ও বিশ্ব)", th.text, true);
+    text(p, 82, 316, 11.0, "১১২ (ভারত ERSS) · ৯১১ (গ্লোবাল) · Sachet CAP", th.dim, false);
+    let ex1 = 28 + chip(p, 28, 336, "ডায়াল ১১২", false, "svc:emergency_112") + 8;
+    let _ = chip(p, ex1, 336, "ডায়াল ৯১১", false, "svc:emergency_911");
+
+    // Card 3: NavIC (IRNSS) & Multi-GNSS Telemetry
+    card_full(p, 388, 104);
+    icon_tile(p, 32, 404, "globe");
+    text(p, 82, 404, 14.5, "NavIC (IRNSS) ও GNSS", th.text, true);
+    text(p, 82, 426, 11.0, &safe_truncate(&state.navic_fix_summary, 42), th.med, false);
+    let _ = chip(p, 28, 450, "NMEA / NavIC ডিকোড পরীক্ষা", false, "svc:navic_probe");
+
+    // Card 4: Passkey (FIDO2 / Ed25519) & Indic IME Readiness
+    card_full(p, 504, 108);
+    icon_tile(p, 32, 520, "lock");
+    text(p, 82, 520, 14.5, "Passkey (Ed25519) ও বহুভাষা IME", th.text, true);
+    text(
+        p,
+        82,
+        542,
+        11.0,
+        if state.passkey_enrolled {
+            "সক্রিয়: upi.npci.org.in Passkey · বাংলা+হিন্দি (Hindi) IME"
+        } else {
+            "অবস্থা: Passkey নিবন্ধিত নয় · বাংলা+হিন্দি (Hindi) IME"
+        },
+        th.med,
+        false,
+    );
+    let _ = chip(
+        p,
+        28,
+        568,
+        if state.passkey_enrolled {
+            "Passkey সক্রিয়"
+        } else {
+            "Passkey নিবন্ধন করুন"
+        },
+        state.passkey_enrolled,
+        "svc:passkey_enroll",
+    );
+
+    ghost_button(p, 696, "হোমে ফিরুন", "gesture:home", false);
 }
 
 // ─── nilpkg ─────────────────────────────────────────────────────────────────
@@ -757,8 +1067,10 @@ pub fn render_app_nilpkg(p: &mut FramePainter, state: &SimState) {
     for (i, (name, meta, action)) in pkgs.iter().take(4).enumerate() {
         let y = 206 + i as i16 * 72;
         icon_tile(p, 35, y + 16, "cube");
-        text(p, 85, y + 13, 15.0, name, th.text, true);
-        text(p, 85, y + 38, 11.5, meta, th.med, false);
+        let pkg_name = fit_text(p, name, 15.0, true, SW - 105 - 85);
+        let pkg_meta = fit_text(p, meta, 11.5, false, SW - 105 - 85);
+        text(p, 85, y + 13, 15.0, &pkg_name, th.text, true);
+        text(p, 85, y + 38, 11.5, &pkg_meta, th.med, false);
         text_right(p, SW - 34, y + 26, 12.0, action, th.med, false);
         let id = format!("nilpkg:pkg{}", i);
         p.register_button(16, y, CARD_W, 72, &id);
@@ -791,6 +1103,31 @@ pub fn render_app_android(p: &mut FramePainter, state: &SimState) {
     let th = tp(p);
     clear(p);
     screen_title(p, "অ্যান্ড্রয়েড", None);
+
+    if let Some(idx) = state.android_running_app {
+        // Runtime view. The isolated WebView2 sandbox is positioned by the host
+        // at (8,152)-(382,700); this header and panel frame it.
+        let name = state
+            .android_store_apps
+            .get(idx)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "অ্যান্ড্রয়েড আ্যাপ".to_string());
+        card_full(p, 104, 44);
+        icon(p, "tv", 42.0, 126.0, 17.0, th.icon);
+        let header_name = fit_text(p, &name, 13.5, true, SW - 64 - 62);
+        text(p, 62, 117, 13.5, &header_name, th.text, true);
+        icon(p, "close", (SW - 34) as f32, 126.0, 14.0, th.med);
+        p.register_button(SW - 56, 104, 44, 44, "android:close");
+
+        let panel = th.tile;
+        rr(p, 8, 152, 374, 548, 10, panel);
+        rrb(p, 8, 152, 374, 548, 10, th.border);
+        let center_name = fit_text(p, &name, 14.0, true, 340);
+        text_center(p, SW / 2, 320, 14.0, &center_name, th.text, true);
+        text_center(p, SW / 2, 346, 11.5, "বিচ্ছিন্ন স্যান্ডবক্সে চলছে", th.dim, false);
+        return;
+    }
+
     switch_card(
         p,
         104,
@@ -804,13 +1141,14 @@ pub fn render_app_android(p: &mut FramePainter, state: &SimState) {
     card_full(p, 170, card_h as u16);
     let max_scroll = ((apps.len() as i16) * 72 - card_h + 8).max(0);
     let off = state.scroll_y.clamp(0, max_scroll);
-    for (i, (name, pkg)) in apps.iter().enumerate() {
+    for (i, (name, _pkg)) in apps.iter().enumerate() {
         let y = 170 + i as i16 * 72 - off;
         if y < 170 || y + 70 > 170 + card_h {
             continue;
         }
         icon_tile(p, 35, y + 16, "tv");
-        text(p, 85, y + 13, 15.0, name, th.text, true);
+        let app_fit = fit_text(p, name, 15.0, true, SW - 90 - 85);
+        text(p, 85, y + 13, 15.0, &app_fit, th.text, true);
         text(p, 85, y + 38, 11.5, "অ্যান্ড্রয়েড আ্যাপ", th.med, false);
         text_right(p, SW - 34, y + 26, 12.0, "খুলুন", th.med, false);
         let id = format!("android:launch{}", i);
@@ -844,6 +1182,53 @@ pub fn open_note(state: &mut SimState, id: usize) {
     }
 }
 
+fn visible_sms_threads(state: &SimState) -> Vec<(usize, &(String, String, String))> {
+    let q = state.search_query.to_lowercase();
+    state
+        .sms_threads
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, preview, _))| {
+            q.is_empty() || name.to_lowercase().contains(&q) || preview.to_lowercase().contains(&q)
+        })
+        .take(5)
+        .collect()
+}
+
+fn visible_notes(state: &SimState) -> Vec<&Note> {
+    let nq = state.search_query.to_lowercase();
+    state
+        .notes
+        .iter()
+        .filter(|n| match state.notes_filter {
+            1 => n.category == "কাজ",
+            2 => n.category == "ব্যক্তিগত",
+            3 => n.category == "জরুরি",
+            _ => true,
+        })
+        .filter(|n| {
+            nq.is_empty()
+                || n.title.to_lowercase().contains(&nq)
+                || n.content.to_lowercase().contains(&nq)
+        })
+        .collect()
+}
+
+fn note_card_y(state: &SimState, target_id: usize) -> Option<i16> {
+    let visible = visible_notes(state);
+    let rows = visible.len() as i16;
+    let max_scroll = (208 + rows * 100 - 700).max(0);
+    let off = state.scroll_y.clamp(0, max_scroll);
+    let mut y = 208 - off;
+    for n in visible {
+        if n.id == target_id {
+            return Some(y.clamp(208, 630));
+        }
+        y += 100;
+    }
+    None
+}
+
 pub fn native_app_screen(id: &str) -> Option<Screen> {
     Some(match id {
         "phone" => Screen::AppPhone,
@@ -859,6 +1244,7 @@ pub fn native_app_screen(id: &str) -> Option<Screen> {
         "nilpkg" => Screen::AppNilPkg,
         "music" => Screen::AppMusic,
         "camera" => Screen::AppCamera,
+        "services" => Screen::AppServices,
         "android" => Screen::AppAndroid,
         "update" => Screen::SettingsUpdate,
         _ => return None,
@@ -888,6 +1274,66 @@ pub fn settings_subpage(id: &str) -> Option<Screen> {
 
 fn go_back(state: &mut SimState) {
     state.scroll_y = 0;
+    match state.screen {
+        Screen::AppMessages => {
+            if state.sms_composing {
+                state.sms_composing = false;
+                state.sms_selected_idx = None;
+                return;
+            }
+            if state.search_focused || !state.search_query.is_empty() {
+                state.search_query.clear();
+                state.search_focused = false;
+                return;
+            }
+        }
+        Screen::AppNotes => {
+            if state.notes_editing {
+                state.notes_editing = false;
+                state.notes_edit_id = None;
+                return;
+            }
+            if state.search_focused || !state.search_query.is_empty() {
+                state.search_query.clear();
+                state.search_focused = false;
+                return;
+            }
+        }
+        Screen::AppBrowser => {
+            if state.browser_is_editing_url {
+                state.browser_is_editing_url = false;
+                return;
+            }
+            if state.browser_page_open {
+                state.browser_page_open = false;
+                return;
+            }
+        }
+        Screen::AppAndroid => {
+            if state.android_running_app.is_some() {
+                state.android_running_app = None;
+                return;
+            }
+        }
+        Screen::AppMemories => {
+            if state.mem_view == 1 {
+                state.mem_view = 0;
+                state.mem_opening = false;
+                return;
+            }
+            if state.mem_tab != 0 {
+                state.mem_tab = 0;
+                return;
+            }
+        }
+        Screen::AppPhone if state.phone_saving_contact => {
+            state.phone_saving_contact = false;
+            return;
+        }
+        _ => {}
+    }
+
+    state.search_focused = false;
     state.screen = match state.screen {
         Screen::SettingsWifi
         | Screen::SettingsBluetooth
@@ -906,6 +1352,8 @@ fn go_back(state: &mut SimState) {
             state.recovery_mode = false;
             Screen::Home
         }
+        Screen::InCall => Screen::AppPhone,
+        Screen::NanoEditor => Screen::AppTerminal,
         Screen::AppCamera => Screen::Home,
         Screen::AppTerminal => Screen::Home,
         Screen::AppMemories => Screen::Home,
@@ -914,7 +1362,11 @@ fn go_back(state: &mut SimState) {
 }
 
 fn push_recent(state: &mut SimState, id: &str, name: &str) {
-    state.recent_apps.retain(|(a, _, _, _)| a != id);
+    let canon = id.strip_prefix("app_").unwrap_or(id);
+    state.recent_apps.retain(|(a, _, _, _)| {
+        let a_canon = a.strip_prefix("app_").unwrap_or(a);
+        a != id && a_canon != canon
+    });
     state
         .recent_apps
         .insert(0, (id.to_string(), name.to_string(), String::new(), 0));
@@ -1117,6 +1569,10 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
         state.toast("দেখতে আগে আনলক করুন");
         return true;
     }
+    if id == "lock:pin_hint" {
+        state.toast("আনলক করতে ৪ অঙ্কের পিন দিন");
+        return true;
+    }
     if id == "search:focus" {
         state.search_focused = true;
         return true;
@@ -1129,6 +1585,11 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
     if id == "android_shelf" {
         state.scroll_y = 0;
         state.screen = Screen::AppAndroid;
+        return true;
+    }
+    if id == "open_drawer" {
+        state.scroll_y = 0;
+        state.screen = Screen::AppDrawer;
         return true;
     }
     if id == "open_control" {
@@ -1144,6 +1605,10 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
         return true;
     }
     if id == "notif_clear" {
+        let visible = state.notifications.len().min(3);
+        for i in 0..visible {
+            state.emit_dissolve(ui::MARGIN, 446 + (i as i16) * 78, ui::CARD_W, 68);
+        }
         state.notifications.clear();
         state.screen = Screen::Home;
         return true;
@@ -1152,6 +1617,8 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
         let idx: usize = rest.parse().unwrap_or(0);
         if idx < state.notifications.len() {
             state.notifications.remove(idx);
+            let y = 446 + (idx.min(2) as i16) * 78;
+            state.emit_dissolve(ui::MARGIN, y, ui::CARD_W, 68);
         }
         return true;
     }
@@ -1181,19 +1648,48 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
         return true;
     }
     if id == "recents_clear" {
+        let rail_x = state.recents_rail_x - state.recents_drag_dx;
+        for i in 0..state.recent_apps.len() {
+            let x = (60.0 - rail_x + i as f32 * 286.0).round() as i16;
+            if x + 268 > 0 && x < ui::SW {
+                state.emit_dissolve(x, 90, 268, 470);
+            }
+        }
         state.recent_apps.clear();
         state.recents_scroll_offset = 0;
+        state.recents_rail_x = 0.0;
+        state.recents_drag_dx = 0.0;
+        state.recents_drag_dy = 0.0;
+        state.recents_drag_idx = None;
         state.screen = Screen::Home;
         return true;
     }
     if let Some(rest) = id.strip_prefix("rec_close:") {
+        if let Some(idx) = state
+            .recent_apps
+            .iter()
+            .position(|(app_id, _, _, _)| app_id == rest)
+        {
+            let rail_x = state.recents_rail_x - state.recents_drag_dx;
+            let x = (60.0 - rail_x + idx as f32 * 286.0).round() as i16;
+            let y = if state.recents_drag_idx == Some(idx) && state.recents_drag_dy < 0.0 {
+                (90.0 + state.recents_drag_dy).round() as i16
+            } else {
+                90
+            };
+            state.emit_dissolve(x, y, 268, 470);
+        }
         state.recent_apps.retain(|(app_id, _, _, _)| app_id != rest);
         let max_sc = state.recent_apps.len().saturating_sub(1);
         state.recents_scroll_offset = state.recents_scroll_offset.min(max_sc);
+        state.recents_drag_idx = None;
+        state.recents_drag_dy = 0.0;
         return true;
     }
     if let Some(rest) = id.strip_prefix("rec:") {
-        if let Some(scr) = native_app_screen(rest) {
+        let clean = rest.strip_prefix("app_").unwrap_or(rest);
+        let mapped = if clean == "calc" { "calculator" } else { clean };
+        if let Some(scr) = native_app_screen(mapped) {
             state.screen = scr;
         } else {
             state.screen = Screen::Home;
@@ -1297,8 +1793,28 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
     }
     if id == "sms:new" {
         state.sms_composing = true;
+        state.sms_focus_to = true;
         state.sms_input_to.clear();
         state.sms_input_body.clear();
+        return true;
+    }
+    if id == "sms:focus_to" {
+        state.sms_focus_to = true;
+        return true;
+    }
+    if id == "sms:focus_body" {
+        state.sms_focus_to = false;
+        return true;
+    }
+    if let Some(rest) = id.strip_prefix("sms:quick:") {
+        state.sms_input_to = rest.to_string();
+        state.sms_focus_to = false;
+        return true;
+    }
+    if id == "ime:cycle" {
+        state.apply_ime_commit();
+        state.sim_ime_lang = (state.sim_ime_lang + 1) % 3;
+        state.toast(&format!("কীবোর্ড: {}", state.ime_lang_label()));
         return true;
     }
     if id == "sms:send" {
@@ -1318,11 +1834,27 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
         }
         return true;
     }
+    if let Some(rest) = id.strip_prefix("sms:del:") {
+        if let Ok(idx) = rest.parse::<usize>() {
+            if idx < state.sms_threads.len() {
+                let y = visible_sms_threads(state)
+                    .iter()
+                    .position(|(orig_idx, _)| *orig_idx == idx)
+                    .map(|row_idx| 160 + (row_idx as i16) * 72)
+                    .unwrap_or_else(|| 160 + (idx.min(4) as i16) * 72);
+                state.sms_threads.remove(idx);
+                state.save_sms_to_disk();
+                state.emit_dissolve(ui::MARGIN, y, ui::CARD_W, 72);
+            }
+        }
+        return true;
+    }
     if let Some(rest) = id.strip_prefix("sms:thread") {
         let idx: usize = rest.parse().unwrap_or(0);
         if let Some((name, _, _)) = state.sms_threads.get(idx) {
             state.sms_input_to = name.clone();
             state.sms_input_body.clear();
+            state.sms_focus_to = false;
             state.sms_composing = true;
         }
         return true;
@@ -1368,8 +1900,31 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
         open_note(state, id);
         return true;
     }
+    if let Some(rest) = id.strip_prefix("note:del:") {
+        if let Ok(target_id) = rest.parse::<usize>() {
+            if state.notes.iter().any(|n| n.id == target_id) {
+                let y = note_card_y(state, target_id).unwrap_or(208);
+                state.notes.retain(|n| n.id != target_id);
+                if state.notes_edit_id == Some(target_id) {
+                    state.notes_edit_id = None;
+                    state.notes_editing = false;
+                }
+                state.save_notes_to_disk();
+                state.emit_dissolve(ui::MARGIN, y, ui::CARD_W, 90);
+            }
+        }
+        return true;
+    }
     if let Some(rest) = id.strip_prefix("note:open") {
         open_note(state, rest.parse().unwrap_or(0));
+        return true;
+    }
+    if id == "note:focus_title" {
+        state.notes_editing_title = true;
+        return true;
+    }
+    if id == "note:focus_body" {
+        state.notes_editing_title = false;
         return true;
     }
     if id == "note:cancel" {
@@ -1429,10 +1984,13 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
     }
     if id == "browser:omni" {
         state.browser_is_editing_url = true;
+        state.browser_url_input = state.browser_url.clone();
+        state.browser_cursor_pos = state.browser_url_input.chars().count();
         return true;
     }
     if id == "browser:close" || id == "browser:start" {
         state.browser_page_open = false;
+        state.browser_is_editing_url = false;
         return true;
     }
     if id == "browser:reload" {
@@ -1519,11 +2077,140 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
         return true;
     }
     if id == "softbus:send" {
-        state.toast("ফাইল পাঠানো হয়েছে");
+        state.toast("ফাইল পাঠানো হয়েছে (সফটবাস)");
+        return true;
+    }
+    if id == "softbus:handoff_music" || id.starts_with("softbus:quick") {
+        let idx = id
+            .strip_prefix("softbus:quick")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let target = state
+            .softbus_peers
+            .get(idx)
+            .map(|(n, _)| n.clone())
+            .unwrap_or_else(|| "ডিভাইস".into());
+        let env = nilbus_client::SoftBusHandoffEnvelope {
+            target_device_id: target.clone(),
+            app_id: "music".into(),
+            capability: nilbus_client::SoftBusCapability::TaskHandoff,
+            state_json: format!(r#"{{"playing":{},"track":{}}}"#, state.music_playing, state.music_track_idx),
+        };
+        match nilbus_client::SoftBusClient::send_handoff_envelope(&env) {
+            Ok(ack) => {
+                state.softbus_handoff_status = format!("হ্যান্ডঅফ সম্পন্ন: {}", ack.detail);
+                state.toast(&format!("{} তে হ্যান্ডঅফ সম্পন্ন", target));
+            }
+            Err(_) => {
+                state.softbus_handoff_status =
+                    format!("ডেমন অফলাইন · [SIMULATED] হ্যান্ডঅফ → {}", target);
+                state.toast(&format!("{} (সিমুলেটেড হ্যান্ডঅফ)", target));
+            }
+        }
         return true;
     }
     if id.starts_with("softbus:peer") {
-        state.toast("পিয়ার সংযুক্ত");
+        let idx = id
+            .strip_prefix("softbus:peer")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        if let Some((name, status)) = state.softbus_peers.get_mut(idx) {
+            *status = if status == "সংযুক্ত" {
+                "প্রস্তুত".into()
+            } else {
+                "সংযুক্ত".into()
+            };
+            let msg = format!("{} · {}", name, status);
+            state.toast(&msg);
+        }
+        return true;
+    }
+    if id == "svc:toggle_psp" {
+        state.service_psp_registered = !state.service_psp_registered;
+        state.toast(if state.service_psp_registered {
+            "UPI PSP হ্যান্ডলার যুক্ত"
+        } else {
+            "UPI PSP হ্যান্ডলার সরানো হয়েছে"
+        });
+        return true;
+    }
+    if id == "svc:upi_dispatch" {
+        let mut router = nilrt::IntentRouter::with_native_defaults();
+        if state.service_psp_registered {
+            router.register(nilrt::IntentHandler {
+                scheme: nilrt::IntentScheme::UpiPay,
+                label: "BHIM / UPI কনটেইনার".into(),
+                kind: nilrt::HandlerKind::AndroidContainer {
+                    pkg_id: "in.org.npci.upiapp".into(),
+                },
+                requires_network: true,
+            });
+        }
+        match router.dispatch(&state.service_upi_uri) {
+            Ok(nilrt::IntentDispatchResult::Routed { intent, handler }) => {
+                let pa = intent.upi.as_ref().map(|u| u.pa.as_str()).unwrap_or("");
+                let am = intent
+                    .upi
+                    .as_ref()
+                    .and_then(|u| u.am.as_deref())
+                    .unwrap_or("0");
+                state.service_intent_status =
+                    format!("রাউটেড → {} ({} · ₹{})", handler.label, pa, am);
+                state.toast("UPI ইন্টেন্ট সফলভাবে রাউট হয়েছে");
+            }
+            Ok(nilrt::IntentDispatchResult::NoHandler { intent, .. }) => {
+                let pa = intent.upi.as_ref().map(|u| u.pa.as_str()).unwrap_or("");
+                state.service_intent_status =
+                    format!("যাচাইকৃত ({}) · কোনো PSP অ্যাপ ইনস্টল নেই", pa);
+                state.toast("কোনো UPI PSP অ্যাপ যুক্ত নেই");
+            }
+            Err(e) => {
+                state.service_intent_status = format!("ত্রুটি: {}", e);
+                state.toast("অবৈধ UPI URI");
+            }
+        }
+        return true;
+    }
+    if id == "svc:geo_test" {
+        match nilrt::parse_intent_uri("geo:22.5726,88.3639?q=Kolkata") {
+            Ok(parsed) => {
+                state.service_intent_status = format!("Geo অবস্থান: {}", parsed.target);
+                state.toast("Geo স্থানাঙ্ক যাচাই সম্পন্ন");
+            }
+            Err(e) => state.service_intent_status = format!("ত্রুটি: {}", e),
+        }
+        return true;
+    }
+    if id == "svc:emergency_112" || id == "svc:emergency_911" {
+        let num = if id == "svc:emergency_112" { "112" } else { "911" };
+        state.dial_number = num.to_string();
+        state.screen = Screen::AppPhone;
+        state.toast(&format!("জরুরি নম্বর {} প্রস্তুত", num));
+        return true;
+    }
+    if id == "svc:navic_probe" {
+        let gga = "$GNGGA,123519,2234.3560,N,08821.8340,E,1,14,0.8,12.4,M,0.0,M,,*44";
+        let gigsv = "$GIGSV,1,1,04,01,55,140,42,02,48,210,39*75";
+        let fix = nilhal::gnss::parse_nmea_stream(&[gga, gigsv]);
+        state.navic_fix_summary = if fix.navic_active {
+            format!(
+                "NavIC সক্রিয় · {} উপগ্রহ · {:.2}°N [SIMULATED]",
+                bn(fix.satellites_used),
+                fix.latitude
+            )
+        } else {
+            "NavIC/GNSS হার্ডওয়্যার অনুপস্থিত [SIMULATED]".into()
+        };
+        state.toast("NMEA / NavIC ডিকোড সম্পন্ন");
+        return true;
+    }
+    if id == "svc:passkey_enroll" {
+        state.passkey_enrolled = !state.passkey_enrolled;
+        state.toast(if state.passkey_enrolled {
+            "Ed25519 Passkey সক্রিয় (upi.npci.org.in)"
+        } else {
+            "Passkey নিষ্ক্রিয়"
+        });
         return true;
     }
     if let Some(rest) = id.strip_prefix("nilpkg:filter") {
@@ -1561,6 +2248,10 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
             push_recent(state, "android", name);
             state.screen = Screen::AppBrowser;
         }
+        return true;
+    }
+    if id == "android:close" {
+        state.android_running_app = None;
         return true;
     }
     if id == "android:apk" {
@@ -1691,15 +2382,33 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
         return true;
     }
     if id == "opt:lang" {
-        state.lang = if state.lang == 0 { 1 } else { 0 };
+        state.locale_code = match state.locale_code.as_str() {
+            "bn-IN" => {
+                state.lang = 1;
+                "hi-IN".into()
+            }
+            "hi-IN" => {
+                state.lang = 1;
+                "en-IN".into()
+            }
+            "en-IN" => {
+                state.lang = 1;
+                "en-US".into()
+            }
+            _ => {
+                state.lang = 0;
+                "bn-IN".into()
+            }
+        };
         state.prefs_dirty = true;
         return true;
     }
     if id == "opt:layout" {
-        state.keyboard_layout = if state.keyboard_layout.contains("ফোনেটিক") {
-            "বাংলা (ইনস্ক্রিপ্ট)".into()
-        } else {
-            "বাংলা (ফোনেটিক)".into()
+        state.keyboard_layout = match state.keyboard_layout.as_str() {
+            "বাংলা (ফোনেটিক)" => "বাংলা (ইনস্ক্রিপ্ট)".into(),
+            "বাংলা (ইনস্ক্রিপ্ট)" => "হিন্দি (দেবনাগরী)".into(),
+            "হিন্দি (দেবনাগরী)" => "English (QWERTY)".into(),
+            _ => "বাংলা (ফোনেটিক)".into(),
         };
         state.prefs_dirty = true;
         return true;
@@ -1740,8 +2449,9 @@ pub fn drag_slider(state: &mut SimState, x: i16, y: i16) -> bool {
     // (previously only the 34px strip around the track responded).
     match state.screen {
         Screen::ControlCenter => {
-            if (305..380).contains(&y) {
-                state.brightness_level = ratio.clamp(15, 100);
+            if (260..334).contains(&y) && (16..=190).contains(&x) {
+                let c_ratio = (((x - 28) as f32 / 150.0).clamp(0.0, 1.0) * 100.0) as u8;
+                state.brightness_level = c_ratio.clamp(15, 100);
                 state.prefs_dirty = true;
                 return true;
             }
@@ -1775,14 +2485,154 @@ pub fn drag_slider(state: &mut SimState, x: i16, y: i16) -> bool {
                 return true;
             }
         }
-        Screen::SettingsAccessibility => {
-            if (104..174).contains(&y) {
-                state.font_size_pct = ratio.clamp(25, 150);
-                state.prefs_dirty = true;
-                return true;
-            }
+        Screen::SettingsAccessibility if (104..174).contains(&y) => {
+            state.font_size_pct = ratio.clamp(25, 150);
+            state.prefs_dirty = true;
+            return true;
         }
         _ => {}
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_and_note_focus_quick_pick_and_ime_actions_work() {
+        let fonts = FontEngine::load();
+        let mut st = SimState::new();
+        st.screen = Screen::AppMessages;
+        assert!(handle_action(&mut st, "sms:new"));
+        assert!(st.sms_composing);
+        assert!(st.sms_focus_to);
+
+        // Paint compose view and verify all expected controls are registered.
+        let mut buf = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        let ids: Vec<String> = {
+            let mut p = FramePainter::new(&mut buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, Palette::Dark);
+            render_app_messages(&mut p, &st);
+            p.buttons.iter().map(|b| b.id.clone()).collect()
+        };
+        for expected in [
+            "back",
+            "ime:cycle",
+            "sms:focus_to",
+            "sms:focus_body",
+            "sms:quick:মা",
+            "sms:quick:অর্জুন",
+            "sms:quick:নীলহেল্প",
+            "sms:quick:১১২",
+            "sms:send",
+        ] {
+            assert!(ids.iter().any(|id| id == expected), "missing {expected}");
+        }
+        for id in &ids {
+            assert!(handle_action(&mut st, id), "unhandled compose id {id}");
+        }
+
+        // Quick pick sets recipient and advances focus to body.
+        assert!(handle_action(&mut st, "sms:quick:মা"));
+        assert_eq!(st.sms_input_to, "মা");
+        assert!(!st.sms_focus_to);
+        assert!(handle_action(&mut st, "sms:focus_to"));
+        assert!(st.sms_focus_to);
+        assert!(handle_action(&mut st, "sms:focus_body"));
+        assert!(!st.sms_focus_to);
+
+        // IME cycle rotates EN -> বাংলা -> হিন্দি -> EN.
+        st.sim_ime_lang = 0;
+        assert!(handle_action(&mut st, "ime:cycle"));
+        assert_eq!(st.sim_ime_lang, 1);
+        assert!(handle_action(&mut st, "ime:cycle"));
+        assert_eq!(st.sim_ime_lang, 2);
+        assert!(handle_action(&mut st, "ime:cycle"));
+        assert_eq!(st.sim_ime_lang, 0);
+
+        // Back exits composing before leaving AppMessages.
+        st.screen = Screen::AppMessages;
+        st.sms_composing = true;
+        assert!(handle_action(&mut st, "back"));
+        assert!(!st.sms_composing);
+        assert_eq!(st.screen, Screen::AppMessages);
+
+        // Note editor controls & focus toggles.
+        st.screen = Screen::AppNotes;
+        st.notes_editing = true;
+        st.notes_editing_title = true;
+        let note_ids: Vec<String> = {
+            let mut p = FramePainter::new(&mut buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, Palette::Light);
+            render_app_notes(&mut p, &st);
+            p.buttons.iter().map(|b| b.id.clone()).collect()
+        };
+        for expected in [
+            "note:cancel",
+            "ime:cycle",
+            "note:focus_title",
+            "note:focus_body",
+            "note:save",
+        ] {
+            assert!(note_ids.iter().any(|id| id == expected), "missing {expected}");
+        }
+        assert!(handle_action(&mut st, "note:focus_body"));
+        assert!(!st.notes_editing_title);
+        assert!(handle_action(&mut st, "note:focus_title"));
+        assert!(st.notes_editing_title);
+        assert!(handle_action(&mut st, "gesture:back"));
+        assert!(!st.notes_editing);
+        assert_eq!(st.screen, Screen::AppNotes);
+    }
+
+    #[test]
+    fn browser_omni_registered_when_page_open_and_android_uses_theme_panel() {
+        let fonts = FontEngine::load();
+        let mut st = SimState::new();
+        st.screen = Screen::AppBrowser;
+        st.browser_page_open = true;
+        st.browser_url = "https://example.org/very/long/path/that/must/not/collide/with/close".into();
+        st.browser_title = "Example Page".into();
+        st.browser_is_editing_url = true;
+        st.browser_url_input = st.browser_url.clone();
+
+        let mut buf = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        let ids: Vec<(String, i16, u16)> = {
+            let mut p = FramePainter::new(&mut buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, Palette::Light);
+            render_app_browser(&mut p, &st);
+            p.buttons.iter().map(|b| (b.id.clone(), b.x, b.w)).collect()
+        };
+        let omni = ids.iter().find(|(id, _, _)| id == "browser:omni").expect("browser:omni missing");
+        assert_eq!((omni.1, omni.2), (16, CARD_W - 44));
+        assert!(ids.iter().any(|(id, _, _)| id == "browser:close"));
+
+        // Android runtime view uses theme tile colors across Light/Dark/Amoled.
+        st.screen = Screen::AppAndroid;
+        st.android_running_app = Some(0);
+        for pal in [Palette::Light, Palette::Dark, Palette::Amoled] {
+            buf.fill(0);
+            let mut p = FramePainter::new(&mut buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, pal);
+            render_app_android(&mut p, &st);
+            let sample = buf[200 * SCREEN_WIDTH + 40];
+            assert_eq!(sample, ui::t(pal).tile, "expected theme tile for {:?}", pal);
+        }
+    }
+
+    #[test]
+    fn wrap_text_never_exceeds_card_width() {
+        let fonts = FontEngine::load();
+        let mut buf = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        let p = FramePainter::new(&mut buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, Palette::Dark);
+        let max_w = CARD_W as i16 - 36;
+        let sample = "অনুরণ ওএস নেটিভ বাংলা এবং ইংরেজি টেক্সট র‍্যাপিং পরীক্ষা করছি। \
+                      supercalifragilisticexpialidociousunbrokenlongtokenwithoutspaces1234567890";
+        let lines = wrap_text(&p, sample, 13.5, false, max_w);
+        assert!(lines.len() >= 2);
+        for line in &lines {
+            assert!(
+                text_w(&p, 13.5, line, false) <= max_w,
+                "wrapped line exceeded max_w: {:?}",
+                line
+            );
+        }
+    }
 }

@@ -5,6 +5,8 @@ mod apps;
 mod memories;
 #[cfg(target_os = "windows")]
 mod nilbrowser;
+#[path = "../../services/nilimed/src/engine.rs"]
+mod nilimed_engine;
 mod screens;
 mod ui;
 
@@ -157,6 +159,7 @@ enum Screen {
     AppCamera,
     AppMusic,
     AppDrawer,
+    AppServices,
     Oobe(u8),
 }
 
@@ -298,14 +301,15 @@ fn to_bengali_digits(s: &str) -> String {
 // ─── Bengali Unicode Character Checker ────────────────────────────────────────
 #[inline(always)]
 fn is_bengali_char(ch: char) -> bool {
-    (ch >= '\u{0980}' && ch <= '\u{09FF}')
-        || (ch >= '\u{0964}' && ch <= '\u{0965}') // Bengali Dari '।' and '॥'
-        || (ch >= '\u{200C}' && ch <= '\u{200D}') // ZWNJ and ZWJ
+    ('\u{0980}'..='\u{09FF}').contains(&ch)
+        || ('\u{0900}'..='\u{097F}').contains(&ch) // Devanagari (Hindi IME)
+        || ('\u{0964}'..='\u{0965}').contains(&ch) // Bengali Dari '।' and '॥'
+        || ('\u{200C}'..='\u{200D}').contains(&ch) // ZWNJ and ZWJ
 }
 
 #[inline(always)]
 fn is_valid_input_char(ch: char) -> bool {
-    (ch >= ' ' && ch <= '~') || is_bengali_char(ch) || ch == '\n' || ch == '\t'
+    (' '..='~').contains(&ch) || is_bengali_char(ch) || ch == '\n' || ch == '\t'
 }
 
 // ─── Typography Engine with Segment-Based Script Itemization ──────────────────
@@ -493,8 +497,8 @@ fn virtual_to_disk_path(storage_root: &Path, current_disk_dir: &Path, input: &st
     let home_dir = storage_root.join("home").join("joy");
     let target = if input.is_empty() || input == "~" {
         home_dir
-    } else if input.starts_with("~/") {
-        home_dir.join(&input[2..])
+    } else if let Some(rest) = input.strip_prefix("~/") {
+        home_dir.join(rest)
     } else if input == "/" {
         storage_root.to_path_buf()
     } else if input.starts_with('/') {
@@ -643,6 +647,7 @@ impl<'a> FramePainter<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn blend_rounded_rect(
         &mut self,
         x: i16,
@@ -689,6 +694,7 @@ impl<'a> FramePainter<'a> {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn blit_cover(
         &mut self,
         x: i16,
@@ -887,6 +893,7 @@ impl<'a> FramePainter<'a> {
 
     /// Text with an explicit weight, so the design system can use Regular for
     /// small labels and Bold for headings regardless of pixel size.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_text_ex(
         &mut self,
         x: i16,
@@ -1070,6 +1077,7 @@ impl<'a> FramePainter<'a> {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_button(
         &mut self,
         x: i16,
@@ -1103,6 +1111,7 @@ impl<'a> FramePainter<'a> {
         self.register_button(x, y, w, h, id);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_app_icon(
         &mut self,
         x: i16,
@@ -1513,6 +1522,18 @@ struct SimState {
     /// `tick_recents_anim` once per frame; resets whenever the screen is
     /// anything other than Recents so every entry animates.
     pub(crate) recents_anim: f32,
+    /// Continuous horizontal rail position (px), springing toward
+    /// `recents_scroll_offset as f32 * 286.0` in `tick_recents_anim`.
+    pub(crate) recents_rail_x: f32,
+    /// Live finger-follow horizontal drag offset on Recents.
+    pub(crate) recents_drag_dx: f32,
+    /// Live finger-follow vertical lift offset on the dragged Recents card.
+    pub(crate) recents_drag_dy: f32,
+    /// Index of the Recents card currently being dragged, if any.
+    pub(crate) recents_drag_idx: Option<usize>,
+    /// Vertical scroll inertia velocity (px/frame) for scrollable lists,
+    /// decaying by `*= 0.86` per frame.
+    pub(crate) scroll_vel_y: f32,
 
     // NilZar Browser State
     browser_url: String,
@@ -1582,6 +1603,16 @@ struct SimState {
     pub(crate) browser_pending_nav: Option<String>,
     pub(crate) search_query: String,
     pub(crate) search_focused: bool,
+    pub(crate) service_upi_uri: String,
+    pub(crate) service_intent_status: String,
+    pub(crate) service_psp_registered: bool,
+    pub(crate) softbus_handoff_status: String,
+    pub(crate) navic_fix_summary: String,
+    pub(crate) passkey_enrolled: bool,
+    pub(crate) locale_code: String,
+    pub(crate) particles: ui::ParticleEmitter,
+    /// Active live IME language (`0 = EN`, `1 = বাংলা (ফোনেটিক)`, `2 = হিন্দি`).
+    pub(crate) sim_ime_lang: u8,
 }
 
 impl SimState {
@@ -1597,27 +1628,28 @@ impl SimState {
             None
         };
 
-        let mut lines = Vec::new();
-        lines.push(TermLine {
-            text: "================================================".into(),
-            color: COLOR_CYAN,
-        });
-        lines.push(TermLine {
-            text: "  অনুরণ ওএস লিনাক্স ব্যাশ টার্মিনাল (Onuron GNU Bash)  ".into(),
-            color: COLOR_CYAN,
-        });
-        lines.push(TermLine {
-            text: "  কীবোর্ড তীর চিহ্ন (← / →) দিয়ে এডিট করুন।       ".into(),
-            color: COLOR_TEXT_MED,
-        });
-        lines.push(TermLine {
-            text: "================================================".into(),
-            color: COLOR_BORDER,
-        });
-        lines.push(TermLine {
-            text: "কমান্ড: vlc, nilpkg install vlc, browser, ls, nano, python".into(),
-            color: COLOR_AMBER,
-        });
+        let lines = vec![
+            TermLine {
+                text: "================================================".into(),
+                color: COLOR_CYAN,
+            },
+            TermLine {
+                text: "  অনুরণ ওএস লিনাক্স ব্যাশ টার্মিনাল (Onuron GNU Bash)  ".into(),
+                color: COLOR_CYAN,
+            },
+            TermLine {
+                text: "  কীবোর্ড তীর চিহ্ন (← / →) দিয়ে এডিট করুন।       ".into(),
+                color: COLOR_TEXT_MED,
+            },
+            TermLine {
+                text: "================================================".into(),
+                color: COLOR_BORDER,
+            },
+            TermLine {
+                text: "কমান্ড: vlc, nilpkg install vlc, browser, ls, nano, python".into(),
+                color: COLOR_AMBER,
+            },
+        ];
 
         let default_notes = vec![
             Note {
@@ -2226,6 +2258,11 @@ impl SimState {
             // Settled by default: headless paints (export, walkthrough) render
             // the finished frame; the live loop resets it off-screen.
             recents_anim: 1.0,
+            recents_rail_x: 0.0,
+            recents_drag_dx: 0.0,
+            recents_drag_dy: 0.0,
+            recents_drag_idx: None,
+            scroll_vel_y: 0.0,
 
             browser_url: "https://google.com".into(),
             browser_url_input: "https://google.com".into(),
@@ -2295,8 +2332,9 @@ impl SimState {
             rotation_lock: false,
             airplane: false,
             softbus_peers: vec![
-                ("ডিভাইস ক".into(), "পাঠান".into()),
-                ("ডিভাইস খ".into(), "সংযুক্ত করুন".into()),
+                ("ল্যাপটপ · ডেস্ক".into(), "প্রস্তুত".into()),
+                ("ট্যাবলেট · নীল".into(), "প্রস্তুত".into()),
+                ("স্মার্ট টিভি".into(), "অডিও/স্ক্রিন".into()),
             ],
             clipboard_sync: true,
             nilpkg_filter: 0,
@@ -2323,6 +2361,19 @@ impl SimState {
             browser_pending_nav: None,
             search_query: String::new(),
             search_focused: false,
+            service_upi_uri: "upi://pay?pa=onuron@npci&pn=Onuron%20Store&am=199.00&cu=INR".into(),
+            service_intent_status: "প্রস্তুত · NPCI UPI যাচাইকরণ".into(),
+            service_psp_registered: false,
+            softbus_handoff_status: if nilbus_client::SoftBusClient::is_daemon_active() {
+                "সক্রিয় · mDNS + QUIC".into()
+            } else {
+                "অফলাইন · সিমুলেটেড তালিকা [SIMULATED]".into()
+            },
+            navic_fix_summary: "NavIC (IRNSS) + GPS [SIMULATED]".into(),
+            passkey_enrolled: false,
+            locale_code: "bn-IN".into(),
+            particles: ui::ParticleEmitter::new(),
+            sim_ime_lang: 0,
         }
     }
 
@@ -2352,11 +2403,36 @@ impl SimState {
     /// zero, so every entry into Recents animates. Headless paints
     /// (export, selftest walkthrough) see the settled value directly.
     pub(crate) fn tick_recents_anim(&mut self) {
+        let max_offset = self.recent_apps.len().saturating_sub(1);
+        let target_x = self.recents_scroll_offset.min(max_offset) as f32 * 286.0;
         if self.screen == Screen::Recents {
             self.recents_anim = (self.recents_anim + 0.075).min(1.0);
+            if self.recents_drag_dx == 0.0 {
+                let diff = target_x - self.recents_rail_x;
+                if diff.abs() < 0.35 {
+                    self.recents_rail_x = target_x;
+                } else {
+                    self.recents_rail_x += diff * 0.24;
+                }
+            }
         } else {
             self.recents_anim = 0.0;
+            self.recents_rail_x = target_x;
+            self.recents_drag_dx = 0.0;
+            self.recents_drag_dy = 0.0;
+            self.recents_drag_idx = None;
         }
+    }
+
+    /// Spawn a HarmonyOS-style particle dispersion burst across `(x, y, w, h)`.
+    pub(crate) fn emit_dissolve(&mut self, x: i16, y: i16, w: u16, h: u16) {
+        let th = ui::tokens(self.palette(), self.high_contrast);
+        self.particles.spawn_rect(x, y, w, h, th);
+    }
+
+    /// Advance active delete-dissolve particles by one frame.
+    pub(crate) fn tick_particles(&mut self) {
+        self.particles.tick();
     }
 
     /// Short-lived on-screen confirmation used by actions that have no
@@ -2595,6 +2671,7 @@ impl SimState {
             "encrypt_data": self.encrypt_data,
             "lock_notifications": self.lock_notifications,
             "lang": self.lang,
+            "locale_code": self.locale_code,
             "keyboard_layout": self.keyboard_layout,
             "secondary_keyboard": self.secondary_keyboard,
             "clipboard_sync": self.clipboard_sync,
@@ -2670,6 +2747,7 @@ impl SimState {
         self.encrypt_data = b("encrypt_data", self.encrypt_data);
         self.lock_notifications = b("lock_notifications", self.lock_notifications);
         self.lang = u("lang", self.lang as u64) as u8;
+        self.locale_code = s("locale_code", &self.locale_code);
         self.keyboard_layout = s("keyboard_layout", &self.keyboard_layout);
         self.secondary_keyboard = s("secondary_keyboard", &self.secondary_keyboard);
         self.clipboard_sync = b("clipboard_sync", self.clipboard_sync);
@@ -3519,12 +3597,96 @@ impl SimState {
         (before, after)
     }
 
+    /// Human-readable label for the active simulator IME language (`0 = EN`,
+    /// `1 = বাংলা`, `2 = হিন্দি`).
+    pub(crate) fn ime_lang_label(&self) -> &'static str {
+        match self.sim_ime_lang {
+            1 => "বাংলা",
+            2 => "হিন্দি",
+            _ => "EN",
+        }
+    }
+
+    /// Transliterates the trailing ASCII phonetic word before the cursor in the
+    /// currently focused text field (`AppMessages`, `AppNotes`, or search bars)
+    /// when `sim_ime_lang > 0` (`1 = Bengali`, `2 = Hindi`).
+    pub(crate) fn apply_ime_commit(&mut self) {
+        let lang = match self.sim_ime_lang {
+            1 => nilimed_engine::ImeLanguage::Bengali,
+            2 => nilimed_engine::ImeLanguage::Hindi,
+            _ => return,
+        };
+        let engine = nilimed_engine::PhoneticEngine::new();
+        let transliterate_before_cursor = |buf: &mut String, cursor: Option<&mut usize>| {
+            let mut chars: Vec<char> = buf.chars().collect();
+            let cur = cursor
+                .as_ref()
+                .map(|c| (**c).min(chars.len()))
+                .unwrap_or(chars.len());
+            let mut start = cur;
+            while start > 0 && chars[start - 1].is_ascii_alphabetic() {
+                start -= 1;
+            }
+            if start < cur {
+                let word: String = chars[start..cur].iter().collect();
+                let converted = engine.transliterate_with_lang(&word, lang);
+                let conv_chars: Vec<char> = converted.chars().collect();
+                let delta = conv_chars.len() as isize - (cur - start) as isize;
+                chars.splice(start..cur, conv_chars);
+                *buf = chars.into_iter().collect();
+                if let Some(c) = cursor {
+                    *c = ((*c as isize) + delta).max(0) as usize;
+                }
+            }
+        };
+
+        match self.screen {
+            Screen::AppMessages => {
+                if self.sms_composing {
+                    if self.sms_focus_to && self.sms_selected_idx.is_none() {
+                        transliterate_before_cursor(&mut self.sms_input_to, None);
+                    } else {
+                        transliterate_before_cursor(&mut self.sms_input_body, None);
+                    }
+                } else if self.search_focused {
+                    transliterate_before_cursor(&mut self.search_query, None);
+                }
+            }
+            Screen::AppNotes => {
+                if self.notes_editing {
+                    if self.notes_editing_title {
+                        transliterate_before_cursor(&mut self.notes_edit_title, None);
+                    } else {
+                        let mut cur = self.notes_cursor_pos;
+                        transliterate_before_cursor(&mut self.notes_edit_content, Some(&mut cur));
+                        self.notes_cursor_pos = cur;
+                    }
+                } else if self.search_focused {
+                    transliterate_before_cursor(&mut self.search_query, None);
+                }
+            }
+            Screen::AppNilPkg if self.search_focused => {
+                transliterate_before_cursor(&mut self.search_query, None);
+            }
+            Screen::AppAndroid if self.android_running_app.is_none() && self.android_search_focused => {
+                transliterate_before_cursor(&mut self.android_search_query, None);
+            }
+            _ => {}
+        }
+    }
+
     fn note_insert_char(&mut self, ch: char) {
         if self.notes_editing_title {
             if ch != '\n' {
+                if ch == ' ' {
+                    self.apply_ime_commit();
+                }
                 self.notes_edit_title.push(ch);
             }
         } else {
+            if ch == ' ' || ch == '\n' {
+                self.apply_ime_commit();
+            }
             let mut chars: Vec<char> = self.notes_edit_content.chars().collect();
             let cur = self.notes_cursor_pos.min(chars.len());
             chars.insert(cur, ch);
@@ -3549,7 +3711,11 @@ impl SimState {
 
     fn sms_insert_char(&mut self, ch: char) {
         if ch == '\n' {
+            self.apply_ime_commit();
             return;
+        }
+        if ch == ' ' {
+            self.apply_ime_commit();
         }
         if self.sms_focus_to && self.sms_selected_idx.is_none() {
             self.sms_input_to.push(ch);
@@ -3587,18 +3753,11 @@ impl SimState {
     }
 
     fn push_term_line(&mut self, text: String, color: u32) {
-        const MAX_COLS: usize = 38;
-        let chars: Vec<char> = text.chars().collect();
-        if chars.len() <= MAX_COLS {
-            self.term_lines.push(TermLine { text, color });
-        } else {
-            let mut start = 0;
-            while start < chars.len() {
-                let end = (start + MAX_COLS).min(chars.len());
-                let chunk: String = chars[start..end].iter().collect();
-                self.term_lines.push(TermLine { text: chunk, color });
-                start = end;
-            }
+        for part in text.split('\n') {
+            self.term_lines.push(TermLine {
+                text: part.to_string(),
+                color,
+            });
         }
     }
 
@@ -3815,7 +3974,7 @@ impl SimState {
             return;
         }
 
-        let prompt = format!("joy@nilos:{}$ {}", self.short_cwd(), cmd);
+        let prompt = format!("joy@onuron:{}$ {}", self.short_cwd(), cmd);
         self.push_term_line(prompt, COLOR_CYAN);
 
         self.term_history.push(cmd.to_string());
@@ -3825,8 +3984,8 @@ impl SimState {
         // Builtin: VLC Media Player CLI
         if cmd == "vlc" || cmd.starts_with("vlc ") {
             self.install_pkg("org.videolan.vlc");
-            if cmd.starts_with("vlc ") {
-                let _target = cmd[4..].trim();
+            if let Some(rest) = cmd.strip_prefix("vlc ") {
+                let _target = rest.trim();
                 self.push_term_line("[*] মিডিয়া চালাতে ব্রাউজারে খুলুন।".into(), COLOR_TEXT_MED);
             }
             self.screen = Screen::AppBrowser;
@@ -3880,13 +4039,11 @@ impl SimState {
             || cmd.starts_with("browser ")
         {
             self.install_pkg("org.mozilla.fenix");
-            let url = if cmd.starts_with("firefox ") {
-                cmd[8..].trim()
-            } else if cmd.starts_with("browser ") {
-                cmd[8..].trim()
-            } else {
-                "https://google.com"
-            };
+            let url = cmd
+                .strip_prefix("firefox ")
+                .or_else(|| cmd.strip_prefix("browser "))
+                .map(str::trim)
+                .unwrap_or("https://google.com");
             self.browser_fetch_live(url);
             self.screen = Screen::AppBrowser;
             return;
@@ -3895,10 +4052,11 @@ impl SimState {
         if cmd == "nano" || cmd.starts_with("nano ") || cmd.starts_with("edit ") {
             let filename = if cmd == "nano" {
                 "untitled.txt"
-            } else if cmd.starts_with("nano ") {
-                cmd[5..].trim()
             } else {
-                cmd[5..].trim()
+                cmd.strip_prefix("nano ")
+                    .or_else(|| cmd.strip_prefix("edit "))
+                    .map(str::trim)
+                    .unwrap_or("untitled.txt")
             };
             self.open_nano(filename);
             return;
@@ -3916,6 +4074,52 @@ impl SimState {
 
         if cmd == "clear" || cmd == "cls" {
             self.term_lines.clear();
+            return;
+        }
+
+        if cmd == "whoami" {
+            self.push_term_line("joy".into(), COLOR_GREEN);
+            return;
+        }
+
+        if cmd == "hostname" {
+            self.push_term_line("onuron".into(), COLOR_GREEN);
+            return;
+        }
+
+        if cmd == "date" {
+            self.push_term_line(
+                format!("{} · {} (IST)", get_ist_date_str(), get_ist_time_str()),
+                COLOR_GREEN,
+            );
+            return;
+        }
+
+        if cmd == "echo" {
+            self.push_term_line(String::new(), COLOR_TEXT_HIGH);
+            return;
+        }
+
+        if let Some(rest) = cmd.strip_prefix("echo ") {
+            self.push_term_line(rest.to_string(), COLOR_TEXT_HIGH);
+            return;
+        }
+
+        if cmd == "help" {
+            self.push_term_line("Onuron bash বিল্টইন কমান্ডসমূহ:".into(), COLOR_CYAN);
+            self.push_term_line(
+                "  ls [-la], cd [dir], pwd, cat <file>, touch <file>, mkdir <dir>, rm <path>"
+                    .into(),
+                COLOR_TEXT_HIGH,
+            );
+            self.push_term_line(
+                "  echo <text>, date, whoami, hostname, uname, free, clear, help".into(),
+                COLOR_TEXT_HIGH,
+            );
+            self.push_term_line(
+                "  nano [file], python, vlc [file], nilpkg [list|install], browser [url]".into(),
+                COLOR_AMBER,
+            );
             return;
         }
 
@@ -3949,12 +4153,11 @@ impl SimState {
             return;
         }
 
-        if cmd.starts_with("mkdir ") || cmd.starts_with("md ") {
-            let dir_name = if cmd.starts_with("mkdir ") {
-                cmd[6..].trim()
-            } else {
-                cmd[3..].trim()
-            };
+        if let Some(rest) = cmd
+            .strip_prefix("mkdir ")
+            .or_else(|| cmd.strip_prefix("md "))
+        {
+            let dir_name = rest.trim();
             if !dir_name.is_empty() {
                 let target = virtual_to_disk_path(&self.storage_root, &self.term_cwd, dir_name);
                 match fs::create_dir_all(&target) {
@@ -4067,31 +4270,60 @@ impl SimState {
             return;
         }
 
-        if cmd.starts_with("cat ") || cmd.starts_with("type ") {
-            let filename = if cmd.starts_with("cat ") {
-                cmd[4..].trim()
-            } else {
-                cmd[5..].trim()
-            };
+        if cmd == "cat" || cmd == "type" {
+            self.push_term_line("cat: missing file operand".into(), COLOR_RED);
+            return;
+        }
+
+        if let Some(rest) = cmd
+            .strip_prefix("cat ")
+            .or_else(|| cmd.strip_prefix("type "))
+        {
+            let filename = rest.trim();
+            if filename.is_empty() {
+                self.push_term_line("cat: missing file operand".into(), COLOR_RED);
+                return;
+            }
             let target = virtual_to_disk_path(&self.storage_root, &self.term_cwd, filename);
-            match fs::read_to_string(&target) {
-                Ok(content) => {
-                    for line in content.lines().take(60) {
-                        self.push_term_line(line.to_string(), COLOR_TEXT_HIGH);
-                    }
-                }
+            match fs::metadata(&target) {
                 Err(_) => {
                     self.push_term_line(
                         format!("cat: {}: No such file or directory", filename),
                         COLOR_RED,
                     );
                 }
+                Ok(meta) if meta.is_dir() => {
+                    self.push_term_line(format!("cat: {}: Is a directory", filename), COLOR_RED);
+                }
+                Ok(_) => match fs::read(&target) {
+                    Ok(bytes) => match std::str::from_utf8(&bytes) {
+                        Ok(content) => {
+                            for line in content.lines().take(60) {
+                                self.push_term_line(line.to_string(), COLOR_TEXT_HIGH);
+                            }
+                        }
+                        Err(_) => {
+                            self.push_term_line(
+                                format!(
+                                    "[বাইনারি ফাইল: {} ({} বাইট) · অডিও চালাতে 'vlc {}' ব্যবহার করুন]",
+                                    filename,
+                                    bytes.len(),
+                                    filename
+                                ),
+                                COLOR_AMBER,
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        self.push_term_line(format!("cat: {}: {}", filename, e), COLOR_RED);
+                    }
+                },
             }
             return;
         }
 
-        if cmd.starts_with("touch ") {
-            let filename = cmd[6..].trim();
+        if let Some(rest) = cmd.strip_prefix("touch ") {
+            let filename = rest.trim();
             let target = virtual_to_disk_path(&self.storage_root, &self.term_cwd, filename);
             match fs::File::create(&target) {
                 Ok(_) => {
@@ -4107,12 +4339,8 @@ impl SimState {
             return;
         }
 
-        if cmd.starts_with("rm ") || cmd.starts_with("del ") {
-            let filename = if cmd.starts_with("rm ") {
-                cmd[3..].trim()
-            } else {
-                cmd[4..].trim()
-            };
+        if let Some(rest) = cmd.strip_prefix("rm ").or_else(|| cmd.strip_prefix("del ")) {
+            let filename = rest.trim();
             let target = virtual_to_disk_path(&self.storage_root, &self.term_cwd, filename);
             if target == self.storage_root {
                 self.push_term_line(
@@ -4716,12 +4944,12 @@ fn draw_wifi_png(p: &mut FramePainter, x: i16, y: i16, color: u32) {
     }
 }
 
-fn draw_location_pin(p: &mut FramePainter, x: i16, y: i16, color: u32) {
+fn draw_location_pin(p: &mut FramePainter, x: i16, y: i16, color: u32, cutout_bg: u32) {
     p.fill_rounded_rect(x, y, 11, 11, 5, color);
     p.fill_rect(x + 2, y + 9, 7, 2, color);
     p.fill_rect(x + 3, y + 11, 5, 1, color);
     p.fill_rect(x + 4, y + 12, 3, 1, color);
-    p.fill_rounded_rect(x + 4, y + 3, 3, 3, 1, COLOR_BG);
+    p.fill_rounded_rect(x + 4, y + 3, 3, 3, 1, cutout_bg);
 }
 
 fn seg_dist(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
@@ -4760,67 +4988,69 @@ fn draw_bluetooth_icon(p: &mut FramePainter, x: i16, y: i16, color: u32) {
         }
     }
 }
-fn draw_tower_bars(p: &mut FramePainter, x: i16, base_y: i16, state: &SimState, on_col: u32) {
+fn draw_tower_bars(
+    p: &mut FramePainter,
+    x: i16,
+    base_y: i16,
+    state: &SimState,
+    on_col: u32,
+    off_col: u32,
+) {
     for i in 0..4i16 {
         let h = 3 + i * 2;
         let filled = (i as u8) < state.cellular_signal_level;
-        let col = if filled { on_col } else { 0xC7D0DB };
+        let col = if filled { on_col } else { off_col };
         p.fill_rect(x + i * 5, base_y - h, 3, h as u16, col);
     }
 }
 fn render_status_bar(p: &mut FramePainter, state: &SimState) {
+    let th = ui::tp(p);
     let pw = p.width as i16;
-    p.fill_rect(0, 0, p.width as u16, 32, COLOR_BG);
-    p.fill_rect(0, 31, p.width as u16, 1, COLOR_BORDER);
+    p.fill_rect(0, 0, p.width as u16, 32, th.bg);
+    p.fill_rect(0, 31, p.width as u16, 1, th.border);
 
     // Keep the legacy shell's status strip compatible with the redesigned
     // shell: tapping the clock/left side always opens the notification shade.
     // This was previously only registered by ui::status_bar(), so Terminal,
     // Memories and the call screen silently lost the old affordance.
-    p.register_button(0, 2, 228, 30, "open_control");
+    p.register_button(0, 2, 210, 30, "open_control");
 
     // Time (left)
     let time_str = get_ist_time_str();
-    p.draw_text_smooth(12, 8, 13.0, &time_str, COLOR_TEXT_HIGH, true);
+    p.draw_text_smooth(12, 8, 13.0, &time_str, th.text, true);
 
-    // Battery (far right)
+    // Battery (far right), then signal bars, generation label to the LEFT of
+    // bars, and wifi / bluetooth / location shifted left ~18px so zero icons collide.
     let bat_x: i16 = pw - 30;
     let tower_x: i16 = bat_x - 28;
-    let wifi_x: i16 = tower_x - 30;
-    let bt_x: i16 = wifi_x - 24;
-    let loc_x: i16 = bt_x - 20;
+    let gen_x: i16 = tower_x - 21;
+    let wifi_x: i16 = gen_x - 26;
+    let bt_x: i16 = wifi_x - 22;
+    let loc_x: i16 = bt_x - 19;
 
     // Location / Bluetooth indicators (interactive toggles, matching status bar icon color)
     let loc_col = if state.location_enabled {
-        COLOR_TEXT_HIGH
+        th.text
     } else {
-        0xB9C2CE
+        th.dim
     };
-    draw_location_pin(p, loc_x, 9, loc_col);
+    draw_location_pin(p, loc_x, 9, loc_col, th.bg);
     p.register_button(loc_x - 3, 4, 18, 24, "toggle_location");
 
-    let bt_col = if state.bt_enabled {
-        COLOR_TEXT_HIGH
-    } else {
-        0xB9C2CE
-    };
+    let bt_col = if state.bt_enabled { th.text } else { th.dim };
     draw_bluetooth_icon(p, bt_x, 8, bt_col);
     p.register_button(bt_x - 3, 4, 20, 24, "toggle_bt");
 
     // Wi-Fi (Flaticon 566280)
-    let wifi_col = if state.wifi_enabled {
-        COLOR_TEXT_HIGH
-    } else {
-        0xB9C2CE
-    };
+    let wifi_col = if state.wifi_enabled { th.text } else { th.dim };
     draw_wifi_png(p, wifi_x, 9, wifi_col);
-    p.register_button(wifi_x - 4, 4, 28, 24, "toggle_wifi");
+    p.register_button(wifi_x - 4, 4, 26, 24, "toggle_wifi");
 
-    // Cellular tower + generation right above the tower bars (lowered slightly as requested)
+    // Cellular generation tag cleanly to the LEFT of the signal bars
     let cell_col = if state.cellular_enabled {
-        COLOR_TEXT_HIGH
+        th.text
     } else {
-        0xB9C2CE
+        th.dim
     };
     let gen = match state.cellular_signal_level {
         4 | 3 => "৫জি",
@@ -4828,33 +5058,34 @@ fn render_status_bar(p: &mut FramePainter, state: &SimState) {
         1 => "৩জি",
         _ => "—",
     };
-    p.draw_text_smooth(tower_x - 2, 7, 7.2, gen, cell_col, false);
-    draw_tower_bars(p, tower_x, 26, state, cell_col);
+    let gw = p.text_width(8.5, gen, false);
+    p.draw_text_smooth((tower_x - 4 - gw).min(gen_x), 11, 8.5, gen, cell_col, false);
+    draw_tower_bars(p, tower_x, 23, state, cell_col, th.border);
 
-    p.fill_rounded_rect(bat_x, 10, 24, 12, 2, 0xFFFFFF);
-    p.draw_rect_outline(bat_x, 10, 24, 12, 0x6B7280);
-    p.fill_rect(bat_x + 24, 13, 2, 6, 0x6B7280);
-    let fill_w = ((state.battery_level as i16 * 18) / 100).max(2).min(18);
+    p.fill_rounded_rect(bat_x, 10, 24, 12, 2, th.card);
+    p.draw_rect_outline(bat_x, 10, 24, 12, th.dim);
+    p.fill_rect(bat_x + 24, 13, 2, 6, th.dim);
+    let fill_w = ((state.battery_level as i16 * 18) / 100).clamp(2, 18);
     let fill_color = if state.battery_level <= 20 {
-        COLOR_RED
+        th.danger
     } else if state.battery_level <= 40 {
-        COLOR_AMBER
+        th.warn
     } else {
-        COLOR_GREEN
+        th.ok
     };
     p.fill_rounded_rect(bat_x + 2, 12, fill_w as u16, 8, 1, fill_color);
     if state.battery_charging {
         let bx = bat_x + 10;
         let by = 13;
-        p.fill_rect(bx + 1, by, 3, 2, COLOR_AMBER);
-        p.fill_rect(bx - 1, by + 2, 5, 2, COLOR_AMBER);
-        p.fill_rect(bx, by + 4, 3, 2, COLOR_AMBER);
+        p.fill_rect(bx + 1, by, 3, 2, th.accent);
+        p.fill_rect(bx - 1, by + 2, 5, 2, th.accent);
+        p.fill_rect(bx, by + 4, 3, 2, th.accent);
     }
     p.register_button(0, 0, (loc_x - 6) as u16, 32, "toggle_island");
     p.register_button(bat_x - 2, 4, 32, 24, "toggle_battery_charge");
 }
 fn render_bottom_nav(p: &mut FramePainter, _current: &Screen) {
-    let th = p.theme();
+    let th = ui::tp(p);
 
     // Modern floating capsule navigation bar matching official OnuronOS design
     let cap_w = 170u16;
@@ -4862,26 +5093,26 @@ fn render_bottom_nav(p: &mut FramePainter, _current: &Screen) {
     let cx = (p.width as i16 - cap_w as i16) / 2;
     let cy = (p.height as i16) - 42;
 
-    p.fill_rounded_rect(cx, cy, cap_w, cap_h, 17, th.surface);
-    p.draw_rect_outline(cx, cy, cap_w, cap_h, th.border);
+    p.fill_rounded_rect(cx, cy, cap_w, cap_h, 17, th.card);
+    ui::rrb(p, cx, cy, cap_w, cap_h, 17, th.border);
 
     // Left: < (Back) - Standard ASCII '<' guarantees no missing glyph [?]
     let bw = p.text_width(16.0, "<", true);
-    p.draw_text_smooth(cx + 24 - bw / 2, cy + 8, 16.0, "<", th.text_high, true);
+    p.draw_text_smooth(cx + 24 - bw / 2, cy + 8, 16.0, "<", th.text, true);
     p.register_button(cx, cy, 54, cap_h, "nav_back");
 
     // Center: ━━━━ (Home gesture pill)
     let pill_w = 46u16;
     let px = cx + (cap_w as i16 - pill_w as i16) / 2;
     let py = cy + 15;
-    p.fill_rounded_rect(px, py, pill_w, 4, 2, th.purple);
+    p.fill_rounded_rect(px, py, pill_w, 4, 2, th.accent);
     p.register_button(px - 10, cy, pill_w + 20, cap_h, "nav_home");
 
     // Right: Vector Recents Icon (two overlapping squares) - zero font glyph dependency!
     let rx = cx + cap_w as i16 - 32;
     let ry = cy + 11;
-    p.draw_rect_outline(rx, ry, 10, 10, th.text_high);
-    p.draw_rect_outline(rx + 3, ry + 3, 10, 10, th.text_high);
+    p.draw_rect_outline(rx, ry, 10, 10, th.text);
+    p.draw_rect_outline(rx + 3, ry + 3, 10, 10, th.text);
     p.register_button(cx + cap_w as i16 - 54, cy, 54, cap_h, "nav_recents");
 }
 
@@ -5036,7 +5267,7 @@ fn render_lockscreen(p: &mut FramePainter, state: &SimState) {
         p.fill_rounded_rect(24, 344, box_w, 46, 12, COLOR_SURFACE);
         p.draw_rect_outline(24, 344, box_w, 46, COLOR_BLUE);
         let masked: String = "*".repeat(state.password_input.chars().count());
-        let show_caret = (state.term_cursor_ticks / 25) % 2 == 0;
+        let show_caret = (state.term_cursor_ticks / 25).is_multiple_of(2);
         if state.password_input.is_empty() {
             p.draw_text_smooth(
                 38,
@@ -5331,6 +5562,7 @@ fn render_app_browser(p: &mut FramePainter, state: &SimState) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_text_with_overlay_caret(
     p: &mut FramePainter,
     x: i16,
@@ -5406,7 +5638,7 @@ fn render_app_notes(p: &mut FramePainter, state: &SimState) {
             );
         }
 
-        let show_caret = (state.term_cursor_ticks / 25) % 2 == 0;
+        let show_caret = (state.term_cursor_ticks / 25).is_multiple_of(2);
 
         p.fill_rect(16, 114, btn_w, 38, COLOR_SURFACE);
         p.draw_rect_outline(
@@ -5867,7 +6099,7 @@ fn render_control_center(p: &mut FramePainter, state: &SimState) {
     }
 
     let slider_y = start_y + 3 * 64 + 6;
-    let bar_max_w = (sw - 24) as u16;
+    let bar_max_w = sw - 24;
 
     // Interactive Drag/Click Brightness Slider Card (no extra +/- buttons)
     p.fill_rounded_rect(16, slider_y, sw, 52, 14, COLOR_SURFACE);
@@ -6051,7 +6283,11 @@ fn render_recents(p: &mut FramePainter, state: &SimState) {
 
 // ─── 8. GNU Nano Text Editor Screen ───────────────────────────────────────────
 fn render_nano_editor(p: &mut FramePainter, state: &SimState) {
-    p.fill_rect(0, 36, p.width as u16, 28, COLOR_NANO_HDR);
+    let th = ui::tp(p);
+    p.fill_rect(0, 0, p.width as u16, p.height as u16, th.bg);
+
+    p.fill_rect(0, 34, p.width as u16, 32, th.card);
+    p.fill_rect(0, 65, p.width as u16, 1, th.border);
     let title = format!(
         "GNU nano 7.2 | ফাইল: {}{}",
         state.nano_filename,
@@ -6061,31 +6297,31 @@ fn render_nano_editor(p: &mut FramePainter, state: &SimState) {
             ""
         }
     );
-    p.draw_text_smooth(12, 42, 13.0, &title, COLOR_TEXT_HIGH, false);
+    p.draw_text_smooth(12, 42, 13.0, &title, th.accent, false);
 
-    let box_y = 66;
+    let box_y = 70;
     let box_h = ((p.height as i16) - 86 - box_y).max(180) as u16;
     let box_w = (p.width - 16) as u16;
     let box_x = 8;
 
-    p.fill_rect(box_x, box_y, box_w, box_h, COLOR_TERM_BG);
-    p.draw_rect_outline(box_x, box_y, box_w, box_h, 0xE8EDF4);
+    ui::rr(p, box_x, box_y, box_w, box_h, 14, th.card);
+    ui::rrb(p, box_x, box_y, box_w, box_h, 14, th.border);
 
     let line_height = 18;
     let max_lines = (box_h as usize / line_height).saturating_sub(1);
 
     for (i, line) in state.nano_lines.iter().enumerate().take(max_lines) {
-        let ly = box_y + 6 + (i as i16 * line_height as i16);
+        let ly = box_y + 8 + (i as i16 * line_height as i16);
         let num_str = format!("{:>2} | ", i + 1);
-        p.draw_text_smooth(box_x + 6, ly, 12.0, &num_str, COLOR_TEXT_DIM, true);
+        p.draw_text_smooth(box_x + 8, ly, 12.0, &num_str, th.dim, true);
 
-        let line_x = box_x + 36;
+        let line_x = box_x + 38;
         if i == state.nano_row {
             let chars: Vec<char> = line.chars().collect();
             let col = state.nano_col.min(chars.len());
             let before: String = chars[..col].iter().collect();
             let after: String = chars[col..].iter().collect();
-            let show_caret = (state.term_cursor_ticks / 25) % 2 == 0;
+            let show_caret = (state.term_cursor_ticks / 25).is_multiple_of(2);
             draw_text_with_overlay_caret(
                 p,
                 line_x,
@@ -6093,61 +6329,71 @@ fn render_nano_editor(p: &mut FramePainter, state: &SimState) {
                 13.0,
                 &before,
                 &after,
-                COLOR_TEXT_HIGH,
+                th.text,
                 true,
                 show_caret,
             );
         } else {
-            p.draw_text_smooth(line_x, ly, 13.0, line, COLOR_TEXT_HIGH, true);
+            p.draw_text_smooth(line_x, ly, 13.0, line, th.text, true);
         }
     }
 
-    let stat_y = box_y + box_h as i16 + 4;
-    p.fill_rect(box_x, stat_y, box_w, 24, COLOR_SURFACE);
+    let stat_y = box_y + box_h as i16 + 6;
+    ui::rr(p, box_x, stat_y, box_w, 26, 8, th.tile);
+    ui::rrb(p, box_x, stat_y, box_w, 26, 8, th.border);
     p.draw_text_smooth(
-        box_x + 8,
-        stat_y + 4,
+        box_x + 10,
+        stat_y + 5,
         12.0,
         &state.nano_status,
-        COLOR_CYAN,
+        th.accent,
         false,
     );
 
-    let act_y = stat_y + 28;
+    let act_y = stat_y + 32;
     let btn_w = ((p.width - 24) / 3) as u16;
-    p.draw_button(
-        8,
-        act_y,
-        btn_w - 4,
-        30,
-        "^O সেভ",
-        COLOR_ACCENT_BG,
-        COLOR_CYAN,
-        "nano_act_save",
-    );
-    p.draw_button(
-        8 + btn_w as i16,
-        act_y,
-        btn_w - 4,
-        30,
-        "↵ লাইন",
-        COLOR_SURFACE,
-        COLOR_TEXT_HIGH,
-        "nano_act_enter",
-    );
-    p.draw_button(
-        8 + (2 * btn_w) as i16,
-        act_y,
-        btn_w - 4,
-        30,
-        "^X প্রস্থান",
-        COLOR_SURFACE_ALT,
-        COLOR_RED,
-        "nano_act_exit",
-    );
+    let nano_btns = [
+        (8i16, "^O সেভ", th.tile, th.ok, "nano_act_save"),
+        (8 + btn_w as i16, "↵ লাইন", th.card, th.text, "nano_act_enter"),
+        (
+            8 + (2 * btn_w) as i16,
+            "^X প্রস্থান",
+            th.tile,
+            th.danger,
+            "nano_act_exit",
+        ),
+    ];
+    for (bx, lbl, bg, fg, id) in nano_btns {
+        let bw = btn_w - 4;
+        ui::rr(p, bx, act_y, bw, 30, 10, bg);
+        ui::rrb(p, bx, act_y, bw, 30, 10, th.border);
+        let tw = p.text_width(12.5, lbl, false);
+        p.draw_text_smooth(bx + ((bw as i16 - tw) / 2).max(2), act_y + 7, 12.5, lbl, fg, false);
+        p.register_button(bx, act_y, bw, 30, id);
+    }
 }
 
 // ─── 9. Terminal Screen ───────────────────────────────────────────────────────
+fn term_line_color(raw: u32, th: &ui::T, is_dark: bool) -> u32 {
+    match raw {
+        COLOR_TEXT_HIGH => th.text,
+        COLOR_TEXT_MED => th.med,
+        COLOR_TEXT_DIM => th.dim,
+        COLOR_BORDER => th.border,
+        COLOR_GREEN => th.ok,
+        COLOR_RED => th.danger,
+        COLOR_AMBER => th.warn,
+        COLOR_CYAN | COLOR_BLUE => {
+            if is_dark {
+                0x67E8F9
+            } else {
+                COLOR_CYAN
+            }
+        }
+        other => other,
+    }
+}
+
 fn wrap_text_lines(p: &FramePainter, text: &str, max_w: i16, size: f32) -> Vec<String> {
     let expanded = text.replace('\t', "    ");
     if expanded.is_empty() {
@@ -6164,10 +6410,10 @@ fn wrap_text_lines(p: &FramePainter, text: &str, max_w: i16, size: f32) -> Vec<S
             let mut cand = cur.clone();
             cand.push(ch);
             if !cur.is_empty() && p.text_width(size, &cand, true) > max_w {
-                // Prefer breaking at the last space if one exists near the end
+                // Prefer breaking at the last space so words like "not found" stay intact.
                 if ch != ' ' {
                     if let Some(last_sp) = cur.rfind(' ') {
-                        if last_sp > cur.len() / 2 {
+                        if last_sp > 0 && p.text_width(size, &cur[last_sp + 1..], true) < max_w {
                             let head = cur[..last_sp].to_string();
                             let tail = cur[last_sp + 1..].to_string();
                             out.push(head);
@@ -6196,57 +6442,69 @@ fn wrap_text_lines(p: &FramePainter, text: &str, max_w: i16, size: f32) -> Vec<S
 }
 
 fn render_app_terminal(p: &mut FramePainter, state: &SimState) {
+    let th = ui::tp(p);
+    let is_dark = p.palette.is_dark();
+    p.fill_rect(0, 0, p.width as u16, p.height as u16, th.bg);
+
     let mode_label = if state.python_mode {
         "Python REPL"
     } else {
         "Onuron bash"
     };
-    p.fill_rect(0, 36, p.width as u16, 36, COLOR_SURFACE);
-    p.fill_rect(0, 71, p.width as u16, 1, COLOR_BORDER);
+    p.fill_rect(0, 33, p.width as u16, 40, th.card);
+    p.fill_rect(0, 72, p.width as u16, 1, th.border);
+
+    // Left Back button ('<') cleanly spaced from title
+    ui::rr(p, 10, 39, 28, 28, 14, th.tile);
+    ui::rrb(p, 10, 39, 28, 28, 14, th.border);
+    ui::icon(p, "chevron_l", 24.0, 53.0, 12.0, th.icon);
+    p.register_button(8, 37, 32, 32, "back");
+
     p.draw_text_smooth(
-        12,
-        42,
+        46,
+        45,
         13.5,
         &format!(">_ অনুরণ টার্মিনাল · {}", mode_label),
-        COLOR_GREEN,
+        th.text,
         false,
     );
-    p.draw_button(
-        (p.width as i16) - 70,
-        38,
-        62,
-        24,
-        if state.python_mode { "bash" } else { "python" },
-        COLOR_SURFACE_ALT,
-        COLOR_AMBER,
-        "term_toggle_python",
-    );
+
+    let py_x = (p.width as i16) - 72;
+    let py_lbl = if state.python_mode { "bash" } else { "python" };
+    ui::rr(p, py_x, 40, 62, 26, 13, th.tile);
+    ui::rrb(p, py_x, 40, 62, 26, 13, th.border);
+    let py_w = p.text_width(12.0, py_lbl, false);
+    p.draw_text_smooth(py_x + (62 - py_w) / 2, 46, 12.0, py_lbl, th.warn, false);
+    p.register_button(py_x, 40, 62, 26, "term_toggle_python");
 
     let chip_w = ((p.width - 48) / 5) as u16;
-    let chip_y = 78;
+    let chip_y = 79;
     let chips = if state.python_mode {
         ["print()", "2**10", "import os", "os.getcwd()", "exit()"]
     } else {
         ["ls -la", "pwd", "uname -a", "free -h", "clear"]
     };
     for (i, &cmd) in chips.iter().enumerate() {
-        p.draw_button(
-            8 + i as i16 * (chip_w as i16 + 4),
-            chip_y,
-            chip_w,
-            24,
+        let cx = 8 + i as i16 * (chip_w as i16 + 4);
+        ui::rr(p, cx, chip_y, chip_w, 24, 8, th.tile);
+        ui::rrb(p, cx, chip_y, chip_w, 24, 8, th.border);
+        let tw = p.text_width(11.5, cmd, false);
+        p.draw_text_smooth(
+            cx + ((chip_w as i16 - tw) / 2).max(2),
+            chip_y + 5,
+            11.5,
             cmd,
-            COLOR_SURFACE_ALT,
-            COLOR_CYAN,
-            &format!("term_chip_{}", cmd),
+            th.accent,
+            false,
         );
+        p.register_button(cx, chip_y, chip_w, 24, &format!("term_chip_{}", cmd));
     }
 
-    let box_y: i16 = 108;
+    let box_y: i16 = 110;
     let box_h = ((p.height as i16) - 52 - 36 - box_y).max(200) as u16;
     let box_w = (p.width - 16) as u16;
     let box_x: i16 = 8;
-    p.fill_rect(box_x, box_y, box_w, box_h, COLOR_TERM_BG);
+    ui::rr(p, box_x, box_y, box_w, box_h, 14, th.card);
 
     let font_sz = 12.0f32;
     let line_height = 17usize;
@@ -6254,14 +6512,15 @@ fn render_app_terminal(p: &mut FramePainter, state: &SimState) {
     let max_text_w = box_w as i16 - 24;
     let mut all_display_lines: Vec<TermLine> = Vec::new();
     for line in state.term_lines.iter() {
+        let resolved_color = term_line_color(line.color, &th, is_dark);
         for chunk in wrap_text_lines(p, &line.text, max_text_w, font_sz) {
             all_display_lines.push(TermLine {
                 text: chunk,
-                color: line.color,
+                color: resolved_color,
             });
         }
     }
-    let show_caret = (state.term_cursor_ticks / 25) % 2 == 0;
+    let show_caret = (state.term_cursor_ticks / 25).is_multiple_of(2);
     let (before_cursor, after_cursor) = state.term_cursor_split();
     let prompt_head = if state.python_mode {
         "py>>> ".to_string()
@@ -6273,11 +6532,7 @@ fn render_app_terminal(p: &mut FramePainter, state: &SimState) {
     for chunk in prompt_chunks.iter() {
         all_display_lines.push(TermLine {
             text: chunk.clone(),
-            color: if state.python_mode {
-                COLOR_AMBER
-            } else {
-                COLOR_TEXT_HIGH
-            },
+            color: if state.python_mode { th.warn } else { th.text },
         });
     }
 
@@ -6288,31 +6543,31 @@ fn render_app_terminal(p: &mut FramePainter, state: &SimState) {
     let start_idx = end_idx.saturating_sub(max_visible_lines);
 
     for (i, line) in all_display_lines[start_idx..end_idx].iter().enumerate() {
-        let ly = box_y + 6 + (i as i16 * line_height as i16);
-        if ly + (line_height as i16) > box_y + (box_h as i16) - 2 {
+        let ly = box_y + 8 + (i as i16 * line_height as i16);
+        if ly + (line_height as i16) > box_y + (box_h as i16) - 4 {
             break;
         }
-        p.draw_text_smooth(box_x + 8, ly, font_sz, &line.text, line.color, true);
+        p.draw_text_smooth(box_x + 10, ly, font_sz, &line.text, line.color, true);
         if start_idx + i == total_lines.saturating_sub(1) && show_caret {
             let last_chunk_w = p.text_width(font_sz, &line.text, true);
             let after_w = p.text_width(font_sz, &after_cursor, true);
-            let cx = (box_x + 8 + (last_chunk_w - after_w).max(0)).min(box_x + box_w as i16 - 10);
-            p.fill_rect(cx, ly + 1, 2, 14, COLOR_BLUE);
+            let cx = (box_x + 10 + (last_chunk_w - after_w).max(0)).min(box_x + box_w as i16 - 10);
+            p.fill_rect(cx, ly + 1, 2, 14, th.accent);
         }
     }
 
-    // Re-mask right margin and redraw box outline so no glyph overhang ever crosses the border
+    // Re-mask right margin and redraw rounded outline so no glyph overhang crosses the border
     p.fill_rect(
         box_x + box_w as i16,
         box_y,
         (p.width as i16 - (box_x + box_w as i16)).max(0) as u16,
         box_h,
-        COLOR_BG,
+        th.bg,
     );
-    p.draw_rect_outline(box_x, box_y, box_w, box_h, 0xE8EDF4);
+    ui::rrb(p, box_x, box_y, box_w, box_h, 14, th.border);
 
     if total_lines > max_visible_lines {
-        let bar_h = box_h.saturating_sub(12);
+        let bar_h = box_h.saturating_sub(16);
         let thumb_h = ((max_visible_lines as f32 / total_lines as f32) * bar_h as f32)
             .clamp(16.0, bar_h as f32) as u16;
         let scroll_ratio = if max_scroll > 0 {
@@ -6320,8 +6575,8 @@ fn render_app_terminal(p: &mut FramePainter, state: &SimState) {
         } else {
             1.0
         };
-        let thumb_y = box_y + 6 + (scroll_ratio * (bar_h - thumb_h) as f32) as i16;
-        p.fill_rect(box_x + box_w as i16 - 5, thumb_y, 3, thumb_h, COLOR_CYAN);
+        let thumb_y = box_y + 8 + (scroll_ratio * (bar_h - thumb_h) as f32) as i16;
+        p.fill_rounded_rect(box_x + box_w as i16 - 6, thumb_y, 3, thumb_h, 1, th.accent);
     }
 }
 
@@ -6895,7 +7150,7 @@ fn render_app_phone(p: &mut FramePainter, state: &SimState) {
         );
         p.fill_rounded_rect(dx + 16, dy + 94, dw - 32, 38, 10, 0xF8FAFC);
         p.draw_rect_outline(dx + 16, dy + 94, dw - 32, 38, COLOR_BLUE);
-        let show_caret = (state.term_cursor_ticks / 25) % 2 == 0;
+        let show_caret = (state.term_cursor_ticks / 25).is_multiple_of(2);
         if state.phone_contact_name_input.is_empty() {
             p.draw_text_smooth(
                 dx + 26,
@@ -6945,7 +7200,7 @@ fn render_app_phone(p: &mut FramePainter, state: &SimState) {
             false,
         );
         let tags = ["ব্যক্তিগত", "অফিস", "VIP ★"];
-        let tag_w = ((dw - 44) / 3) as u16;
+        let tag_w = (dw - 44) / 3;
         for (ti, t_lbl) in tags.iter().enumerate() {
             let tx = dx + 16 + (ti as i16) * (tag_w as i16 + 6);
             let active = state.phone_contact_tag == ti;
@@ -6967,7 +7222,7 @@ fn render_app_phone(p: &mut FramePainter, state: &SimState) {
         }
 
         // Cancel & Save Buttons
-        let btn_w = ((dw - 42) / 2) as u16;
+        let btn_w = (dw - 42) / 2;
         p.draw_button(
             dx + 16,
             dy + 252,
@@ -6992,22 +7247,23 @@ fn render_app_phone(p: &mut FramePainter, state: &SimState) {
 }
 
 fn render_in_call(p: &mut FramePainter, state: &SimState) {
-    p.fill_rect(0, 0, p.width as u16, p.height as u16, COLOR_BG);
+    let th = ui::tp(p);
+    p.fill_rect(0, 0, p.width as u16, p.height as u16, th.bg);
 
     let cx = p.width as i16 / 2;
 
     // Glowing caller avatar circle
-    p.fill_rounded_rect(cx - 36, 68, 72, 72, 36, COLOR_SURFACE_ALT);
-    p.draw_rect_outline(cx - 36, 68, 72, 72, COLOR_CYAN);
+    p.fill_rounded_rect(cx - 36, 68, 72, 72, 36, th.tile);
+    ui::rrb(p, cx - 36, 68, 72, 72, 36, th.accent);
 
     // Profile handset icon in center
-    p.fill_rounded_rect(cx - 14, 92, 28, 24, 6, COLOR_CYAN);
-    p.fill_rounded_rect(cx - 8, 80, 16, 16, 8, COLOR_CYAN);
+    p.fill_rounded_rect(cx - 14, 92, 28, 24, 6, th.accent);
+    p.fill_rounded_rect(cx - 8, 80, 16, 16, 8, th.accent);
 
     // Status: VoLTE HD Voice Call
     let call_status = "ভয়েস কল চলছে (VoLTE HD)";
     let csw = p.text_width(13.0, call_status, false);
-    p.draw_text_smooth(cx - csw / 2, 156, 13.0, call_status, COLOR_GREEN, false);
+    p.draw_text_smooth(cx - csw / 2, 156, 13.0, call_status, th.ok, false);
 
     // Dialed Number
     let num = if state.dial_number.is_empty() {
@@ -7016,7 +7272,7 @@ fn render_in_call(p: &mut FramePainter, state: &SimState) {
         &state.dial_number
     };
     let nw = p.text_width(20.0, num, true);
-    p.draw_text_smooth(cx - nw / 2, 180, 20.0, num, COLOR_TEXT_HIGH, true);
+    p.draw_text_smooth(cx - nw / 2, 180, 20.0, num, th.text, true);
 
     // Call duration timer (calculated from call_duration_ticks: 60 ticks/sec)
     let total_secs = state.call_duration_ticks / 60;
@@ -7025,7 +7281,7 @@ fn render_in_call(p: &mut FramePainter, state: &SimState) {
     let time_fmt = format!("{:02}:{:02}", mins, secs);
     let bengali_time = to_bengali_digits(&time_fmt);
     let btw = p.text_width(16.0, &bengali_time, false);
-    p.draw_text_smooth(cx - btw / 2, 212, 16.0, &bengali_time, COLOR_CYAN, false);
+    p.draw_text_smooth(cx - btw / 2, 212, 16.0, &bengali_time, th.accent, false);
 
     // Animated Soundwave Audio Bars
     let wave_y = 248i16;
@@ -7042,11 +7298,11 @@ fn render_in_call(p: &mut FramePainter, state: &SimState) {
         let bar_h = (amp as i16).clamp(4, 36);
         let by = wave_y + 18 - bar_h / 2;
         let col = if state.call_is_muted {
-            COLOR_TEXT_DIM
+            th.dim
         } else if i % 2 == 0 {
-            COLOR_CYAN
+            th.accent
         } else {
-            COLOR_GREEN
+            th.ok
         };
         p.fill_rounded_rect(bx, by, 6, bar_h as u16, 3, col);
     }
@@ -7062,18 +7318,14 @@ fn render_in_call(p: &mut FramePainter, state: &SimState) {
     let ctw = p.text_width(11.0, codec_text, false);
     let card_x = cx - (ctw / 2 + 10);
     let card_w = (ctw + 20) as u16;
-    p.fill_rounded_rect(card_x, 304, card_w, 28, 8, COLOR_SURFACE);
-    p.draw_rect_outline(card_x, 304, card_w, 28, COLOR_BORDER);
+    p.fill_rounded_rect(card_x, 304, card_w, 28, 10, th.card);
+    ui::rrb(p, card_x, 304, card_w, 28, 10, th.border);
     p.draw_text_smooth(
         card_x + 10,
         310,
         11.0,
         codec_text,
-        if state.call_is_muted {
-            COLOR_AMBER
-        } else {
-            COLOR_TEXT_MED
-        },
+        if state.call_is_muted { th.warn } else { th.med },
         false,
     );
 
@@ -7084,9 +7336,9 @@ fn render_in_call(p: &mut FramePainter, state: &SimState) {
     // Button 1: Mute
     let b1_x = cx - 95;
     let (mute_bg, mute_fg, mute_lbl) = if state.call_is_muted {
-        (COLOR_AMBER, COLOR_BG, "আনমিউট")
+        (th.warn, th.on_accent, "আনমিউট")
     } else {
-        (COLOR_SURFACE, COLOR_TEXT_HIGH, "মিউট")
+        (th.card, th.text, "মিউট")
     };
     p.fill_rounded_rect(
         b1_x - (btn_r as i16) / 2,
@@ -7096,7 +7348,15 @@ fn render_in_call(p: &mut FramePainter, state: &SimState) {
         (btn_r / 2) as i16,
         mute_bg,
     );
-    p.draw_rect_outline(b1_x - (btn_r as i16) / 2, btn_y, btn_r, btn_r, COLOR_BORDER);
+    ui::rrb(
+        p,
+        b1_x - (btn_r as i16) / 2,
+        btn_y,
+        btn_r,
+        btn_r,
+        (btn_r / 2) as i16,
+        th.border,
+    );
     let mlw = p.text_width(12.0, mute_lbl, false);
     p.draw_text_smooth(b1_x - mlw / 2, btn_y + 21, 12.0, mute_lbl, mute_fg, false);
     p.register_button(
@@ -7115,18 +7375,19 @@ fn render_in_call(p: &mut FramePainter, state: &SimState) {
         btn_r,
         btn_r,
         (btn_r / 2) as i16,
-        COLOR_SURFACE,
+        th.card,
     );
-    p.draw_rect_outline(b2_x - (btn_r as i16) / 2, btn_y, btn_r, btn_r, COLOR_BORDER);
+    ui::rrb(
+        p,
+        b2_x - (btn_r as i16) / 2,
+        btn_y,
+        btn_r,
+        btn_r,
+        (btn_r / 2) as i16,
+        th.border,
+    );
     let klw = p.text_width(12.0, "কীপ্যাড", false);
-    p.draw_text_smooth(
-        b2_x - klw / 2,
-        btn_y + 21,
-        12.0,
-        "কীপ্যাড",
-        COLOR_TEXT_HIGH,
-        false,
-    );
+    p.draw_text_smooth(b2_x - klw / 2, btn_y + 21, 12.0, "কীপ্যাড", th.text, false);
     p.register_button(
         b2_x - (btn_r as i16) / 2,
         btn_y,
@@ -7138,9 +7399,9 @@ fn render_in_call(p: &mut FramePainter, state: &SimState) {
     // Button 3: Speaker
     let b3_x = cx + 95;
     let (spk_bg, spk_fg, spk_lbl) = if state.call_is_speaker {
-        (COLOR_CYAN, COLOR_BG, "ইয়ারপিস")
+        (th.accent, th.on_accent, "ইয়ারপিস")
     } else {
-        (COLOR_SURFACE, COLOR_TEXT_HIGH, "স্পিকার")
+        (th.card, th.text, "স্পিকার")
     };
     p.fill_rounded_rect(
         b3_x - (btn_r as i16) / 2,
@@ -7150,7 +7411,15 @@ fn render_in_call(p: &mut FramePainter, state: &SimState) {
         (btn_r / 2) as i16,
         spk_bg,
     );
-    p.draw_rect_outline(b3_x - (btn_r as i16) / 2, btn_y, btn_r, btn_r, COLOR_BORDER);
+    ui::rrb(
+        p,
+        b3_x - (btn_r as i16) / 2,
+        btn_y,
+        btn_r,
+        btn_r,
+        (btn_r / 2) as i16,
+        th.border,
+    );
     let slw = p.text_width(12.0, spk_lbl, false);
     p.draw_text_smooth(b3_x - slw / 2, btn_y + 21, 12.0, spk_lbl, spk_fg, false);
     p.register_button(
@@ -7171,7 +7440,7 @@ fn render_in_call(p: &mut FramePainter, state: &SimState) {
         hangup_size,
         hangup_size,
         (hangup_size / 2) as i16,
-        COLOR_RED,
+        th.danger,
     );
     // Draw phone handset down icon
     p.fill_rounded_rect(cx - 12, hangup_y + 26, 24, 10, 3, 0xFFFFFF);
@@ -7183,7 +7452,7 @@ fn render_in_call(p: &mut FramePainter, state: &SimState) {
         hangup_y + hangup_size as i16 + 10,
         13.0,
         "কল শেষ",
-        COLOR_RED,
+        th.danger,
         false,
     );
     p.register_button(hx, hangup_y, hangup_size, hangup_size, "call_hangup");
@@ -7249,7 +7518,7 @@ fn render_app_messages(p: &mut FramePainter, state: &SimState) {
             );
         }
 
-        let cursor_char = if (state.term_cursor_ticks / 25) % 2 == 0 {
+        let cursor_char = if (state.term_cursor_ticks / 25).is_multiple_of(2) {
             "|"
         } else {
             " "
@@ -8005,7 +8274,7 @@ fn render_app_android(p: &mut FramePainter, state: &SimState) {
             0xE1E5EC
         },
     );
-    let cursor = if state.android_search_focused && (state.term_cursor_ticks / 25) % 2 == 0 {
+    let cursor = if state.android_search_focused && (state.term_cursor_ticks / 25).is_multiple_of(2) {
         "|"
     } else {
         ""
@@ -8245,8 +8514,8 @@ fn save_bmp(path: &Path, buf: &[u32], w: usize, h: usize) {
             bmp.push(((px >> 8) & 0xFF) as u8);
             bmp.push(((px >> 16) & 0xFF) as u8);
         }
-        for _ in (w * 3)..row_stride {
-            bmp.push(0);
+        if row_stride > w * 3 {
+            bmp.resize(bmp.len() + row_stride - w * 3, 0);
         }
     }
     let _ = fs::write(path, bmp);
@@ -8293,7 +8562,7 @@ fn export_ui(
         ("music", Screen::AppMusic),
         ("browser", Screen::AppBrowser),
         ("camera", Screen::AppCamera),
-        ("music", Screen::AppMusic),
+        ("services", Screen::AppServices),
         ("app_drawer", Screen::AppDrawer),
         ("terminal", Screen::AppTerminal),
         ("memories", Screen::AppMemories),
@@ -8321,7 +8590,7 @@ fn export_ui(
                     fonts,
                     pal,
                 );
-                paint_screen(&mut painter, &state);
+                paint_screen(&mut painter, state);
             }
             save_bmp(
                 &out_dir.join(format!("{}-{}.bmp", name, pal.name())),
@@ -8337,48 +8606,49 @@ fn export_ui(
 /// Paints one complete frame of the OnuronOS shell (screen + system chrome).
 /// Shared by the interactive loop and the headless screenshot exporter so the
 /// exported art is exactly what the simulator shows.
-fn paint_screen(mut painter: &mut FramePainter, state: &SimState) {
+fn paint_screen(painter: &mut FramePainter, state: &SimState) {
     painter.high_contrast = state.high_contrast;
     painter.text_scale = state.text_scale();
     match &state.screen {
-        Screen::Lockscreen => screens::render_lockscreen(&mut painter, &state),
-        Screen::Home => screens::render_home(&mut painter, &state),
-        Screen::AppPhone => apps::render_app_phone(&mut painter, &state),
-        Screen::AppMessages => apps::render_app_messages(&mut painter, &state),
-        Screen::AppFiles => apps::render_app_files(&mut painter, &state),
-        Screen::AppSettings => screens::render_app_settings(&mut painter, &state),
-        Screen::AppNilPkg => apps::render_app_nilpkg(&mut painter, &state),
-        Screen::AppSoftBus => apps::render_app_softbus(&mut painter, &state),
-        Screen::AppAndroid => apps::render_app_android(&mut painter, &state),
-        Screen::AppTerminal => render_app_terminal(&mut painter, &state),
-        Screen::AppNotes => apps::render_app_notes(&mut painter, &state),
-        Screen::AppCalculator => apps::render_app_calculator(&mut painter, &state),
-        Screen::AppBrowser => apps::render_app_browser(&mut painter, &state),
-        Screen::AppMemories => memories::render(&mut painter, &state),
-        Screen::AppCamera => apps::render_app_camera(&mut painter, &state),
-        Screen::AppMusic => apps::render_app_music(&mut painter, &state),
-        Screen::AppDrawer => screens::render_app_drawer(&mut painter, &state),
-        Screen::ControlCenter => screens::render_control_center(&mut painter, &state),
-        Screen::NanoEditor => render_nano_editor(&mut painter, &state),
-        Screen::InCall => render_in_call(&mut painter, &state),
-        Screen::Recents => screens::render_recents(&mut painter, &state),
-        Screen::SettingsWifi => screens::render_settings_wifi(&mut painter, &state),
-        Screen::SettingsBluetooth => screens::render_settings_bluetooth(&mut painter, &state),
-        Screen::SettingsDisplay => screens::render_settings_display(&mut painter, &state),
-        Screen::SettingsSound => screens::render_settings_sound(&mut painter, &state),
-        Screen::SettingsSecurity => screens::render_settings_security(&mut painter, &state),
-        Screen::SettingsBattery => screens::render_settings_battery(&mut painter, &state),
-        Screen::SettingsStorage => screens::render_settings_storage(&mut painter, &state),
-        Screen::SettingsLanguage => screens::render_settings_language(&mut painter, &state),
+        Screen::Lockscreen => screens::render_lockscreen(painter, state),
+        Screen::Home => screens::render_home(painter, state),
+        Screen::AppPhone => apps::render_app_phone(painter, state),
+        Screen::AppMessages => apps::render_app_messages(painter, state),
+        Screen::AppFiles => apps::render_app_files(painter, state),
+        Screen::AppSettings => screens::render_app_settings(painter, state),
+        Screen::AppNilPkg => apps::render_app_nilpkg(painter, state),
+        Screen::AppSoftBus => apps::render_app_softbus(painter, state),
+        Screen::AppAndroid => apps::render_app_android(painter, state),
+        Screen::AppTerminal => render_app_terminal(painter, state),
+        Screen::AppNotes => apps::render_app_notes(painter, state),
+        Screen::AppCalculator => apps::render_app_calculator(painter, state),
+        Screen::AppBrowser => apps::render_app_browser(painter, state),
+        Screen::AppMemories => memories::render(painter, state),
+        Screen::AppCamera => apps::render_app_camera(painter, state),
+        Screen::AppMusic => apps::render_app_music(painter, state),
+        Screen::AppDrawer => screens::render_app_drawer(painter, state),
+        Screen::AppServices => apps::render_app_services(painter, state),
+        Screen::ControlCenter => screens::render_control_center(painter, state),
+        Screen::NanoEditor => render_nano_editor(painter, state),
+        Screen::InCall => render_in_call(painter, state),
+        Screen::Recents => screens::render_recents(painter, state),
+        Screen::SettingsWifi => screens::render_settings_wifi(painter, state),
+        Screen::SettingsBluetooth => screens::render_settings_bluetooth(painter, state),
+        Screen::SettingsDisplay => screens::render_settings_display(painter, state),
+        Screen::SettingsSound => screens::render_settings_sound(painter, state),
+        Screen::SettingsSecurity => screens::render_settings_security(painter, state),
+        Screen::SettingsBattery => screens::render_settings_battery(painter, state),
+        Screen::SettingsStorage => screens::render_settings_storage(painter, state),
+        Screen::SettingsLanguage => screens::render_settings_language(painter, state),
         Screen::SettingsAccessibility => {
-            screens::render_settings_accessibility(&mut painter, &state)
+            screens::render_settings_accessibility(painter, state)
         }
-        Screen::SettingsVpn => screens::render_settings_vpn(&mut painter, &state),
-        Screen::SettingsBackup => screens::render_settings_backup(&mut painter, &state),
-        Screen::SettingsUpdate => screens::render_settings_update(&mut painter, &state),
-        Screen::SettingsAbout => screens::render_settings_about(&mut painter, &state),
-        Screen::PowerMenu => screens::render_power_menu(&mut painter, &state),
-        Screen::Oobe(step) => screens::render_oobe(&mut painter, &state, *step),
+        Screen::SettingsVpn => screens::render_settings_vpn(painter, state),
+        Screen::SettingsBackup => screens::render_settings_backup(painter, state),
+        Screen::SettingsUpdate => screens::render_settings_update(painter, state),
+        Screen::SettingsAbout => screens::render_settings_about(painter, state),
+        Screen::PowerMenu => screens::render_power_menu(painter, state),
+        Screen::Oobe(step) => screens::render_oobe(painter, state, *step),
     }
 
     // Chrome. Terminal and Memories keep their original status bar and
@@ -8389,12 +8659,12 @@ fn paint_screen(mut painter: &mut FramePainter, state: &SimState) {
         Screen::AppTerminal | Screen::AppMemories | Screen::NanoEditor | Screen::InCall
     );
     if legacy_chrome {
-        render_status_bar(&mut painter, &state);
+        render_status_bar(painter, state);
         if state.screen != Screen::NanoEditor {
-            render_bottom_nav(&mut painter, &state.screen);
+            render_bottom_nav(painter, &state.screen);
         }
     } else {
-        ui::status_bar(&mut painter, &state);
+        ui::status_bar(painter, state);
     }
 
     // Gesture navigation capsule (hidden on lock/OOBE/legacy screens).
@@ -8410,6 +8680,8 @@ fn paint_screen(mut painter: &mut FramePainter, state: &SimState) {
         8,
         "gesture:home",
     );
+
+    state.particles.render(painter);
 
     if state.toast_ticks > 0 && !state.toast_msg.is_empty() {
         let th = get_theme(state.palette());
@@ -8669,7 +8941,7 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
     } else if id == "recents_scroll_up" {
         state.recents_scroll_offset = state.recents_scroll_offset.saturating_sub(1);
     } else if id == "recents_scroll_down" {
-        let max_sc = recent_max_scroll(&state);
+        let max_sc = recent_max_scroll(state);
         state.recents_scroll_offset = (state.recents_scroll_offset + 1).min(max_sc);
     } else if id == "recents_clear_all" {
         state.recent_apps.clear();
@@ -8679,7 +8951,7 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
         if let Ok(idx) = id.trim_start_matches("recent_close_").parse::<usize>() {
             if idx < state.recent_apps.len() {
                 state.recent_apps.remove(idx);
-                let max_sc = recent_max_scroll(&state);
+                let max_sc = recent_max_scroll(state);
                 state.recents_scroll_offset =
                     state.recents_scroll_offset.min(max_sc);
             }
@@ -8849,8 +9121,8 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
             "ফটো অ্যালবাম ও ক্লাউড ব্যাকআপ",
             COLOR_PINK,
         );
-    } else if id.starts_with("mem_open_") {
-        if let Ok(idx) = id[9..].parse::<usize>() {
+    } else if let Some(rest) = id.strip_prefix("mem_open_") {
+        if let Ok(idx) = rest.parse::<usize>() {
             if idx < memories::MEMORIES_COUNT {
                 state.mem_idx = idx;
                 state.mem_view = 1;
@@ -8859,8 +9131,8 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
                 state.mem_from = memories::card_rect(idx);
             }
         }
-    } else if id.starts_with("mem_thumb_") {
-        if let Ok(t) = id[10..].parse::<usize>() {
+    } else if let Some(rest) = id.strip_prefix("mem_thumb_") {
+        if let Ok(t) = rest.parse::<usize>() {
             if t < 4 {
                 let idx = (state.mem_idx + t) % memories::MEMORIES_COUNT;
                 state.mem_idx = idx;
@@ -8886,14 +9158,14 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
             (state.mem_rail_offset + 1) % memories::MEMORIES_COUNT;
     } else if id == "mem_share" {
         state.mem_toast = 110;
-    } else if id.starts_with("mem_tab_") {
-        if let Ok(t) = id[8..].parse::<usize>() {
+    } else if let Some(rest) = id.strip_prefix("mem_tab_") {
+        if let Ok(t) = rest.parse::<usize>() {
             if t < 3 {
                 state.mem_tab = t;
             }
         }
-    } else if id.starts_with("mem_filter_") {
-        if let Ok(f) = id[11..].parse::<usize>() {
+    } else if let Some(rest) = id.strip_prefix("mem_filter_") {
+        if let Ok(f) = rest.parse::<usize>() {
             if f < 4 {
                 state.mem_filter = f;
             }
@@ -9678,7 +9950,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut buffer: Vec<u32> = vec![COLOR_BG; SCREEN_WIDTH * SCREEN_HEIGHT];
 
     let mut window = Window::new(
-        "OnuronOS 1.7 — Mobile Simulator",
+        "OnuronOS 2.0 — নীল-শাঁখা · HarmonyUX",
         SCREEN_WIDTH,
         SCREEN_HEIGHT,
         WindowOptions {
@@ -9825,8 +10097,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     bmp.push(((px >> 8) & 0xFF) as u8);
                     bmp.push(((px >> 16) & 0xFF) as u8);
                 }
-                for _ in (w * 3)..row_stride {
-                    bmp.push(0);
+                if row_stride > w * 3 {
+                    bmp.resize(bmp.len() + (row_stride - w * 3) as usize, 0);
                 }
             }
             let _ = fs::write(path, bmp);
@@ -10085,13 +10357,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("UI dumps written to {}", out_dir.display());
         return Ok(());
     }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LiveDragKind {
+        None,
+        ControlPullDown,
+        ControlPullUp,
+        DrawerPullUp,
+        DrawerPullDown,
+    }
+
     let mut was_mouse_down = false;
     let mut volume_synced = state.volume_level;
     let mut drag_start: Option<(f32, f32)> = None;
     let mut last_drag_y: Option<f32> = None;
-    // A recents card pressed on mouse-down, opened on mouse-up if it was a
-    // tap; a drag scrolls the rail instead.
-    let mut pending_recents_tap: Option<String> = None;
+    // Taps on draggable/scrollable surfaces are deferred to mouse-up so
+    // swipe/scroll drags win cleanly without accidental clicks.
+    let mut pending_tap: Option<(String, i16)> = None;
+    let mut active_slider_drag = false;
+
+    let mut last_painted_screen = state.screen.clone();
+    let mut prev_display_raw: Vec<u32> = Vec::new();
+    let mut active_transition: Option<ScreenTransition> = None;
+    let mut composited_buf: Vec<u32> = vec![COLOR_BG; SCREEN_WIDTH * SCREEN_HEIGHT];
+    let mut control_return_screen: Screen = Screen::Home;
+    let mut control_backdrop_raw: Vec<u32> = Vec::new();
+    let mut overlay_preview_buf: Vec<u32> = vec![COLOR_BG; SCREEN_WIDTH * SCREEN_HEIGHT];
+    let mut overlay_preview_screen: Option<Screen> = None;
+    let mut suppress_next_auto_transition = false;
+    let mut live_drag_kind = LiveDragKind::None;
+    let mut live_drag_progress: f32 = 0.0;
 
     println!(
         "[OK] Simulator running at {}x{} with Onuron OS & Alap Engine.",
@@ -10130,7 +10424,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 state.screen = Screen::Lockscreen;
             }
             if !ctrl && window.is_key_pressed(Key::Escape, KeyRepeat::No) {
-                apps::handle_action(&mut state, "gesture:back");
+                if state.screen == Screen::AppBrowser && state.browser_is_editing_url {
+                    state.browser_is_editing_url = false;
+                } else {
+                    apps::handle_action(&mut state, "gesture:back");
+                }
             }
             if window.is_key_pressed(Key::Backspace, KeyRepeat::No)
                 && matches!(state.screen, Screen::Lockscreen)
@@ -10241,6 +10539,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if state.notes_editing {
                             state.note_insert_char(ch);
                         } else if state.search_focused && ch != '\n' && ch != '\r' {
+                            if ch == ' ' {
+                                state.apply_ime_commit();
+                            }
                             state.search_query.push(ch);
                         }
                     }
@@ -10248,11 +10549,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if state.sms_composing {
                             state.sms_insert_char(ch);
                         } else if state.search_focused && ch != '\n' && ch != '\r' {
+                            if ch == ' ' {
+                                state.apply_ime_commit();
+                            }
                             state.search_query.push(ch);
                         }
                     }
                     Screen::AppNilPkg => {
                         if state.search_focused && ch != '\n' && ch != '\r' {
+                            if ch == ' ' {
+                                state.apply_ime_commit();
+                            }
                             state.search_query.push(ch);
                         }
                     }
@@ -10266,7 +10573,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             || ch == '%'
                             || ch == '('
                             || ch == ')'
-                            || (ch >= '০' && ch <= '৯')
+                            || ('০'..='৯').contains(&ch)
                         {
                             let digit_str = match ch {
                                 '*' => "×".to_string(),
@@ -10282,7 +10589,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 state.password_input.push(ch);
                                 state.lock_error = false;
                             }
-                        } else if (ch.is_ascii_digit() || (ch >= '০' && ch <= '৯'))
+                        } else if (ch.is_ascii_digit() || ('০'..='৯').contains(&ch))
                             && state.pin_input.len() < 4
                         {
                             let digit_char = match ch {
@@ -10319,19 +10626,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             || ch == '*'
                             || ch == '#'
                             || ch == '+'
-                            || (ch >= '০' && ch <= '৯')
+                            || ('০'..='৯').contains(&ch)
                         {
                             state.dial_number.push(ch);
                             state.phone_toast.clear();
                         }
                     }
-                    Screen::AppAndroid => {
+                    Screen::AppAndroid
                         if state.android_running_app.is_none()
                             && state.android_search_focused
-                            && ch != '\n'
-                        {
-                            state.android_search_query.push(ch);
+                            && ch != '\n' =>
+                    {
+                        if ch == ' ' {
+                            state.apply_ime_commit();
                         }
+                        state.android_search_query.push(ch);
                     }
                     _ => {}
                 }
@@ -10355,12 +10664,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Screen::AppBrowser => match key {
                     Key::Enter => {
                         let query = state.browser_url_input.clone();
-                        state.browser_fetch_live(&query);
-                        if state.browser_active_tab < state.browser_tabs.len() {
-                            state.browser_tabs[state.browser_active_tab].url =
-                                state.browser_url.clone();
+                        if !query.trim().is_empty() {
+                            state.browser_fetch_live(&query);
+                            state.browser_is_editing_url = false;
+                            state.browser_page_open = true;
+                            if state.browser_active_tab < state.browser_tabs.len() {
+                                state.browser_tabs[state.browser_active_tab].url =
+                                    state.browser_url.clone();
+                            }
+                            wv.navigate_main(&state.browser_url);
+                        } else {
+                            state.browser_is_editing_url = false;
                         }
-                        wv.navigate_main(&state.browser_url);
                     }
                     Key::Backspace => {
                         state.browser_url_backspace();
@@ -10403,10 +10718,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Key::Up => {
                         state.nano_row = state.nano_row.saturating_sub(1);
                     }
-                    Key::Down => {
-                        if state.nano_row + 1 < state.nano_lines.len() {
-                            state.nano_row += 1;
-                        }
+                    Key::Down if state.nano_row + 1 < state.nano_lines.len() => {
+                        state.nano_row += 1;
                     }
                     _ => {}
                 },
@@ -10476,10 +10789,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 state.note_backspace();
                             }
                             Key::Tab => {
+                                state.apply_ime_commit();
                                 state.notes_editing_title = !state.notes_editing_title;
                             }
                             Key::Enter => {
                                 if state.notes_editing_title {
+                                    state.apply_ime_commit();
                                     state.notes_editing_title = false;
                                 } else {
                                     state.note_insert_char('\n');
@@ -10502,6 +10817,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 state.search_query.pop();
                             }
                             Key::Enter | Key::Escape => {
+                                state.apply_ime_commit();
                                 state.search_focused = false;
                             }
                             _ => {}
@@ -10515,7 +10831,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 state.sms_backspace();
                             }
                             Key::Tab => {
+                                state.apply_ime_commit();
                                 state.sms_focus_to = !state.sms_focus_to;
+                            }
+                            Key::Enter => {
+                                state.apply_ime_commit();
                             }
                             _ => {}
                         }
@@ -10525,6 +10845,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 state.search_query.pop();
                             }
                             Key::Enter | Key::Escape => {
+                                state.apply_ime_commit();
                                 state.search_focused = false;
                             }
                             _ => {}
@@ -10588,6 +10909,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     Key::Enter => {
+                        state.apply_ime_commit();
                         state.android_search_focused = false;
                         state.search_and_add_android_app();
                     }
@@ -10600,6 +10922,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     Key::Enter | Key::Escape => {
+                        state.apply_ime_commit();
                         state.search_focused = false;
                     }
                     _ => {}
@@ -10622,11 +10945,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             state.phone_scroll_offset = state.phone_scroll_offset.saturating_sub(1);
                         }
                     }
-                    Key::Down => {
-                        if state.phone_tab == 2 && !state.phone_saving_contact {
-                            let max_sc = state.phone_contacts.len().saturating_sub(8);
-                            state.phone_scroll_offset = (state.phone_scroll_offset + 1).min(max_sc);
-                        }
+                    Key::Down if state.phone_tab == 2 && !state.phone_saving_contact => {
+                        let max_sc = state.phone_contacts.len().saturating_sub(8);
+                        state.phone_scroll_offset = (state.phone_scroll_offset + 1).min(max_sc);
                     }
                     _ => {}
                 },
@@ -10681,9 +11002,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             state.mem_toast -= 1;
         }
 
-        // Recents entry reveal: rises/grows the cards in with a staggered
-        // ease-out (see `tick_recents_anim`).
+        // Recents entry reveal + rail spring physics
         state.tick_recents_anim();
+        state.tick_particles();
+
+        // Scrollable list inertia momentum (decays *= 0.86 per frame when released)
+        let mouse_down = window.get_mouse_down(MouseButton::Left);
+        let is_scrollable = matches!(
+            state.screen,
+            Screen::AppSettings
+                | Screen::AppFiles
+                | Screen::AppNotes
+                | Screen::AppNilPkg
+                | Screen::AppAndroid
+                | Screen::AppSoftBus
+                | Screen::AppMessages
+        );
+        if !mouse_down {
+            if is_scrollable && state.scroll_vel_y.abs() > 0.25 {
+                let next = (state.scroll_y as f32 + state.scroll_vel_y).clamp(0.0, 4000.0);
+                state.scroll_y = next.round() as i16;
+                if next <= 0.0 || next >= 4000.0 {
+                    state.scroll_vel_y = 0.0;
+                } else {
+                    state.scroll_vel_y *= 0.86;
+                }
+            } else {
+                state.scroll_vel_y = 0.0;
+            }
+        }
+
+        // Capture previous frame whenever state.screen changes to drive smooth
+        // 14-frame quintic-out transitions.
+        if state.screen != last_painted_screen {
+            state.scroll_vel_y = 0.0;
+            if state.screen == Screen::ControlCenter && last_painted_screen != Screen::ControlCenter
+            {
+                control_return_screen = last_painted_screen.clone();
+                if !prev_display_raw.is_empty() {
+                    control_backdrop_raw = prev_display_raw.clone();
+                }
+            }
+            if suppress_next_auto_transition {
+                suppress_next_auto_transition = false;
+            } else if !prev_display_raw.is_empty() {
+                let kind = TransitionKind::classify(&last_painted_screen, &state.screen);
+                active_transition =
+                    Some(ScreenTransition::new(kind, prev_display_raw.clone(), 0.0));
+            }
+            last_painted_screen = state.screen.clone();
+        }
 
         // 4. Render Frame to Buffer (Deep Space Obsidian Navy Backdrop)
         let th_bg = get_theme(state.palette()).bg;
@@ -10701,28 +11069,155 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let buttons = painter.buttons.clone();
 
-        // 5. Process Mouse Touch Interactions
-        let mouse_down = window.get_mouse_down(MouseButton::Left);
+        // 5. Process Mouse Touch Interactions (mapped from present_w x present_h to logical 390x796)
+        let logical_mouse = window
+            .get_mouse_pos(MouseMode::Pass)
+            .map(|(mx, my)| present_to_logical(mx, my, present_w, present_h));
+
+        if mouse_down && !was_mouse_down {
+            if let Some((mx, my)) = logical_mouse {
+                drag_start = Some((mx, my));
+                last_drag_y = Some(my);
+                pending_tap = None;
+                active_slider_drag = false;
+                live_drag_kind = LiveDragKind::None;
+                live_drag_progress = 0.0;
+                state.scroll_vel_y = 0.0;
+                let px = mx as i16;
+                let py = my as i16;
+
+                if apps::drag_slider(&mut state, px, py) {
+                    active_slider_drag = true;
+                } else {
+                    if state.screen == Screen::Recents {
+                        state.recents_drag_dx = 0.0;
+                        state.recents_drag_dy = 0.0;
+                        state.recents_drag_idx = None;
+                    }
+                    let defer_tap = state.screen == Screen::Recents
+                        || is_scrollable
+                        || matches!(
+                            state.screen,
+                            Screen::Home | Screen::AppDrawer | Screen::ControlCenter
+                        )
+                        || (my < 48.0
+                            && !matches!(state.screen, Screen::Lockscreen | Screen::Oobe(_)))
+                        || (my >= (SCREEN_HEIGHT as f32 - 32.0)
+                            && !matches!(state.screen, Screen::Lockscreen | Screen::Oobe(_)));
+
+                    if let Some(btn) = buttons.iter().find(|b| b.contains(px, py)) {
+                        let id = &btn.id;
+                        if state.screen == Screen::Recents {
+                            if let Some(app_id) = id.strip_prefix("rec:") {
+                                state.recents_drag_idx = state
+                                    .recent_apps
+                                    .iter()
+                                    .position(|(aid, _, _, _)| aid == app_id);
+                            }
+                            pending_tap = Some((id.clone(), px));
+                        } else if defer_tap {
+                            pending_tap = Some((id.clone(), px));
+                        } else {
+                            // One dispatcher serves the live window and the
+                            // headless selftest walkthrough alike (see `shell_tap`).
+                            let handled = shell_tap(&mut state, id, px, &mut wv);
+                            if handled && std::env::var("ONURON_TRACE").is_ok() {
+                                println!(
+                                    "[trace] click {} -> {} page_open={} url={}",
+                                    id,
+                                    screen_tag(&state.screen),
+                                    state.browser_page_open,
+                                    state.browser_url
+                                );
+                            }
+                        }
+                    }
+                    if state.screen == Screen::Recents
+                        && state.recents_drag_idx.is_none()
+                        && (90.0..=560.0).contains(&my)
+                        && !state.recent_apps.is_empty()
+                    {
+                        let rel = (mx - 60.0 + state.recents_rail_x) / 286.0;
+                        let idx = rel.floor() as isize;
+                        if idx >= 0 && (idx as usize) < state.recent_apps.len() {
+                            let card_local_x =
+                                (mx - 60.0 + state.recents_rail_x) - idx as f32 * 286.0;
+                            if (0.0..=268.0).contains(&card_local_x) {
+                                state.recents_drag_idx = Some(idx as usize);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if mouse_down {
-            if let Some((mx, my)) = window.get_mouse_pos(MouseMode::Pass) {
-                // Continuous slider drags on the redesigned settings screens.
-                let consumed_slider = apps::drag_slider(&mut state, mx as i16, my as i16);
-                if !consumed_slider {
-                    let scrollable = matches!(
+            if let Some((mx, my)) = logical_mouse {
+                if active_slider_drag {
+                    let _ = apps::drag_slider(&mut state, mx as i16, my as i16);
+                } else if let Some((sx, sy)) = drag_start {
+                    let dx = mx - sx;
+                    let dy = my - sy;
+                    if state.screen == Screen::Recents {
+                        if dy < -12.0
+                            && dy.abs() > dx.abs()
+                            && state.recents_drag_idx.is_some()
+                            && state.recents_drag_dx.abs() < 24.0
+                        {
+                            state.recents_drag_dy = dy;
+                            state.recents_drag_dx = 0.0;
+                        } else {
+                            state.recents_drag_dy = 0.0;
+                            let max_rail = recent_max_scroll(&state) as f32 * 286.0;
+                            let raw_rail = state.recents_rail_x - dx;
+                            let clamped_dx = if raw_rail < 0.0 {
+                                state.recents_rail_x - raw_rail * 0.35
+                            } else if raw_rail > max_rail {
+                                state.recents_rail_x - (max_rail + (raw_rail - max_rail) * 0.35)
+                            } else {
+                                dx
+                            };
+                            state.recents_drag_dx = clamped_dx;
+                        }
+                    } else if !matches!(
                         state.screen,
-                        Screen::AppSettings
-                            | Screen::AppFiles
-                            | Screen::AppNotes
-                            | Screen::AppNilPkg
-                            | Screen::AppAndroid
-                            | Screen::AppSoftBus
-                            | Screen::AppMessages
-                    );
-                    if scrollable {
+                        Screen::Lockscreen | Screen::Oobe(_) | Screen::ControlCenter
+                    ) && sy < 48.0
+                        && dy > 8.0
+                        && dy.abs() > dx.abs()
+                    {
+                        live_drag_kind = LiveDragKind::ControlPullDown;
+                        live_drag_progress = (dy / 360.0).clamp(0.0, 1.0);
+                    } else if state.screen == Screen::ControlCenter
+                        && dy < -10.0
+                        && dy.abs() > dx.abs()
+                    {
+                        live_drag_kind = LiveDragKind::ControlPullUp;
+                        live_drag_progress = ((-dy) / 360.0).clamp(0.0, 1.0);
+                    } else if state.screen == Screen::Home
+                        && sy >= 48.0
+                        && sy < (SCREEN_HEIGHT as f32 - 32.0)
+                        && dy < -12.0
+                        && dy.abs() > dx.abs()
+                    {
+                        live_drag_kind = LiveDragKind::DrawerPullUp;
+                        live_drag_progress = ((-dy) / 320.0).clamp(0.0, 1.0);
+                    } else if state.screen == Screen::AppDrawer
+                        && sy >= 48.0
+                        && sy < (SCREEN_HEIGHT as f32 - 32.0)
+                        && dy > 12.0
+                        && dy.abs() > dx.abs()
+                    {
+                        live_drag_kind = LiveDragKind::DrawerPullDown;
+                        live_drag_progress = (dy / 320.0).clamp(0.0, 1.0);
+                    } else if is_scrollable {
                         if let Some(ly) = last_drag_y {
-                            let dy = (my - ly).round() as i16;
-                            if dy != 0 {
-                                state.scroll_y = (state.scroll_y - dy).clamp(0, 4000);
+                            let step_dy = my - ly;
+                            if step_dy.abs() > 0.01 {
+                                state.scroll_y =
+                                    (state.scroll_y as f32 - step_dy).round().clamp(0.0, 4000.0)
+                                        as i16;
+                                state.scroll_vel_y = state.scroll_vel_y * 0.35 + (-step_dy) * 0.65;
                             }
                         }
                     }
@@ -10759,116 +11254,264 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        if mouse_down && !was_mouse_down {
-            if let Some((mx, my)) = window.get_mouse_pos(MouseMode::Pass) {
-                drag_start = Some((mx, my));
-                pending_recents_tap = None;
-                let px = mx as i16;
-                let py = my as i16;
 
-                if let Some(btn) = buttons.iter().find(|b| b.contains(px, py)) {
-                    let id = &btn.id;
-
-                    if state.screen == Screen::Recents && id.starts_with("rec:") {
-                        // Defer to mouse-up so the drag gesture can win.
-                        pending_recents_tap = Some(id.clone());
-                    } else {
-                        // One dispatcher serves the live window and the
-                        // headless selftest walkthrough alike (see `shell_tap`).
-                        let handled = shell_tap(&mut state, id, px, &mut wv);
-                        if handled && std::env::var("ONURON_TRACE").is_ok() {
-                            println!(
-                                "[trace] click {} -> {} page_open={} url={}",
-                                id,
-                                screen_tag(&state.screen),
-                                state.browser_page_open,
-                                state.browser_url
-                            );
-                        }
-                    }
-                }
-            }
-        }
         if !mouse_down && was_mouse_down {
             last_drag_y = None;
-            if let Some((mx, my)) = window.get_mouse_pos(MouseMode::Pass) {
+            active_slider_drag = false;
+            if let Some((mx, my)) = logical_mouse {
                 if let Some((sx, sy)) = drag_start.take() {
                     let dx = mx - sx;
                     let dy = my - sy;
-                    if let Some(id) = pending_recents_tap.take() {
-                        // Tap (pointer stayed put) opens the card; anything
-                        // larger is a rail drag and opens nothing.
-                        if dx.abs() < 30.0 && dy.abs() < 30.0 {
-                            apps::handle_action(&mut state, &id);
-                        } else {
-                            let max_sc = recent_max_scroll(&state);
-                            if dx < -25.0 {
-                                state.recents_scroll_offset =
-                                    (state.recents_scroll_offset + 1).min(max_sc);
-                            } else if dx > 25.0 {
-                                state.recents_scroll_offset =
-                                    state.recents_scroll_offset.saturating_sub(1);
-                            } else if dy < -20.0 {
-                                state.recents_scroll_offset =
-                                    (state.recents_scroll_offset + 1).min(max_sc);
-                            } else if dy > 20.0 {
-                                state.recents_scroll_offset =
-                                    state.recents_scroll_offset.saturating_sub(1);
+                    let pending = pending_tap.take();
+                    let was_live_drag = live_drag_kind;
+                    let drag_prog = live_drag_progress;
+                    live_drag_kind = LiveDragKind::None;
+                    live_drag_progress = 0.0;
+
+                    match was_live_drag {
+                        LiveDragKind::ControlPullDown => {
+                            if dy > 75.0 {
+                                control_return_screen = state.screen.clone();
+                                control_backdrop_raw = buffer.clone();
+                                suppress_next_auto_transition = true;
+                                state.screen = Screen::ControlCenter;
+                                active_transition = Some(ScreenTransition::new(
+                                    TransitionKind::ControlOpen,
+                                    buffer.clone(),
+                                    drag_prog,
+                                ));
+                            } else if overlay_preview_buf.len() == SCREEN_WIDTH * SCREEN_HEIGHT {
+                                active_transition = Some(ScreenTransition::new(
+                                    TransitionKind::ControlClose,
+                                    overlay_preview_buf.clone(),
+                                    1.0 - drag_prog,
+                                ));
                             }
                         }
-                    } else if state.screen == Screen::ControlCenter && dy < -40.0 {
-                        state.screen = Screen::Home;
-                    } else if !matches!(state.screen, Screen::Lockscreen | Screen::Oobe(_))
-                        && sy < 44.0
-                        && dy > 44.0
-                    {
-                        state.screen = Screen::ControlCenter;
-                    } else if state.screen == Screen::Home {
-                        if dx < -25.0 {
-                            state.home_page = 1; // Swiped Left -> Page 2
-                        } else if dx > 25.0 {
-                            state.home_page = 0; // Swiped Right -> Page 1
-                        } else if dy < -44.0 {
-                            state.home_page = 1; // Swiped Up -> App Drawer
-                        } else if dy > 44.0 && state.home_page == 1 {
-                            state.home_page = 0; // Swiped Down on Drawer -> Home Widgets
-                        }
-                    } else if state.screen == Screen::AppMemories {
-                        if dx < -20.0 {
-                            if state.mem_view == 1 {
-                                state.mem_idx = (state.mem_idx + 1) % memories::MEMORIES_COUNT;
+                        LiveDragKind::ControlPullUp => {
+                            if dy < -65.0 {
+                                let dest = if matches!(
+                                    control_return_screen,
+                                    Screen::ControlCenter | Screen::Lockscreen | Screen::Oobe(_)
+                                ) {
+                                    Screen::Home
+                                } else {
+                                    control_return_screen.clone()
+                                };
+                                suppress_next_auto_transition = true;
+                                state.screen = dest;
+                                state.scroll_y = 0;
+                                active_transition = Some(ScreenTransition::new(
+                                    TransitionKind::ControlClose,
+                                    buffer.clone(),
+                                    drag_prog,
+                                ));
                             } else {
-                                state.mem_rail_offset =
-                                    (state.mem_rail_offset + 1) % memories::MEMORIES_COUNT;
-                            }
-                        } else if dx > 20.0 {
-                            if state.mem_view == 1 {
-                                state.mem_idx = (state.mem_idx + memories::MEMORIES_COUNT - 1)
-                                    % memories::MEMORIES_COUNT;
-                            } else {
-                                state.mem_rail_offset =
-                                    (state.mem_rail_offset + memories::MEMORIES_COUNT - 1)
-                                        % memories::MEMORIES_COUNT;
+                                let bg = if control_backdrop_raw.len()
+                                    == SCREEN_WIDTH * SCREEN_HEIGHT
+                                {
+                                    control_backdrop_raw.clone()
+                                } else {
+                                    overlay_preview_buf.clone()
+                                };
+                                if bg.len() == SCREEN_WIDTH * SCREEN_HEIGHT {
+                                    active_transition = Some(ScreenTransition::new(
+                                        TransitionKind::ControlOpen,
+                                        bg,
+                                        1.0 - drag_prog,
+                                    ));
+                                }
                             }
                         }
-                    } else if state.screen == Screen::Recents {
-                        let max_sc = recent_max_scroll(&state);
-                        if dy < -20.0 || dx < -25.0 {
-                            state.recents_scroll_offset =
-                                (state.recents_scroll_offset + 1).min(max_sc);
-                        } else if dy > 20.0 || dx > 25.0 {
-                            state.recents_scroll_offset =
-                                state.recents_scroll_offset.saturating_sub(1);
+                        LiveDragKind::DrawerPullUp => {
+                            if dy < -55.0 {
+                                suppress_next_auto_transition = true;
+                                state.screen = Screen::AppDrawer;
+                                state.scroll_y = 0;
+                                active_transition = Some(ScreenTransition::new(
+                                    TransitionKind::DrawerOpen,
+                                    buffer.clone(),
+                                    drag_prog,
+                                ));
+                            } else if overlay_preview_buf.len() == SCREEN_WIDTH * SCREEN_HEIGHT {
+                                active_transition = Some(ScreenTransition::new(
+                                    TransitionKind::DrawerClose,
+                                    overlay_preview_buf.clone(),
+                                    1.0 - drag_prog,
+                                ));
+                            }
                         }
-                    } else if state.screen == Screen::AppPhone
-                        && state.phone_tab == 2
-                        && !state.phone_saving_contact
-                    {
-                        let max_sc = state.phone_contacts.len().saturating_sub(8);
-                        if dy < -20.0 {
-                            state.phone_scroll_offset = (state.phone_scroll_offset + 1).min(max_sc);
-                        } else if dy > 20.0 {
-                            state.phone_scroll_offset = state.phone_scroll_offset.saturating_sub(1);
+                        LiveDragKind::DrawerPullDown => {
+                            if dy > 55.0 {
+                                suppress_next_auto_transition = true;
+                                state.screen = Screen::Home;
+                                state.scroll_y = 0;
+                                active_transition = Some(ScreenTransition::new(
+                                    TransitionKind::DrawerClose,
+                                    buffer.clone(),
+                                    drag_prog,
+                                ));
+                            } else if overlay_preview_buf.len() == SCREEN_WIDTH * SCREEN_HEIGHT {
+                                active_transition = Some(ScreenTransition::new(
+                                    TransitionKind::DrawerOpen,
+                                    overlay_preview_buf.clone(),
+                                    1.0 - drag_prog,
+                                ));
+                            }
+                        }
+                        LiveDragKind::None => {
+                            // Bottom gesture-bar swipe-up & horizontal bottom-pill quick switch
+                            if !matches!(state.screen, Screen::Lockscreen | Screen::Oobe(_))
+                                && sy >= (SCREEN_HEIGHT as f32 - 28.0)
+                                && dy < -28.0
+                                && dy.abs() > dx.abs()
+                            {
+                                if dy < -85.0 {
+                                    state.screen = Screen::Recents;
+                                } else {
+                                    state.screen = Screen::Home;
+                                    state.scroll_y = 0;
+                                    state.search_focused = false;
+                                }
+                            } else if !matches!(state.screen, Screen::Lockscreen | Screen::Oobe(_))
+                                && sy >= (SCREEN_HEIGHT as f32 - 32.0)
+                                && dx.abs() > 35.0
+                                && dx.abs() >= dy.abs()
+                            {
+                                let step = if dx < 0.0 { 1 } else { -1 };
+                                if quick_switch_recent(&mut state, step) {
+                                    suppress_next_auto_transition = true;
+                                    let kind = if step > 0 {
+                                        TransitionKind::PushSlide
+                                    } else {
+                                        TransitionKind::PopSlide
+                                    };
+                                    active_transition = Some(ScreenTransition::new(
+                                        kind,
+                                        buffer.clone(),
+                                        0.0,
+                                    ));
+                                }
+                            } else if state.screen == Screen::Recents {
+                                if state.recents_drag_dy < -65.0
+                                    || (dy < -65.0
+                                        && dy.abs() > dx.abs()
+                                        && state.recents_drag_idx.is_some())
+                                {
+                                    let target_idx = state.recents_drag_idx.or_else(|| {
+                                        if state.recent_apps.is_empty() {
+                                            None
+                                        } else {
+                                            Some(
+                                                state
+                                                    .recents_scroll_offset
+                                                    .min(state.recent_apps.len() - 1),
+                                            )
+                                        }
+                                    });
+                                    if let Some(idx) = target_idx {
+                                        if idx < state.recent_apps.len() {
+                                            let rail_x =
+                                                state.recents_rail_x - state.recents_drag_dx;
+                                            let card_x = (60.0 - rail_x + idx as f32 * 286.0)
+                                                .round()
+                                                as i16;
+                                            let card_y =
+                                                (90.0 + state.recents_drag_dy).round() as i16;
+                                            state.emit_dissolve(card_x, card_y, 268, 470);
+                                            state.recent_apps.remove(idx);
+                                            let max_sc = recent_max_scroll(&state);
+                                            state.recents_scroll_offset =
+                                                state.recents_scroll_offset.min(max_sc);
+                                        }
+                                    }
+                                } else if dx.abs() < 14.0 && dy.abs() < 14.0 {
+                                    if let Some((id, px)) = pending {
+                                        let _ = shell_tap(&mut state, &id, px, &mut wv);
+                                    }
+                                } else {
+                                    let max_sc = recent_max_scroll(&state);
+                                    let effective_x =
+                                        (state.recents_rail_x - state.recents_drag_dx).max(0.0);
+                                    let mut target_idx = (effective_x / 286.0).round() as usize;
+                                    if dx < -35.0 && target_idx <= state.recents_scroll_offset {
+                                        target_idx = (state.recents_scroll_offset + 1).min(max_sc);
+                                    } else if dx > 35.0 && target_idx >= state.recents_scroll_offset
+                                    {
+                                        target_idx = state.recents_scroll_offset.saturating_sub(1);
+                                    }
+                                    state.recents_scroll_offset = target_idx.min(max_sc);
+                                    state.recents_rail_x -= state.recents_drag_dx;
+                                }
+                                state.recents_drag_dx = 0.0;
+                                state.recents_drag_dy = 0.0;
+                                state.recents_drag_idx = None;
+                            } else if dx.abs() < 14.0 && dy.abs() < 14.0 {
+                                if let Some((id, px)) = pending {
+                                    let handled = shell_tap(&mut state, &id, px, &mut wv);
+                                    if handled && std::env::var("ONURON_TRACE").is_ok() {
+                                        println!(
+                                            "[trace] click {} -> {} page_open={} url={}",
+                                            id,
+                                            screen_tag(&state.screen),
+                                            state.browser_page_open,
+                                            state.browser_url
+                                        );
+                                    }
+                                }
+                            } else if state.screen == Screen::ControlCenter && dy < -40.0 {
+                                state.screen = Screen::Home;
+                            } else if !matches!(state.screen, Screen::Lockscreen | Screen::Oobe(_))
+                                && sy < 48.0
+                                && dy > 44.0
+                            {
+                                state.screen = Screen::ControlCenter;
+                            } else if state.screen == Screen::Home {
+                                if dx < -25.0 {
+                                    state.home_page = 1; // Swiped Left -> Page 2
+                                } else if dx > 25.0 {
+                                    state.home_page = 0; // Swiped Right -> Page 1
+                                } else if dy < -44.0 {
+                                    state.screen = Screen::AppDrawer;
+                                    state.scroll_y = 0;
+                                }
+                            } else if state.screen == Screen::AppDrawer && dy > 44.0 {
+                                state.screen = Screen::Home;
+                                state.scroll_y = 0;
+                            } else if state.screen == Screen::AppMemories {
+                                if dx < -20.0 {
+                                    if state.mem_view == 1 {
+                                        state.mem_idx =
+                                            (state.mem_idx + 1) % memories::MEMORIES_COUNT;
+                                    } else {
+                                        state.mem_rail_offset =
+                                            (state.mem_rail_offset + 1) % memories::MEMORIES_COUNT;
+                                    }
+                                } else if dx > 20.0 {
+                                    if state.mem_view == 1 {
+                                        state.mem_idx = (state.mem_idx + memories::MEMORIES_COUNT
+                                            - 1)
+                                            % memories::MEMORIES_COUNT;
+                                    } else {
+                                        state.mem_rail_offset = (state.mem_rail_offset
+                                            + memories::MEMORIES_COUNT
+                                            - 1)
+                                            % memories::MEMORIES_COUNT;
+                                    }
+                                }
+                            } else if state.screen == Screen::AppPhone
+                                && state.phone_tab == 2
+                                && !state.phone_saving_contact
+                            {
+                                let max_sc = state.phone_contacts.len().saturating_sub(8);
+                                if dy < -20.0 {
+                                    state.phone_scroll_offset =
+                                        (state.phone_scroll_offset + 1).min(max_sc);
+                                } else if dy > 20.0 {
+                                    state.phone_scroll_offset =
+                                        state.phone_scroll_offset.saturating_sub(1);
+                                }
+                            }
                         }
                     }
                 }
@@ -10890,11 +11533,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 SCREEN_HEIGHT as i32
             };
-            let scale_x = cw as f32 / SCREEN_WIDTH as f32;
-            let scale_y = ch as f32 / SCREEN_HEIGHT as f32;
+            let ui_overlay_active =
+                active_transition.is_some() || live_drag_kind != LiveDragKind::None;
 
             // 1. Browser sandbox visibility & bounds
-            if std::env::var("ONURON_TRACE").is_ok() && state.term_cursor_ticks % 60 == 0 {
+            if std::env::var("ONURON_TRACE").is_ok() && state.term_cursor_ticks.is_multiple_of(60) {
                 println!(
                     "[trace] frame screen={} page_open={} nav_pending={}",
                     screen_tag(&state.screen),
@@ -10903,9 +11546,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             if let Some(ref mut b) = wv.browser {
-                // The start page is drawn by the shell; the native WebView only
-                // appears once a page is actually opened.
-                let show_browser = state.screen == Screen::AppBrowser && state.browser_page_open;
+                // The start page, transitions, live drags, and URL-bar editing
+                // are drawn by the shell; hide the native WebView HWND so it
+                // never floats over transitions, Control Center, Recents, or URL editing.
+                let show_browser = state.screen == Screen::AppBrowser
+                    && state.browser_page_open
+                    && !state.browser_is_editing_url
+                    && !ui_overlay_active;
                 if show_browser {
                     let (vx, vy, vw, vh) = (
                         8,
@@ -10913,21 +11560,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         (SCREEN_WIDTH as i32) - 16,
                         (SCREEN_HEIGHT as i32) - 152 - 96,
                     );
-                    let rx = (vx as f32 * scale_x).round() as i32;
-                    let ry = (vy as f32 * scale_y).round() as i32;
-                    let rw = ((vw as f32 * scale_x).round() as i32)
-                        .min(cw - rx - 2)
-                        .max(100);
-                    let rh = ((vh as f32 * scale_y).round() as i32)
-                        .min(ch - ry - 2)
-                        .max(100);
-                    let _ = nilbrowser::chromium::set_bounds(b, rx, ry, rw, rh);
+                    let (rx, ry, rw, rh) = logical_rect_to_present(vx, vy, vw, vh, cw, ch);
+                    let _ = nilbrowser::chromium::set_bounds(b, rx, ry, rw.max(100), rh.max(100));
                 }
                 let _ = nilbrowser::chromium::set_visible(b, show_browser);
             }
 
             // 2. Per-app isolated Android sandboxes visibility & bounds
-            let active_android_pkg = if state.screen == Screen::AppAndroid {
+            let active_android_pkg = if state.screen == Screen::AppAndroid && !ui_overlay_active {
                 state
                     .android_running_app
                     .and_then(|idx| state.android_store_apps.get(idx).map(|a| a.pkg_id.clone()))
@@ -10949,10 +11589,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if let Ok(sb) = nilbrowser::chromium::create_isolated_webview(
                             parent_hwnd,
                             &sandbox_dir,
-                            4,
-                            82,
-                            (SCREEN_WIDTH as i32) - 8,
-                            (SCREEN_HEIGHT as i32) - 82 - 54,
+                            8,
+                            152,
+                            (SCREEN_WIDTH as i32) - 16,
+                            (SCREEN_HEIGHT as i32) - 152 - 96,
                             &app.runtime_url,
                         ) {
                             wv.sandboxes.insert(app.pkg_id.clone(), sb);
@@ -10961,25 +11601,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             for (pkg_id, sb) in wv.sandboxes.iter_mut() {
-                let is_active = active_android_pkg.as_deref() == Some(pkg_id.as_str());
+                let is_active =
+                    !ui_overlay_active && active_android_pkg.as_deref() == Some(pkg_id.as_str());
                 if is_active {
                     let (vx, vy, vw, vh) = (
-                        4,
-                        82,
-                        (SCREEN_WIDTH as i32) - 8,
-                        (SCREEN_HEIGHT as i32) - 82 - 54,
+                        8,
+                        152,
+                        (SCREEN_WIDTH as i32) - 16,
+                        (SCREEN_HEIGHT as i32) - 152 - 96,
                     );
-                    let rx = (vx as f32 * scale_x).round() as i32;
-                    let ry = (vy as f32 * scale_y).round() as i32;
-                    let rw = ((vw as f32 * scale_x).round() as i32)
-                        .min(cw - rx - 2)
-                        .max(100);
-                    let rh = ((vh as f32 * scale_y).round() as i32)
-                        .min(ch - ry - 2)
-                        .max(100);
-                    let _ = nilbrowser::chromium::set_bounds(sb, rx, ry, rw, rh);
+                    let (rx, ry, rw, rh) = logical_rect_to_present(vx, vy, vw, vh, cw, ch);
+                    let _ = nilbrowser::chromium::set_bounds(sb, rx, ry, rw.max(100), rh.max(100));
                 }
-                if state.term_cursor_ticks % 30 == 0
+                if state.term_cursor_ticks.is_multiple_of(30)
                     && (pkg_id.contains("youtube") || pkg_id.contains("spotify"))
                 {
                     if let Some(doc_title) = nilbrowser::chromium::get_document_title(sb) {
@@ -11011,13 +11645,123 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        apply_theme_and_brightness(&mut buffer, state.dark_mode, state.brightness_level);
+        // 6. Composite active screen transition or live finger-follow drag
+        if state.screen != last_painted_screen {
+            if prev_display_raw.len() == SCREEN_WIDTH * SCREEN_HEIGHT {
+                composited_buf.copy_from_slice(&prev_display_raw);
+            } else {
+                composited_buf.copy_from_slice(&buffer);
+            }
+        } else if live_drag_kind != LiveDragKind::None {
+            let target_overlay = match live_drag_kind {
+                LiveDragKind::ControlPullDown => Screen::ControlCenter,
+                LiveDragKind::ControlPullUp => {
+                    if matches!(
+                        control_return_screen,
+                        Screen::ControlCenter | Screen::Lockscreen | Screen::Oobe(_)
+                    ) {
+                        Screen::Home
+                    } else {
+                        control_return_screen.clone()
+                    }
+                }
+                LiveDragKind::DrawerPullUp => Screen::AppDrawer,
+                LiveDragKind::DrawerPullDown => Screen::Home,
+                LiveDragKind::None => unreachable!(),
+            };
+            let use_cached_backdrop = live_drag_kind == LiveDragKind::ControlPullUp
+                && control_backdrop_raw.len() == SCREEN_WIDTH * SCREEN_HEIGHT;
+            if !use_cached_backdrop && overlay_preview_screen.as_ref() != Some(&target_overlay) {
+                let saved_scroll = state.scroll_y;
+                let saved_screen = state.screen.clone();
+                state.screen = target_overlay.clone();
+                state.scroll_y = 0;
+                overlay_preview_buf.fill(get_theme(state.palette()).bg);
+                {
+                    let mut op = FramePainter::new(
+                        &mut overlay_preview_buf,
+                        SCREEN_WIDTH,
+                        SCREEN_HEIGHT,
+                        &fonts,
+                        state.palette(),
+                    );
+                    paint_screen(&mut op, &state);
+                }
+                state.screen = saved_screen;
+                state.scroll_y = saved_scroll;
+                overlay_preview_screen = Some(target_overlay);
+            }
+            match live_drag_kind {
+                LiveDragKind::ControlPullDown => composite_transition(
+                    TransitionKind::ControlOpen,
+                    &buffer,
+                    &overlay_preview_buf,
+                    &mut composited_buf,
+                    live_drag_progress,
+                ),
+                LiveDragKind::ControlPullUp => {
+                    let bg = if use_cached_backdrop {
+                        &control_backdrop_raw
+                    } else {
+                        &overlay_preview_buf
+                    };
+                    composite_transition(
+                        TransitionKind::ControlClose,
+                        &buffer,
+                        bg,
+                        &mut composited_buf,
+                        live_drag_progress,
+                    );
+                }
+                LiveDragKind::DrawerPullUp => composite_transition(
+                    TransitionKind::DrawerOpen,
+                    &buffer,
+                    &overlay_preview_buf,
+                    &mut composited_buf,
+                    live_drag_progress,
+                ),
+                LiveDragKind::DrawerPullDown => composite_transition(
+                    TransitionKind::DrawerClose,
+                    &buffer,
+                    &overlay_preview_buf,
+                    &mut composited_buf,
+                    live_drag_progress,
+                ),
+                LiveDragKind::None => {}
+            }
+        } else {
+            overlay_preview_screen = None;
+            if let Some(ref mut tr) = active_transition {
+                if let Some(t) = tr.advance_and_progress() {
+                    composite_transition(
+                        tr.kind,
+                        &tr.prev_frame,
+                        &buffer,
+                        &mut composited_buf,
+                        t,
+                    );
+                } else {
+                    composited_buf.copy_from_slice(&buffer);
+                    active_transition = None;
+                }
+            } else {
+                composited_buf.copy_from_slice(&buffer);
+            }
+        }
+
+        if prev_display_raw.len() != composited_buf.len() {
+            prev_display_raw = composited_buf.clone();
+        } else {
+            prev_display_raw.copy_from_slice(&composited_buf);
+        }
+
+        apply_theme_and_brightness(&mut composited_buf, state.dark_mode, state.brightness_level);
 
         if present_w == SCREEN_WIDTH && present_h == SCREEN_HEIGHT {
-            window.update_with_buffer(&buffer, SCREEN_WIDTH, SCREEN_HEIGHT)?;
+            window.update_with_buffer(&composited_buf, SCREEN_WIDTH, SCREEN_HEIGHT)?;
         } else {
             let scaled = rescale_to(
-                &buffer,
+                &composited_buf,
                 SCREEN_WIDTH,
                 SCREEN_HEIGHT,
                 present_w,
@@ -11059,8 +11803,10 @@ fn run_selftest() -> i32 {
         .join("Documents")
         .join("notes.json");
     let prefs_path = storage.join("etc").join("prefs.json");
+    let sms_path = storage.join("var").join("sms_threads.json");
     let notes_before = fs::read(&notes_path).ok();
     let prefs_before = fs::read(&prefs_path).ok();
+    let sms_before = fs::read(&sms_path).ok();
 
     let mut st = SimState::new();
     st.load_prefs();
@@ -11337,6 +12083,49 @@ fn run_selftest() -> i32 {
         reveal_reset && st.recents_anim == 1.0 && frames > 0 && frames < 100,
     );
 
+    // HarmonyOS-style particle dispersion on delete/dismiss actions.
+    st.particles.clear();
+    if st.notifications.is_empty() {
+        st.notifications.push(Notif {
+            app: "বার্তা".into(),
+            title: "পার্টিকেল পরীক্ষা".into(),
+            time: "এখন".into(),
+            icon: "chat".into(),
+        });
+    }
+    apps_mod_handle(&mut st, "notif:dismiss:0");
+    let notif_spawned = !st.particles.is_empty();
+    for _ in 0..40 {
+        st.tick_particles();
+    }
+    let notif_cleared = st.particles.is_empty();
+
+    st.record_recent_app("dissolve_test", "পরীক্ষা", "test", 0x123456);
+    apps_mod_handle(&mut st, "rec_close:dissolve_test");
+    let rec_spawned = !st.particles.is_empty();
+    for _ in 0..40 {
+        st.tick_particles();
+    }
+    let rec_cleared = st.particles.is_empty();
+
+    let note_target = st.notes.first().map(|n| n.id).unwrap_or(1);
+    apps_mod_handle(&mut st, &format!("note:del:{}", note_target));
+    let note_spawned = !st.particles.is_empty() && !st.notes.iter().any(|n| n.id == note_target);
+    for _ in 0..40 {
+        st.tick_particles();
+    }
+    let note_cleared = st.particles.is_empty();
+
+    check(
+        "particle dispersion spawns on notif:dismiss:0, rec_close, note:del and clears",
+        notif_spawned
+            && notif_cleared
+            && rec_spawned
+            && rec_cleared
+            && note_spawned
+            && note_cleared,
+    );
+
     // Preference round-trip
     st.brightness_level = 42;
     st.ring_vol = 33;
@@ -11407,6 +12196,7 @@ fn run_selftest() -> i32 {
             Screen::AppBrowser,
             Screen::AppCamera,
             Screen::AppMusic,
+            Screen::AppServices,
             Screen::AppMemories,
             Screen::NanoEditor,
         ];
@@ -11448,8 +12238,6 @@ fn run_selftest() -> i32 {
     // ─── Live flows through the real dispatcher ───────────────────────
     {
         let mut wv = WebViewCtx::headless();
-        let sms_path = st.storage_root.join("var").join("sms_threads.json");
-        let sms_before = fs::read(&sms_path).ok();
         // The dialer contact-save flow really persists; capture the store so
         // repeat runs (and the user's simulated data) stay untouched.
         let contacts_path = st.storage_root.join("var").join("contacts.json");
@@ -11523,15 +12311,31 @@ fn run_selftest() -> i32 {
                 });
         check("dialer contact save flow", dlg_up && contact_saved);
 
+        // HarmonyOS-style Indian & Global Services Hub + Super Device flow
+        apps_mod_handle(&mut fl, "app:services");
+        let on_services = fl.screen == Screen::AppServices;
+        fl.service_psp_registered = false;
+        apps_mod_handle(&mut fl, "svc:upi_dispatch");
+        let upi_no_psp = fl.service_intent_status.contains("কোনো PSP");
+        apps_mod_handle(&mut fl, "svc:toggle_psp");
+        apps_mod_handle(&mut fl, "svc:upi_dispatch");
+        let upi_routed = fl.service_intent_status.contains("রাউটেড");
+        apps_mod_handle(&mut fl, "svc:navic_probe");
+        let navic_ok = fl.navic_fix_summary.contains("NavIC")
+            && fl.navic_fix_summary.contains("[SIMULATED]");
+        apps_mod_handle(&mut fl, "svc:emergency_112");
+        let erss_ok = fl.screen == Screen::AppPhone && fl.dial_number == "112";
+        apps_mod_handle(&mut fl, "softbus:quick0");
+        let handoff_ok = !fl.softbus_handoff_status.is_empty();
+        fl.locale_code = "bn-IN".into();
+        apps_mod_handle(&mut fl, "opt:lang");
+        let locale_ok = fl.locale_code == "hi-IN";
+        check(
+            "Services Hub (UPI intent, NavIC NMEA, 112 ERSS, SoftBus handoff, Hindi locale)",
+            on_services && upi_no_psp && upi_routed && navic_ok && erss_ok && handoff_ok && locale_ok,
+        );
+
         // Restore the stores the flow checks touched.
-        match sms_before {
-            Some(b) => {
-                let _ = fs::write(&sms_path, b);
-            }
-            None => {
-                let _ = fs::remove_file(&sms_path);
-            }
-        }
         match contacts_before {
             Some(b) => {
                 let _ = fs::write(&contacts_path, b);
@@ -11543,6 +12347,14 @@ fn run_selftest() -> i32 {
     }
 
     // Restore user data touched by the test
+    match sms_before {
+        Some(b) => {
+            let _ = fs::write(&sms_path, b);
+        }
+        None => {
+            let _ = fs::remove_file(&sms_path);
+        }
+    }
     match notes_before {
         Some(b) => {
             let _ = fs::write(&notes_path, b);
@@ -11607,6 +12419,7 @@ fn screen_tag(s: &Screen) -> &'static str {
         Screen::AppCamera => "camera",
         Screen::AppMusic => "music",
         Screen::AppDrawer => "drawer",
+        Screen::AppServices => "services",
         Screen::Oobe(_) => "oobe",
     }
 }
@@ -11631,6 +12444,435 @@ fn digit_index(d: char) -> usize {
         '0' => 10,
         _ => 99,
     }
+}
+
+/// Reverses the exact aspect-ratio letterbox of `rescale_to` so mouse
+/// coordinates in `present_w x present_h` map back to logical `390x796` space.
+fn present_to_logical(mx: f32, my: f32, present_w: usize, present_h: usize) -> (f32, f32) {
+    if present_w == 0 || present_h == 0 {
+        return (mx, my);
+    }
+    let sw = SCREEN_WIDTH as f32;
+    let sh = SCREEN_HEIGHT as f32;
+    let s = (present_w as f32 / sw).min(present_h as f32 / sh);
+    if s <= 0.0 {
+        return (mx, my);
+    }
+    let vw = (sw * s).round() as usize;
+    let vh = (sh * s).round() as usize;
+    let ox = (present_w.saturating_sub(vw) / 2) as f32;
+    let oy = (present_h.saturating_sub(vh) / 2) as f32;
+    ((mx - ox) / s, (my - oy) / s)
+}
+
+/// Maps a logical `390x796` rectangle `(vx, vy, vw, vh)` into client window
+/// coordinates `(cw x ch)` using the exact uniform letterbox scale and `(ox, oy)`
+/// centering offsets of `rescale_to` (inverse of `present_to_logical`).
+pub(crate) fn logical_rect_to_present(
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+    cw: i32,
+    ch: i32,
+) -> (i32, i32, i32, i32) {
+    if cw <= 0 || ch <= 0 {
+        return (vx, vy, vw.max(1), vh.max(1));
+    }
+    let sw = SCREEN_WIDTH as f32;
+    let sh = SCREEN_HEIGHT as f32;
+    let s = (cw as f32 / sw).min(ch as f32 / sh);
+    if s <= 0.0 {
+        return (vx, vy, vw.max(1), vh.max(1));
+    }
+    let scaled_w = (sw * s).round() as i32;
+    let scaled_h = (sh * s).round() as i32;
+    let ox = (cw - scaled_w).max(0) / 2;
+    let oy = (ch - scaled_h).max(0) / 2;
+    let rx = ox + (vx as f32 * s).round() as i32;
+    let ry = oy + (vy as f32 * s).round() as i32;
+    let rw = ((vw as f32 * s).round() as i32)
+        .min((cw - rx).max(1))
+        .max(1);
+    let rh = ((vh as f32 * s).round() as i32)
+        .min((ch - ry).max(1))
+        .max(1);
+    (rx, ry, rw, rh)
+}
+
+/// Quintic-out easing curve (`1 - (1 - t)^5`) for smooth phone transitions.
+fn quintic_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(5)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransitionKind {
+    ZoomOpen,
+    ZoomClose,
+    ControlOpen,
+    ControlClose,
+    DrawerOpen,
+    DrawerClose,
+    PushSlide,
+    PopSlide,
+    UnlockUp,
+    CrossFade,
+}
+
+impl TransitionKind {
+    fn is_app_like(s: &Screen) -> bool {
+        matches!(
+            s,
+            Screen::AppPhone
+                | Screen::AppMessages
+                | Screen::AppFiles
+                | Screen::AppSettings
+                | Screen::AppNilPkg
+                | Screen::AppSoftBus
+                | Screen::AppAndroid
+                | Screen::AppTerminal
+                | Screen::AppNotes
+                | Screen::AppCalculator
+                | Screen::AppBrowser
+                | Screen::AppMemories
+                | Screen::AppCamera
+                | Screen::AppMusic
+                | Screen::AppServices
+                | Screen::NanoEditor
+                | Screen::InCall
+        )
+    }
+
+    fn is_settings_sub(s: &Screen) -> bool {
+        matches!(
+            s,
+            Screen::SettingsWifi
+                | Screen::SettingsBluetooth
+                | Screen::SettingsDisplay
+                | Screen::SettingsSound
+                | Screen::SettingsSecurity
+                | Screen::SettingsBattery
+                | Screen::SettingsStorage
+                | Screen::SettingsLanguage
+                | Screen::SettingsAccessibility
+                | Screen::SettingsVpn
+                | Screen::SettingsBackup
+                | Screen::SettingsUpdate
+                | Screen::SettingsAbout
+        )
+    }
+
+    fn classify(from: &Screen, to: &Screen) -> Self {
+        if *from == Screen::Lockscreen && *to == Screen::Home {
+            return TransitionKind::UnlockUp;
+        }
+        if *to == Screen::ControlCenter && *from != Screen::ControlCenter {
+            return TransitionKind::ControlOpen;
+        }
+        if *from == Screen::ControlCenter && *to != Screen::ControlCenter {
+            return TransitionKind::ControlClose;
+        }
+        if *to == Screen::AppDrawer && *from != Screen::AppDrawer {
+            return TransitionKind::DrawerOpen;
+        }
+        if *from == Screen::AppDrawer && *to != Screen::AppDrawer {
+            if Self::is_app_like(to) || Self::is_settings_sub(to) {
+                return TransitionKind::ZoomOpen;
+            }
+            return TransitionKind::DrawerClose;
+        }
+        if (*from == Screen::SettingsStorage && *to == Screen::SettingsBackup)
+            || (*from == Screen::AppSettings && Self::is_settings_sub(to))
+            || (*from == Screen::AppTerminal && *to == Screen::NanoEditor)
+            || (*from == Screen::AppPhone && *to == Screen::InCall)
+        {
+            return TransitionKind::PushSlide;
+        }
+        if (*from == Screen::SettingsBackup && *to == Screen::SettingsStorage)
+            || (Self::is_settings_sub(from) && *to == Screen::AppSettings)
+            || (*from == Screen::NanoEditor && *to == Screen::AppTerminal)
+            || (*from == Screen::InCall && *to == Screen::AppPhone)
+        {
+            return TransitionKind::PopSlide;
+        }
+        if (*from == Screen::Home || *from == Screen::Recents)
+            && (Self::is_app_like(to) || Self::is_settings_sub(to))
+        {
+            return TransitionKind::ZoomOpen;
+        }
+        if (Self::is_app_like(from) || Self::is_settings_sub(from)) && *to == Screen::Home {
+            return TransitionKind::ZoomClose;
+        }
+        TransitionKind::CrossFade
+    }
+}
+
+struct ScreenTransition {
+    kind: TransitionKind,
+    prev_frame: Vec<u32>,
+    frame: u8,
+    total_frames: u8,
+    start_progress: f32,
+}
+
+impl ScreenTransition {
+    fn new(kind: TransitionKind, prev_frame: Vec<u32>, start_progress: f32) -> Self {
+        let sp = start_progress.clamp(0.0, 0.99);
+        let total_frames = if sp > 0.0 {
+            ((1.0 - sp) * 14.0).ceil().clamp(4.0, 14.0) as u8
+        } else {
+            14
+        };
+        Self {
+            kind,
+            prev_frame,
+            frame: 0,
+            total_frames,
+            start_progress: sp,
+        }
+    }
+
+    fn advance_and_progress(&mut self) -> Option<f32> {
+        self.frame = self.frame.saturating_add(1);
+        if self.frame >= self.total_frames {
+            return None;
+        }
+        let raw = self.frame as f32 / self.total_frames as f32;
+        let eased = quintic_out(raw);
+        Some((self.start_progress + (1.0 - self.start_progress) * eased).clamp(0.0, 1.0))
+    }
+}
+
+#[inline(always)]
+fn dim_px(px: u32, mul_256: u32) -> u32 {
+    let r = (((px >> 16) & 0xFF) * mul_256) >> 8;
+    let g = (((px >> 8) & 0xFF) * mul_256) >> 8;
+    let b = ((px & 0xFF) * mul_256) >> 8;
+    (r << 16) | (g << 8) | b
+}
+
+#[inline(always)]
+fn mix_px(bg: u32, fg: u32, alpha_256: u32) -> u32 {
+    if alpha_256 == 0 {
+        return bg;
+    }
+    if alpha_256 >= 256 {
+        return fg;
+    }
+    let inv = 256 - alpha_256;
+    let r = (((bg >> 16) & 0xFF) * inv + ((fg >> 16) & 0xFF) * alpha_256) >> 8;
+    let g = (((bg >> 8) & 0xFF) * inv + ((fg >> 8) & 0xFF) * alpha_256) >> 8;
+    let b = ((bg & 0xFF) * inv + (fg & 0xFF) * alpha_256) >> 8;
+    (r << 16) | (g << 8) | b
+}
+
+fn composite_zoom_layer(
+    bg_buf: &[u32],
+    fg_buf: &[u32],
+    out: &mut [u32],
+    bg_dim_256: u32,
+    scale: f32,
+    alpha_256: u32,
+) {
+    let sw = SCREEN_WIDTH as i32;
+    let sh = SCREEN_HEIGHT as i32;
+    let cx = sw / 2;
+    let cy = sh / 2;
+    let inv_fp = ((1.0 / scale.max(0.1)) * 65536.0).round() as i32;
+    for y in 0..sh {
+        let sy_fp = (cy << 16) + (y - cy) * inv_fp;
+        let sy = sy_fp >> 16;
+        let row = y as usize * SCREEN_WIDTH;
+        if sy >= 0 && sy < sh {
+            let src_row = sy as usize * SCREEN_WIDTH;
+            for x in 0..sw {
+                let bg = dim_px(bg_buf[row + x as usize], bg_dim_256);
+                let sx_fp = (cx << 16) + (x - cx) * inv_fp;
+                let sx = sx_fp >> 16;
+                if sx >= 0 && sx < sw {
+                    let fg = fg_buf[src_row + sx as usize];
+                    out[row + x as usize] = mix_px(bg, fg, alpha_256);
+                } else {
+                    out[row + x as usize] = bg;
+                }
+            }
+        } else {
+            for x in 0..SCREEN_WIDTH {
+                out[row + x] = dim_px(bg_buf[row + x], bg_dim_256);
+            }
+        }
+    }
+}
+
+fn composite_vertical_layer(
+    bg_buf: &[u32],
+    fg_buf: &[u32],
+    out: &mut [u32],
+    bg_dim_256: u32,
+    offset_y: i32,
+    alpha_256: u32,
+) {
+    let sh = SCREEN_HEIGHT as i32;
+    for y in 0..sh {
+        let row = y as usize * SCREEN_WIDTH;
+        let src_y = y - offset_y;
+        if src_y >= 0 && src_y < sh {
+            let src_row = src_y as usize * SCREEN_WIDTH;
+            for x in 0..SCREEN_WIDTH {
+                let bg = dim_px(bg_buf[row + x], bg_dim_256);
+                out[row + x] = mix_px(bg, fg_buf[src_row + x], alpha_256);
+            }
+        } else {
+            for x in 0..SCREEN_WIDTH {
+                out[row + x] = dim_px(bg_buf[row + x], bg_dim_256);
+            }
+        }
+    }
+}
+
+fn composite_transition(
+    kind: TransitionKind,
+    prev: &[u32],
+    curr: &[u32],
+    out: &mut [u32],
+    t: f32,
+) {
+    let n = SCREEN_WIDTH * SCREEN_HEIGHT;
+    if prev.len() < n || curr.len() < n || out.len() < n {
+        let len = out.len().min(curr.len());
+        out[..len].copy_from_slice(&curr[..len]);
+        return;
+    }
+    let t = t.clamp(0.0, 1.0);
+    match kind {
+        TransitionKind::ZoomOpen => {
+            let bg_dim = ((1.0 - 0.38 * t) * 256.0).round() as u32;
+            let scale = 0.84 + 0.16 * t;
+            let alpha = ((t * 1.35).clamp(0.0, 1.0) * 256.0).round() as u32;
+            composite_zoom_layer(prev, curr, out, bg_dim, scale, alpha);
+        }
+        TransitionKind::ZoomClose => {
+            let bg_dim = ((0.62 + 0.38 * t) * 256.0).round() as u32;
+            let scale = 1.0 - 0.12 * t;
+            let alpha = ((1.0 - t).powf(0.85).clamp(0.0, 1.0) * 256.0).round() as u32;
+            composite_zoom_layer(curr, prev, out, bg_dim, scale, alpha);
+        }
+        TransitionKind::ControlOpen => {
+            let bg_dim = ((1.0 - 0.45 * t) * 256.0).round() as u32;
+            let offset_y = -((1.0 - t) * SCREEN_HEIGHT as f32).round() as i32;
+            let alpha = ((0.35 + 0.65 * t).clamp(0.0, 1.0) * 256.0).round() as u32;
+            composite_vertical_layer(prev, curr, out, bg_dim, offset_y, alpha);
+        }
+        TransitionKind::ControlClose => {
+            let bg_dim = ((0.55 + 0.45 * t) * 256.0).round() as u32;
+            let offset_y = -(t * SCREEN_HEIGHT as f32).round() as i32;
+            let alpha = ((1.0 - t * 0.65).clamp(0.0, 1.0) * 256.0).round() as u32;
+            composite_vertical_layer(curr, prev, out, bg_dim, offset_y, alpha);
+        }
+        TransitionKind::DrawerOpen => {
+            let bg_dim = ((1.0 - 0.42 * t) * 256.0).round() as u32;
+            let offset_y = ((1.0 - t) * (SCREEN_HEIGHT as f32 * 0.72)).round() as i32;
+            let alpha = ((t * 1.25).clamp(0.0, 1.0) * 256.0).round() as u32;
+            composite_vertical_layer(prev, curr, out, bg_dim, offset_y, alpha);
+        }
+        TransitionKind::DrawerClose => {
+            let bg_dim = ((0.58 + 0.42 * t) * 256.0).round() as u32;
+            let offset_y = (t * (SCREEN_HEIGHT as f32 * 0.72)).round() as i32;
+            let alpha = ((1.0 - t * 1.2).clamp(0.0, 1.0) * 256.0).round() as u32;
+            composite_vertical_layer(curr, prev, out, bg_dim, offset_y, alpha);
+        }
+        TransitionKind::PushSlide => {
+            let sw = SCREEN_WIDTH as i32;
+            let curr_x = ((1.0 - t) * sw as f32).round() as i32;
+            let para_x = -(t * (sw as f32 * 0.28)).round() as i32;
+            let bg_dim = ((1.0 - 0.35 * t) * 256.0).round() as u32;
+            for y in 0..SCREEN_HEIGHT {
+                let row = y * SCREEN_WIDTH;
+                for x in 0..sw {
+                    if x >= curr_x {
+                        let sx = (x - curr_x).clamp(0, sw - 1) as usize;
+                        out[row + x as usize] = curr[row + sx];
+                    } else {
+                        let px = (x - para_x).clamp(0, sw - 1) as usize;
+                        let mut bg = dim_px(prev[row + px], bg_dim);
+                        let dist = curr_x - x;
+                        if dist <= 6 {
+                            bg = dim_px(bg, (180 + dist as u32 * 12).min(256));
+                        }
+                        out[row + x as usize] = bg;
+                    }
+                }
+            }
+        }
+        TransitionKind::PopSlide => {
+            let sw = SCREEN_WIDTH as i32;
+            let prev_x = (t * sw as f32).round() as i32;
+            let para_x = -((1.0 - t) * (sw as f32 * 0.28)).round() as i32;
+            let bg_dim = ((0.65 + 0.35 * t) * 256.0).round() as u32;
+            for y in 0..SCREEN_HEIGHT {
+                let row = y * SCREEN_WIDTH;
+                for x in 0..sw {
+                    if x >= prev_x {
+                        let sx = (x - prev_x).clamp(0, sw - 1) as usize;
+                        out[row + x as usize] = prev[row + sx];
+                    } else {
+                        let px = (x - para_x).clamp(0, sw - 1) as usize;
+                        let mut bg = dim_px(curr[row + px], bg_dim);
+                        let dist = prev_x - x;
+                        if dist <= 6 {
+                            bg = dim_px(bg, (180 + dist as u32 * 12).min(256));
+                        }
+                        out[row + x as usize] = bg;
+                    }
+                }
+            }
+        }
+        TransitionKind::UnlockUp => {
+            let bg_dim = ((0.60 + 0.40 * t) * 256.0).round() as u32;
+            let offset_y = -(t * (SCREEN_HEIGHT as f32 * 0.55)).round() as i32;
+            let alpha = ((1.0 - t * 1.25).clamp(0.0, 1.0) * 256.0).round() as u32;
+            composite_vertical_layer(curr, prev, out, bg_dim, offset_y, alpha);
+        }
+        TransitionKind::CrossFade => {
+            let alpha = (t * 256.0).round() as u32;
+            for i in 0..n {
+                out[i] = mix_px(prev[i], curr[i], alpha);
+            }
+        }
+    }
+}
+
+/// Switches to the previous or next app in `state.recent_apps` for the
+/// horizontal bottom-pill quick-switch gesture.
+fn quick_switch_recent(state: &mut SimState, step: i32) -> bool {
+    if state.recent_apps.is_empty() {
+        return false;
+    }
+    let len = state.recent_apps.len();
+    let resolve = |raw_id: &str| -> Option<Screen> {
+        let clean = raw_id.strip_prefix("app_").unwrap_or(raw_id);
+        let mapped = if clean == "calc" { "calculator" } else { clean };
+        apps::native_app_screen(mapped)
+    };
+    let cur_idx = state
+        .recent_apps
+        .iter()
+        .position(|(id, _, _, _)| resolve(id).as_ref() == Some(&state.screen));
+    let next_idx = match cur_idx {
+        Some(idx) => ((idx as i32 + step).rem_euclid(len as i32)) as usize,
+        None => 0,
+    };
+    let target_id = state.recent_apps[next_idx].0.clone();
+    if let Some(scr) = resolve(&target_id) {
+        if scr != state.screen {
+            state.screen = scr;
+            state.scroll_y = 0;
+            state.search_focused = false;
+            return true;
+        }
+    }
+    false
 }
 
 /// Letterboxed bilinear resample of the logical canvas onto the window surface.
@@ -11737,5 +12979,235 @@ mod tests {
         );
         assert!(resolved.starts_with(&root));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_particle_emitter_renders_alpha_blended_dots() {
+        let fonts = FontEngine::load();
+        let mut buf = vec![0x0B0F22u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        let mut emitter = ui::ParticleEmitter::new();
+        emitter.spawn_rect(16, 446, ui::CARD_W, 68, ui::tokens(ui::Palette::Dark, false));
+        for _ in 0..6 {
+            emitter.tick();
+        }
+        assert!(!emitter.is_empty());
+        {
+            let mut painter =
+                FramePainter::new(&mut buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, ui::Palette::Dark);
+            emitter.render(&mut painter);
+        }
+        let changed = buf.iter().filter(|&&px| px != 0x0B0F22).count();
+        assert!(changed > 50, "expected rendered particle pixels, got {}", changed);
+    }
+
+    #[test]
+    fn test_present_to_logical_reverses_letterbox() {
+        // 1:1 identity
+        let (lx, ly) = present_to_logical(195.0, 398.0, SCREEN_WIDTH, SCREEN_HEIGHT);
+        assert!((lx - 195.0).abs() < 1e-4 && (ly - 398.0).abs() < 1e-4);
+
+        // 2x HiDPI window
+        let (lx, ly) = present_to_logical(390.0, 796.0, SCREEN_WIDTH * 2, SCREEN_HEIGHT * 2);
+        assert!((lx - 195.0).abs() < 1e-4 && (ly - 398.0).abs() < 1e-4);
+
+        // Wide letterboxed window: 600x796 -> s=1.0, ox=105, oy=0
+        let (lx, ly) = present_to_logical(105.0 + 42.0, 200.0, 600, SCREEN_HEIGHT);
+        assert!((lx - 42.0).abs() < 1e-4 && (ly - 200.0).abs() < 1e-4);
+
+        // Short scaled window: 390x600 -> center (195, 300) maps back to (195, 398)
+        let (lx, ly) = present_to_logical(195.0, 300.0, SCREEN_WIDTH, 600);
+        assert!((lx - 195.0).abs() < 0.25 && (ly - 398.0).abs() < 0.25);
+    }
+
+    #[test]
+    fn test_logical_rect_to_present_letterbox() {
+        // 1:1 identity
+        assert_eq!(
+            logical_rect_to_present(8, 152, 374, 548, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32),
+            (8, 152, 374, 548)
+        );
+
+        // 2x DPI
+        assert_eq!(
+            logical_rect_to_present(
+                8,
+                152,
+                374,
+                548,
+                (SCREEN_WIDTH * 2) as i32,
+                (SCREEN_HEIGHT * 2) as i32
+            ),
+            (16, 304, 748, 1096)
+        );
+
+        // Wide letterbox: 600x796 -> s=1.0, ox=105, oy=0
+        assert_eq!(
+            logical_rect_to_present(8, 152, 374, 548, 600, SCREEN_HEIGHT as i32),
+            (113, 152, 374, 548)
+        );
+
+        // Tall letterbox: 390x1000 -> s=1.0, ox=0, oy=102
+        assert_eq!(
+            logical_rect_to_present(8, 152, 374, 548, SCREEN_WIDTH as i32, 1000),
+            (8, 254, 374, 548)
+        );
+    }
+
+    #[test]
+    fn test_live_indic_ime_and_terminal_cat() {
+        let mut st = SimState::new();
+        st.screen = Screen::AppMessages;
+        st.sms_composing = true;
+        st.sms_focus_to = false;
+        st.sim_ime_lang = 1; // Bengali
+        for ch in "ami ".chars() {
+            st.sms_insert_char(ch);
+        }
+        assert_eq!(st.sms_input_body, "আমি ");
+
+        st.sim_ime_lang = 2; // Hindi
+        st.screen = Screen::AppNotes;
+        st.notes_editing = true;
+        st.notes_editing_title = false;
+        st.notes_edit_content.clear();
+        st.notes_cursor_pos = 0;
+        for ch in "namaste".chars() {
+            st.note_insert_char(ch);
+        }
+        st.apply_ime_commit();
+        assert_eq!(st.notes_edit_content, "नमस्ते");
+
+        // Terminal push_term_line does not hard-split mid-word & builtins work
+        st.term_lines.clear();
+        st.exec_term_command("whoami");
+        st.exec_term_command("hostname");
+        st.exec_term_command("echo hello onuron");
+        assert!(st.term_lines.iter().any(|l| l.text == "joy"));
+        assert!(st.term_lines.iter().any(|l| l.text == "onuron"));
+        assert!(st.term_lines.iter().any(|l| l.text == "hello onuron"));
+        assert!(st
+            .term_lines
+            .iter()
+            .any(|l| l.text.starts_with("joy@onuron:")));
+
+        // cat handles missing, directory, and non-UTF-8 binary cleanly
+        let bin_name = "test_binary_audio.mp3";
+        let bin_path = st.term_cwd.join(bin_name);
+        let _ = fs::write(&bin_path, [0xFFu8, 0xFB, 0x90, 0x00, 0x12]);
+        st.exec_term_command(&format!("cat {}", bin_name));
+        let _ = fs::remove_file(&bin_path);
+        assert!(st
+            .term_lines
+            .iter()
+            .any(|l| l.text.contains("[বাইনারি ফাইল:") && l.text.contains("5 বাইট")));
+
+        st.exec_term_command("cat .");
+        assert!(st
+            .term_lines
+            .iter()
+            .any(|l| l.text == "cat: .: Is a directory"));
+
+        st.exec_term_command("cat __missing_file_xyz__");
+        assert!(st
+            .term_lines
+            .iter()
+            .any(|l| l.text == "cat: __missing_file_xyz__: No such file or directory"));
+    }
+
+    #[test]
+    fn test_transition_classification_and_quintic_easing() {
+        assert_eq!(
+            TransitionKind::classify(&Screen::Home, &Screen::AppPhone),
+            TransitionKind::ZoomOpen
+        );
+        assert_eq!(
+            TransitionKind::classify(&Screen::AppPhone, &Screen::Home),
+            TransitionKind::ZoomClose
+        );
+        assert_eq!(
+            TransitionKind::classify(&Screen::Home, &Screen::ControlCenter),
+            TransitionKind::ControlOpen
+        );
+        assert_eq!(
+            TransitionKind::classify(&Screen::ControlCenter, &Screen::Home),
+            TransitionKind::ControlClose
+        );
+        assert_eq!(
+            TransitionKind::classify(&Screen::Home, &Screen::AppDrawer),
+            TransitionKind::DrawerOpen
+        );
+        assert_eq!(
+            TransitionKind::classify(&Screen::AppDrawer, &Screen::Home),
+            TransitionKind::DrawerClose
+        );
+        assert_eq!(
+            TransitionKind::classify(&Screen::AppSettings, &Screen::SettingsWifi),
+            TransitionKind::PushSlide
+        );
+        assert_eq!(
+            TransitionKind::classify(&Screen::SettingsStorage, &Screen::SettingsBackup),
+            TransitionKind::PushSlide
+        );
+        assert_eq!(
+            TransitionKind::classify(&Screen::SettingsBackup, &Screen::SettingsStorage),
+            TransitionKind::PopSlide
+        );
+        assert_eq!(
+            TransitionKind::classify(&Screen::Lockscreen, &Screen::Home),
+            TransitionKind::UnlockUp
+        );
+
+        assert_eq!(quintic_out(0.0), 0.0);
+        assert_eq!(quintic_out(1.0), 1.0);
+        assert!(quintic_out(0.5) > 0.9);
+
+        let prev = vec![0x112233u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        let curr = vec![0x445566u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        let mut out = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        for kind in [
+            TransitionKind::ZoomOpen,
+            TransitionKind::ZoomClose,
+            TransitionKind::ControlOpen,
+            TransitionKind::ControlClose,
+            TransitionKind::DrawerOpen,
+            TransitionKind::DrawerClose,
+            TransitionKind::PushSlide,
+            TransitionKind::PopSlide,
+            TransitionKind::UnlockUp,
+            TransitionKind::CrossFade,
+        ] {
+            composite_transition(kind, &prev, &curr, &mut out, 0.0);
+            assert_eq!(out[0], prev[0], "t=0 mismatch for {:?}", kind);
+            composite_transition(kind, &prev, &curr, &mut out, 1.0);
+            assert_eq!(out[0], curr[0], "t=1 mismatch for {:?}", kind);
+        }
+    }
+
+    #[test]
+    fn test_recents_rail_x_spring_settles_to_target() {
+        let mut st = SimState::new();
+        st.screen = Screen::Recents;
+        st.recents_scroll_offset = 2;
+        st.recents_rail_x = 0.0;
+        st.recents_drag_dx = 0.0;
+
+        for _ in 0..40 {
+            st.tick_recents_anim();
+        }
+        assert!(
+            (st.recents_rail_x - 572.0).abs() < 0.5,
+            "expected recents_rail_x to settle near 572.0, got {}",
+            st.recents_rail_x
+        );
+
+        // Switching away resets drag deltas cleanly.
+        st.recents_drag_dx = 45.0;
+        st.recents_drag_dy = -20.0;
+        st.recents_drag_idx = Some(1);
+        st.screen = Screen::Home;
+        st.tick_recents_anim();
+        assert_eq!(st.recents_drag_dx, 0.0);
+        assert_eq!(st.recents_drag_dy, 0.0);
+        assert_eq!(st.recents_drag_idx, None);
     }
 }

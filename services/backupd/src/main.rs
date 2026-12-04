@@ -59,10 +59,10 @@ pub fn compute_sha256(data: &[u8]) -> [u8; 32] {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (i, w_chunk) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes(w_chunk.try_into().unwrap());
+        for (i, w_chunk) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*w_chunk);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -275,6 +275,12 @@ pub struct BackupServiceState {
 
 pub struct BackupService {
     pub state: Arc<Mutex<BackupServiceState>>,
+}
+
+impl Default for BackupService {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl BackupService {

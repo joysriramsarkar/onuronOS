@@ -1,22 +1,95 @@
 // services/telephonyd/src/main.rs — Onuron OS Cellular Modem & Telephony Daemon (telephonyd)
 // Discovers baseband cellular modems (/dev/ttyUSB*, /dev/cdc-wdm*, /sys/class/net/wwan*),
-// manages SIM state, network registration (VoLTE/5G-NR), active voice calls, and SMS messaging.
+// manages SIM state, network registration (VoLTE/5G-NR), active voice calls, SMS messaging,
+// Indian ERSS (112) & global emergency lockscreen-bypass routing, and CAP/Cell-Broadcast alerts.
 // Exposes a canonical framed IPC interface at `/run/nilos/telephony.sock`.
 
+pub mod cell_broadcast;
+pub mod emergency;
+
 use std::fs;
-use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use cell_broadcast::{CellBroadcastStore, IngestResult, StoredAlert, DEFAULT_CB_STORE_PATH};
+use emergency::{
+    classify_emergency_number, validate_emergency_route, EmergencyClassification,
+    EmergencyRouteDecision,
+};
 use nilprotocol::{
     Frame, MessageType, TelephonyCallPayload, TelephonyDialPayload, TelephonyHangupPayload,
     TelephonySendSmsPayload, TelephonySmsPayload, TelephonyStatePayload,
 };
+use serde::{Deserialize, Serialize};
 
 pub const TELEPHONY_SOCK_PATH: &str = "/run/nilos/telephony.sock";
+
+// Custom IPC codes inside the reserved Telephony Service range (0x0400 - 0x04FF).
+pub const MSG_TELEPHONY_CLASSIFY_NUMBER: u16 = 0x0410;
+pub const MSG_TELEPHONY_EMERGENCY_DIAL: u16 = 0x0411;
+pub const MSG_TELEPHONY_SET_LOCKSCREEN: u16 = 0x0412;
+pub const MSG_TELEPHONY_INGEST_CELL_BROADCAST: u16 = 0x0413;
+pub const MSG_TELEPHONY_GET_CELL_BROADCASTS: u16 = 0x0414;
+pub const MSG_TELEPHONY_ACK_CELL_BROADCAST: u16 = 0x0415;
+pub const MSG_TELEPHONY_JSON_RESPONSE: u16 = 0x041F;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClassifyNumberRequest {
+    pub number: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmergencyDialRequest {
+    pub number: String,
+    #[serde(default)]
+    pub lockscreen_active: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmergencyDialResponse {
+    pub call: TelephonyCallPayload,
+    pub route: EmergencyRouteDecision,
+    pub state: TelephonyStatePayload,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetLockscreenRequest {
+    pub locked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LockscreenStateResponse {
+    pub lockscreen_active: bool,
+    pub state: TelephonyStatePayload,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestCellBroadcastRequest {
+    pub payload: String,
+    #[serde(default)]
+    pub now_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GetCellBroadcastsRequest {
+    #[serde(default)]
+    pub area_filter: Option<String>,
+    #[serde(default)]
+    pub now_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AckCellBroadcastRequest {
+    pub identifier: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AckCellBroadcastResponse {
+    pub identifier: String,
+    pub acknowledged: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct TelephonyManager {
@@ -30,6 +103,9 @@ pub struct TelephonyManager {
     pub sms_inbox: Vec<TelephonySmsPayload>,
     pub sms_outbox: Vec<TelephonySmsPayload>,
     pub is_hardware: bool,
+    pub lockscreen_active: bool,
+    pub emergency_route_log: Vec<EmergencyRouteDecision>,
+    pub cb_store: CellBroadcastStore,
     next_call_seq: u64,
     next_sms_id: u64,
 }
@@ -42,6 +118,14 @@ impl Default for TelephonyManager {
 
 impl TelephonyManager {
     pub fn new() -> Self {
+        Self::create_with_cb_store(CellBroadcastStore::in_memory())
+    }
+
+    pub fn with_cb_store_path(cb_store_path: PathBuf) -> Self {
+        Self::create_with_cb_store(CellBroadcastStore::load(cb_store_path))
+    }
+
+    fn create_with_cb_store(cb_store: CellBroadcastStore) -> Self {
         let (found, carrier, dev_path) = Self::detect_hardware_modem();
         let mut mgr = Self {
             sim_ready: true,
@@ -54,6 +138,9 @@ impl TelephonyManager {
             sms_inbox: Vec::new(),
             sms_outbox: Vec::new(),
             is_hardware: found,
+            lockscreen_active: false,
+            emergency_route_log: Vec::new(),
+            cb_store,
             next_call_seq: 1,
             next_sms_id: 100,
         };
@@ -143,28 +230,85 @@ impl TelephonyManager {
         self.sim_ready && (self.radio_state == "ready" || self.radio_state == "simulated")
     }
 
-    pub fn dial(&mut self, number: &str) -> Result<TelephonyCallPayload, String> {
-        if !self.is_radio_ready() {
-            return Err("Radio not ready or SIM missing".to_string());
-        }
+    pub fn set_lockscreen(&mut self, locked: bool) {
+        self.lockscreen_active = locked;
+    }
 
-        let clean_num = number.trim();
-        if clean_num.is_empty() {
-            return Err("Phone number cannot be empty".to_string());
-        }
+    pub fn classify_number(&self, number: &str) -> EmergencyClassification {
+        classify_emergency_number(number)
+    }
+
+    pub fn dial(&mut self, number: &str) -> Result<TelephonyCallPayload, String> {
+        self.dial_with_lockscreen(number, self.lockscreen_active)
+            .map(|(call, _)| call)
+    }
+
+    pub fn dial_with_lockscreen(
+        &mut self,
+        number: &str,
+        lockscreen_active: bool,
+    ) -> Result<(TelephonyCallPayload, EmergencyRouteDecision), String> {
+        let decision = validate_emergency_route(
+            number,
+            lockscreen_active,
+            self.sim_ready,
+            &self.radio_state,
+            self.is_hardware,
+        )?;
 
         let call_id = format!("call-{}", self.next_call_seq);
         self.next_call_seq += 1;
 
+        let state = if decision.classification.is_emergency {
+            if self.is_hardware {
+                "emergency-active".to_string()
+            } else {
+                "emergency-simulated".to_string()
+            }
+        } else {
+            "active".to_string()
+        };
+
         let call = TelephonyCallPayload {
             call_id,
-            remote_number: clean_num.to_string(),
-            state: "active".to_string(),
+            remote_number: decision.classification.normalized_number.clone(),
+            state,
             duration_secs: 0,
         };
 
+        if decision.classification.is_emergency {
+            self.emergency_route_log.push(decision.clone());
+        }
         self.active_calls.push(call.clone());
-        Ok(call)
+        Ok((call, decision))
+    }
+
+    pub fn ingest_cell_broadcast(&mut self, raw_cap: &str) -> Result<IngestResult, String> {
+        self.cb_store.ingest_raw_at(raw_cap, now_secs())
+    }
+
+    pub fn ingest_cell_broadcast_at(
+        &mut self,
+        raw_cap: &str,
+        now_unix: u64,
+    ) -> Result<IngestResult, String> {
+        self.cb_store.ingest_raw_at(raw_cap, now_unix)
+    }
+
+    pub fn active_cell_broadcasts(
+        &self,
+        area_filter: Option<&str>,
+        now_unix: Option<u64>,
+    ) -> Vec<StoredAlert> {
+        let ts = now_unix.unwrap_or_else(now_secs);
+        match area_filter {
+            Some(q) if !q.trim().is_empty() => self.cb_store.active_alerts_for_area(q, ts),
+            _ => self.cb_store.active_alerts(ts),
+        }
+    }
+
+    pub fn acknowledge_cell_broadcast(&mut self, identifier: &str) -> Result<bool, String> {
+        self.cb_store.acknowledge(identifier)
     }
 
     pub fn hangup(&mut self, call_id: &str) -> Result<(), String> {
@@ -254,6 +398,10 @@ pub fn process_at_command(manager: &mut TelephonyManager, command: &str) -> Stri
     if cmd.eq_ignore_ascii_case("AT+COPS?") {
         return format!("+COPS: 0,0,\"{}\",7\r\n\r\nOK\r\n", manager.carrier);
     }
+    if cmd.eq_ignore_ascii_case("AT+CSCB?") {
+        // 3GPP TS 27.005 Cell Broadcast channels: ETWS (4352-4356) & NDMA Sachet/CMAS (4370-4399)
+        return "+CSCB: 0,\"4352-4356,4370-4399\",\"0-15\"\r\n\r\nOK\r\n".to_string();
+    }
     if cmd.starts_with("ATD") && cmd.ends_with(';') {
         let num = cmd[3..cmd.len() - 1].trim();
         match manager.dial(num) {
@@ -279,6 +427,21 @@ pub fn process_at_command(manager: &mut TelephonyManager, command: &str) -> Stri
     } else {
         "ERROR\r\n".to_string()
     }
+}
+
+fn json_custom_frame<T: Serialize>(request_id: u64, payload: &T) -> Frame {
+    Frame::with_json(
+        MessageType::Custom(MSG_TELEPHONY_JSON_RESPONSE),
+        request_id,
+        payload,
+    )
+    .unwrap_or_else(|_| {
+        Frame::new(
+            MessageType::ErrorResponse,
+            request_id,
+            b"Serialization error".to_vec(),
+        )
+    })
 }
 
 /// Handle a single incoming client IPC frame.
@@ -361,11 +524,13 @@ pub fn handle_client_frame(manager: &mut TelephonyManager, frame: &Frame) -> Fra
         },
         MessageType::Ping => Frame::new(MessageType::Pong, frame.request_id, Vec::new()),
         MessageType::ServiceStatusRequest => {
+            let simulated =
+                !manager.is_hardware || !manager.sim_ready || manager.radio_state == "simulated";
             let payload = nilprotocol::ServiceStatusPayload {
                 service_name: "telephonyd".to_string(),
                 is_ready: true,
-                is_simulated: !manager.sim_ready || manager.radio_state == "simulated",
-                backend_name: if manager.radio_state == "simulated" {
+                is_simulated: simulated,
+                backend_name: if !manager.is_hardware || manager.radio_state == "simulated" {
                     "simulated-baseband".to_string()
                 } else {
                     "cellular-modem".to_string()
@@ -386,6 +551,128 @@ pub fn handle_client_frame(manager: &mut TelephonyManager, frame: &Frame) -> Fra
                     b"encode error".to_vec(),
                 )
             })
+        }
+        MessageType::Custom(MSG_TELEPHONY_CLASSIFY_NUMBER) => {
+            match frame.parse_json::<ClassifyNumberRequest>() {
+                Ok(req) => {
+                    let classification = manager.classify_number(&req.number);
+                    json_custom_frame(frame.request_id, &classification)
+                }
+                Err(e) => Frame::new(
+                    MessageType::ErrorResponse,
+                    frame.request_id,
+                    format!("Invalid classify request: {}", e).into_bytes(),
+                ),
+            }
+        }
+        MessageType::Custom(MSG_TELEPHONY_EMERGENCY_DIAL) => {
+            match frame.parse_json::<EmergencyDialRequest>() {
+                Ok(req) => {
+                    let locked = req.lockscreen_active.unwrap_or(manager.lockscreen_active);
+                    match manager.dial_with_lockscreen(&req.number, locked) {
+                        Ok((call, route)) => {
+                            let resp = EmergencyDialResponse {
+                                call,
+                                route,
+                                state: manager.get_state(),
+                            };
+                            json_custom_frame(frame.request_id, &resp)
+                        }
+                        Err(e) => {
+                            Frame::new(MessageType::ErrorResponse, frame.request_id, e.into_bytes())
+                        }
+                    }
+                }
+                Err(e) => Frame::new(
+                    MessageType::ErrorResponse,
+                    frame.request_id,
+                    format!("Invalid emergency dial request: {}", e).into_bytes(),
+                ),
+            }
+        }
+        MessageType::Custom(MSG_TELEPHONY_SET_LOCKSCREEN) => {
+            match frame.parse_json::<SetLockscreenRequest>() {
+                Ok(req) => {
+                    manager.set_lockscreen(req.locked);
+                    let resp = LockscreenStateResponse {
+                        lockscreen_active: manager.lockscreen_active,
+                        state: manager.get_state(),
+                    };
+                    json_custom_frame(frame.request_id, &resp)
+                }
+                Err(e) => Frame::new(
+                    MessageType::ErrorResponse,
+                    frame.request_id,
+                    format!("Invalid lockscreen request: {}", e).into_bytes(),
+                ),
+            }
+        }
+        MessageType::Custom(MSG_TELEPHONY_INGEST_CELL_BROADCAST) => {
+            let parsed = if let Ok(req) = frame.parse_json::<IngestCellBroadcastRequest>() {
+                Ok((req.payload, req.now_unix))
+            } else if let Ok(raw) = std::str::from_utf8(&frame.payload) {
+                Ok((raw.to_string(), None))
+            } else {
+                Err("Invalid cell broadcast UTF-8 payload".to_string())
+            };
+            match parsed {
+                Ok((raw_cap, ts)) => {
+                    let res = match ts {
+                        Some(unix) => manager.ingest_cell_broadcast_at(&raw_cap, unix),
+                        None => manager.ingest_cell_broadcast(&raw_cap),
+                    };
+                    match res {
+                        Ok(outcome) => json_custom_frame(frame.request_id, &outcome),
+                        Err(e) => {
+                            Frame::new(MessageType::ErrorResponse, frame.request_id, e.into_bytes())
+                        }
+                    }
+                }
+                Err(e) => Frame::new(MessageType::ErrorResponse, frame.request_id, e.into_bytes()),
+            }
+        }
+        MessageType::Custom(MSG_TELEPHONY_GET_CELL_BROADCASTS) => {
+            let req = if frame.payload.is_empty() {
+                Ok(GetCellBroadcastsRequest {
+                    area_filter: None,
+                    now_unix: None,
+                })
+            } else {
+                frame.parse_json::<GetCellBroadcastsRequest>()
+            };
+            match req {
+                Ok(q) => {
+                    let alerts =
+                        manager.active_cell_broadcasts(q.area_filter.as_deref(), q.now_unix);
+                    json_custom_frame(frame.request_id, &alerts)
+                }
+                Err(e) => Frame::new(
+                    MessageType::ErrorResponse,
+                    frame.request_id,
+                    format!("Invalid cell broadcast query: {}", e).into_bytes(),
+                ),
+            }
+        }
+        MessageType::Custom(MSG_TELEPHONY_ACK_CELL_BROADCAST) => {
+            match frame.parse_json::<AckCellBroadcastRequest>() {
+                Ok(req) => match manager.acknowledge_cell_broadcast(&req.identifier) {
+                    Ok(acknowledged) => {
+                        let resp = AckCellBroadcastResponse {
+                            identifier: req.identifier,
+                            acknowledged,
+                        };
+                        json_custom_frame(frame.request_id, &resp)
+                    }
+                    Err(e) => {
+                        Frame::new(MessageType::ErrorResponse, frame.request_id, e.into_bytes())
+                    }
+                },
+                Err(e) => Frame::new(
+                    MessageType::ErrorResponse,
+                    frame.request_id,
+                    format!("Invalid ack request: {}", e).into_bytes(),
+                ),
+            }
         }
         _ => Frame::new(
             MessageType::ErrorResponse,
@@ -450,7 +737,9 @@ fn main() {
     println!("        OnuronOS Cellular Telephony Daemon (telephonyd)  ");
     println!("=========================================================");
 
-    let _manager = Arc::new(Mutex::new(TelephonyManager::new()));
+    let _manager = Arc::new(Mutex::new(TelephonyManager::with_cb_store_path(
+        PathBuf::from(DEFAULT_CB_STORE_PATH),
+    )));
 
     #[cfg(unix)]
     {
@@ -572,5 +861,169 @@ mod tests {
         let status: nilprotocol::ServiceStatusPayload = status_resp.parse_json().unwrap();
         assert_eq!(status.service_name, "telephonyd");
         assert!(status.is_ready);
+        if !mgr.is_hardware {
+            assert!(status.is_simulated);
+            assert_eq!(status.backend_name, "simulated-baseband");
+        }
+
+        // AT+CSCB? Cell Broadcast channels
+        let cscb = process_at_command(&mut mgr, "AT+CSCB?");
+        assert!(cscb.contains("4370-4399"));
+        assert!(cscb.ends_with("OK\r\n"));
+    }
+
+    #[test]
+    fn test_lockscreen_bypass_emergency_routing_ipc_and_at() {
+        let mut mgr = TelephonyManager::new();
+        mgr.is_hardware = false;
+
+        // Lock the device via IPC
+        let lock_req = Frame::with_json(
+            MessageType::Custom(MSG_TELEPHONY_SET_LOCKSCREEN),
+            101,
+            &SetLockscreenRequest { locked: true },
+        )
+        .unwrap();
+        let lock_resp = handle_client_frame(&mut mgr, &lock_req);
+        assert_eq!(lock_resp.message_type, MSG_TELEPHONY_JSON_RESPONSE);
+        let lock_state: LockscreenStateResponse = lock_resp.parse_json().unwrap();
+        assert!(lock_state.lockscreen_active);
+
+        // Standard dial must be blocked while lockscreen is active
+        let blocked_req = Frame::with_json(
+            MessageType::TelephonyDial,
+            102,
+            &TelephonyDialPayload {
+                number: "+919876543210".to_string(),
+            },
+        )
+        .unwrap();
+        let blocked_resp = handle_client_frame(&mut mgr, &blocked_req);
+        assert_eq!(
+            blocked_resp.message_type,
+            u16::from(MessageType::ErrorResponse)
+        );
+        assert!(String::from_utf8_lossy(&blocked_resp.payload).contains("Lockscreen active"));
+
+        // Indian ERSS 112 dial bypasses lockscreen even without a SIM
+        mgr.sim_ready = false;
+        let erss_req = Frame::with_json(
+            MessageType::Custom(MSG_TELEPHONY_EMERGENCY_DIAL),
+            103,
+            &EmergencyDialRequest {
+                number: "112".to_string(),
+                lockscreen_active: Some(true),
+            },
+        )
+        .unwrap();
+        let erss_resp = handle_client_frame(&mut mgr, &erss_req);
+        assert_eq!(erss_resp.message_type, MSG_TELEPHONY_JSON_RESPONSE);
+        let erss_dial: EmergencyDialResponse = erss_resp.parse_json().unwrap();
+        assert_eq!(erss_dial.call.remote_number, "112");
+        assert_eq!(erss_dial.call.state, "emergency-simulated");
+        assert!(erss_dial.route.lockscreen_bypassed);
+        assert!(erss_dial.route.sim_bypassed);
+        assert!(erss_dial.route.is_simulated);
+        assert_eq!(erss_dial.route.at_dial_command, "ATD112;");
+
+        // ATD911; while locked also succeeds
+        assert_eq!(process_at_command(&mut mgr, "ATD911;"), "OK\r\n");
+        assert_eq!(mgr.emergency_route_log.len(), 2);
+
+        // Classify global 999 / 110 via IPC
+        let cls_req = Frame::with_json(
+            MessageType::Custom(MSG_TELEPHONY_CLASSIFY_NUMBER),
+            104,
+            &ClassifyNumberRequest {
+                number: "999".to_string(),
+            },
+        )
+        .unwrap();
+        let cls_resp = handle_client_frame(&mut mgr, &cls_req);
+        let cls: EmergencyClassification = cls_resp.parse_json().unwrap();
+        assert!(cls.is_emergency);
+        assert!(cls.bypass_lockscreen);
+    }
+
+    #[test]
+    fn test_cell_broadcast_ipc_ingest_query_and_ack() {
+        let dir = std::env::temp_dir().join(format!("onuron_telephonyd_cb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store_path = dir.join("cb.json");
+
+        let mut mgr = TelephonyManager::with_cb_store_path(store_path.clone());
+        let cap_xml = r#"<alert xmlns="urn:oasis:names:tc:emergency:cap:1.2">
+            <identifier>NDMA-WB-2026-009</identifier>
+            <sender>sachet@ndma.gov.in</sender>
+            <sent>2026-12-02T10:00:00+05:30</sent>
+            <status>Actual</status>
+            <msgType>Alert</msgType>
+            <info>
+                <language>en-IN</language>
+                <event>Coastal Flood Alert</event>
+                <urgency>Immediate</urgency>
+                <severity>Severe</severity>
+                <certainty>Likely</certainty>
+                <expires>2026-12-02T16:00:00+05:30</expires>
+                <headline>High Tide Surge Warning</headline>
+                <area>
+                    <areaDesc>South 24 Parganas, West Bengal</areaDesc>
+                </area>
+            </info>
+        </alert>"#;
+
+        let active_ts =
+            cell_broadcast::parse_iso8601_to_unix_secs("2026-12-02T11:00:00+05:30").unwrap();
+
+        let ingest_req = Frame::with_json(
+            MessageType::Custom(MSG_TELEPHONY_INGEST_CELL_BROADCAST),
+            201,
+            &IngestCellBroadcastRequest {
+                payload: cap_xml.to_string(),
+                now_unix: Some(active_ts),
+            },
+        )
+        .unwrap();
+        let ingest_resp = handle_client_frame(&mut mgr, &ingest_req);
+        assert_eq!(ingest_resp.message_type, MSG_TELEPHONY_JSON_RESPONSE);
+        let res: IngestResult = ingest_resp.parse_json().unwrap();
+        assert_eq!(res.status, cell_broadcast::IngestStatus::Accepted);
+        assert_eq!(res.cbs_channel, 4373);
+
+        // Query filtered by district
+        let query_req = Frame::with_json(
+            MessageType::Custom(MSG_TELEPHONY_GET_CELL_BROADCASTS),
+            202,
+            &GetCellBroadcastsRequest {
+                area_filter: Some("South 24 Parganas".to_string()),
+                now_unix: Some(active_ts),
+            },
+        )
+        .unwrap();
+        let query_resp = handle_client_frame(&mut mgr, &query_req);
+        let alerts: Vec<StoredAlert> = query_resp.parse_json().unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].alert.identifier, "NDMA-WB-2026-009");
+
+        // Acknowledge alert
+        let ack_req = Frame::with_json(
+            MessageType::Custom(MSG_TELEPHONY_ACK_CELL_BROADCAST),
+            203,
+            &AckCellBroadcastRequest {
+                identifier: "NDMA-WB-2026-009".to_string(),
+            },
+        )
+        .unwrap();
+        let ack_resp = handle_client_frame(&mut mgr, &ack_req);
+        let ack: AckCellBroadcastResponse = ack_resp.parse_json().unwrap();
+        assert!(ack.acknowledged);
+
+        // Verify persisted on disk
+        let mgr_reloaded = TelephonyManager::with_cb_store_path(store_path);
+        let persisted = mgr_reloaded.active_cell_broadcasts(None, Some(active_ts));
+        assert_eq!(persisted.len(), 1);
+        assert!(persisted[0].acknowledged);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

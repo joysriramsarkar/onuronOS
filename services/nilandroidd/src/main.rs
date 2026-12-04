@@ -226,6 +226,7 @@ pub fn handle_ipc_request(frame: &Frame, manager: &Arc<Mutex<ContainerManager>>)
 }
 
 /// Legacy newline command path used by `runtime/nilandroid-client`.
+#[cfg(any(unix, test))]
 fn handle_legacy_line(cmd: &str, manager: &Arc<Mutex<ContainerManager>>) -> Frame {
     let mut parts = cmd.split_whitespace();
     let verb = parts.next().unwrap_or("").to_uppercase();

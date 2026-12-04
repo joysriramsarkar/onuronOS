@@ -57,21 +57,7 @@ impl SoftBusControl {
                     if n >= 4 && &buf[..4] == &nilprotocol::PROTOCOL_MAGIC {
                         let mut cursor = std::io::Cursor::new(&buf[..n]);
                         if let Ok(frame) = nilprotocol::Frame::read_from(&mut cursor) {
-                            let reply = if frame.message_type
-                                == u16::from(nilprotocol::MessageType::Ping)
-                            {
-                                nilprotocol::Frame::new(
-                                    nilprotocol::MessageType::Pong,
-                                    frame.request_id,
-                                    b"pong".to_vec(),
-                                )
-                            } else {
-                                nilprotocol::Frame::new(
-                                    nilprotocol::MessageType::ServiceStatusResponse,
-                                    frame.request_id,
-                                    b"ok".to_vec(),
-                                )
-                            };
+                            let reply = ctrl.handle_frame(&frame).await;
                             let mut out = Vec::new();
                             if reply.write_to(&mut out).is_ok() {
                                 let _ = stream.write_all(&out).await;
@@ -86,6 +72,81 @@ impl SoftBusControl {
                     }
                 }
             });
+        }
+    }
+
+    async fn handle_frame(&self, frame: &nilprotocol::Frame) -> nilprotocol::Frame {
+        use nilprotocol::{
+            Frame, MessageType, SoftBusCapability, SoftBusDeviceKind, SoftBusHandoffAck,
+            SoftBusHandoffEnvelope, SoftBusPeerProfile, SoftBusPeersPayload,
+        };
+        match MessageType::from(frame.message_type) {
+            MessageType::Ping => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
+            MessageType::SoftBusListPeers => {
+                let peers = {
+                    let map = self.peers.lock().unwrap();
+                    map.values()
+                        .map(|p| SoftBusPeerProfile {
+                            device_id: p.device_id.clone(),
+                            display_name: p.device_id.clone(),
+                            kind: SoftBusDeviceKind::Phone,
+                            addr: p.addr.to_string(),
+                            quic_port: p.quic_port,
+                            trusted: true,
+                            capabilities: vec![
+                                SoftBusCapability::ClipboardSync,
+                                SoftBusCapability::TaskHandoff,
+                                SoftBusCapability::AudioSink,
+                                SoftBusCapability::FileDrop,
+                            ],
+                        })
+                        .collect()
+                };
+                let payload = SoftBusPeersPayload {
+                    local_device_id: self.device_id.clone(),
+                    peers,
+                    is_simulated: false,
+                };
+                Frame::with_json(MessageType::SoftBusPeersInfo, frame.request_id, &payload)
+                    .unwrap_or_else(|_| {
+                        Frame::new(
+                            MessageType::ErrorResponse,
+                            frame.request_id,
+                            b"encode error".to_vec(),
+                        )
+                    })
+            }
+            MessageType::SoftBusHandoffTask | MessageType::SoftBusClipboardSync => {
+                let Ok(env) = frame.parse_json::<SoftBusHandoffEnvelope>() else {
+                    return Frame::new(
+                        MessageType::ErrorResponse,
+                        frame.request_id,
+                        b"invalid handoff envelope".to_vec(),
+                    );
+                };
+                let hex_payload = hex::encode(env.state_json.as_bytes());
+                let res = self
+                    .do_handoff(&env.target_device_id, &env.app_id, &hex_payload)
+                    .await;
+                let ack = SoftBusHandoffAck {
+                    accepted: res.starts_with("OK"),
+                    target_device_id: env.target_device_id,
+                    detail: res.trim().to_string(),
+                };
+                Frame::with_json(MessageType::SoftBusHandoffResult, frame.request_id, &ack)
+                    .unwrap_or_else(|_| {
+                        Frame::new(
+                            MessageType::ErrorResponse,
+                            frame.request_id,
+                            b"encode error".to_vec(),
+                        )
+                    })
+            }
+            _ => Frame::new(
+                MessageType::ServiceStatusResponse,
+                frame.request_id,
+                b"ok".to_vec(),
+            ),
         }
     }
 

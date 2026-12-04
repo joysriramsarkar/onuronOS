@@ -25,7 +25,7 @@ impl Default for AnimState {
 
 pub fn update(state: &mut AnimState, ev: Ev) {
     match ev {
-        Ev::Click(id) if id == 1 => {
+        Ev::Click(1) => {
             state.target = if state.target >= 100.0 { 0.0 } else { 100.0 };
             state.velocity = 0.0;
             state.ticks = 0;

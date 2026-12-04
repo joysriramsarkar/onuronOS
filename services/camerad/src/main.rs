@@ -413,32 +413,32 @@ fn capture_v4l2_frame(_node: &str) -> Result<Vec<u8>, String> {
 
 fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
     let mut i = 0;
     while i + 3 <= bytes.len() {
         let b0 = bytes[i] as u32;
         let b1 = bytes.get(i + 1).copied().unwrap_or(0) as u32;
         let b2 = bytes.get(i + 2).copied().unwrap_or(0) as u32;
-        out.push(TABLE[((b0 >> 2) & 0x3f) as usize] as u8);
-        out.push(TABLE[(((b0 << 4) | (b1 >> 4)) & 0x3f) as usize] as u8);
-        out.push(TABLE[(((b1 << 2) | (b2 >> 6)) & 0x3f) as usize] as u8);
-        out.push(TABLE[(b2 & 0x3f) as usize] as u8);
+        out.push(TABLE[((b0 >> 2) & 0x3f) as usize]);
+        out.push(TABLE[(((b0 << 4) | (b1 >> 4)) & 0x3f) as usize]);
+        out.push(TABLE[(((b1 << 2) | (b2 >> 6)) & 0x3f) as usize]);
+        out.push(TABLE[(b2 & 0x3f) as usize]);
         i += 3;
     }
     let rem = bytes.len() % 3;
     if rem == 1 {
         let b0 = bytes[bytes.len() - 1] as u32;
-        out.push(TABLE[(b0 >> 2) as usize & 0x3f] as u8);
-        out.push(TABLE[(b0 << 4) as usize & 0x3f] as u8);
-        out.push(b'=' as u8);
-        out.push(b'=' as u8);
+        out.push(TABLE[(b0 >> 2) as usize & 0x3f]);
+        out.push(TABLE[(b0 << 4) as usize & 0x3f]);
+        out.push(b'=');
+        out.push(b'=');
     } else if rem == 2 {
         let b0 = bytes[bytes.len() - 2] as u32;
         let b1 = bytes[bytes.len() - 1] as u32;
-        out.push(TABLE[(b0 >> 2) as usize & 0x3f] as u8);
-        out.push(TABLE[(((b0 << 4) | (b1 >> 4)) & 0x3f) as usize] as u8);
-        out.push(TABLE[(b1 << 2) as usize & 0x3f] as u8);
-        out.push(b'=' as u8);
+        out.push(TABLE[(b0 >> 2) as usize & 0x3f]);
+        out.push(TABLE[(((b0 << 4) | (b1 >> 4)) & 0x3f) as usize]);
+        out.push(TABLE[(b1 << 2) as usize & 0x3f]);
+        out.push(b'=');
     }
     String::from_utf8(out).unwrap()
 }

@@ -313,6 +313,12 @@ pub struct NilTraceService {
     pub state: Arc<Mutex<TraceSessionState>>,
 }
 
+impl Default for NilTraceService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl NilTraceService {
     pub fn new() -> Self {
         let ftrace_path = find_ftrace_path();

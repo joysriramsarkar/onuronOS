@@ -1,5 +1,6 @@
 // runtime/nilrt/src/lib.rs — NilOS Runtime Core Modules
 pub mod cgroup;
+pub mod intent;
 pub mod lifecycle;
 pub mod permbroker;
 pub mod permissions;
@@ -8,6 +9,10 @@ pub mod seccomp;
 pub mod selinux;
 
 pub use cgroup::{attach_pid_to_cgroup, create_app_cgroup, CgroupLimits};
+pub use intent::{
+    parse_intent_uri, HandlerKind, IntentDispatchResult, IntentError, IntentHandler, IntentRouter,
+    IntentScheme, ParsedIntent, UpiPaymentIntent,
+};
 pub use permbroker::PermissionBroker;
 pub use permissions::{check_app_permissions, AppPolicy, PermissionDecision};
 pub use sandbox::{plan_sandbox_mounts, spawn_sandboxed, SandboxConfig};

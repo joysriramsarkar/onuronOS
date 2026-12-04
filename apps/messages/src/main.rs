@@ -101,36 +101,34 @@ pub fn update(state: &mut MessagesState, ev: Ev) {
             state.selected_contact = None;
             state.draft.clear();
         }
-        Ev::Click(10) => {
-            if !state.draft.is_empty() {
-                let text = state.draft.clone();
-                let contact = state
-                    .selected_contact
-                    .clone()
-                    .unwrap_or_else(|| "মা".to_string());
-                state.messages.push(Message {
-                    contact: contact.clone(),
-                    time: "এখন".to_string(),
-                    text: text.clone(),
-                    new: false,
-                });
-                state.draft.clear();
+        Ev::Click(10) if !state.draft.is_empty() => {
+            let text = state.draft.clone();
+            let contact = state
+                .selected_contact
+                .clone()
+                .unwrap_or_else(|| "মা".to_string());
+            state.messages.push(Message {
+                contact: contact.clone(),
+                time: "এখন".to_string(),
+                text: text.clone(),
+                new: false,
+            });
+            state.draft.clear();
 
-                let _ = std::fs::create_dir_all("/data/sms");
-                if let Ok(json) = serde_json::to_string_pretty(&state.messages) {
-                    let _ = std::fs::write("/data/sms/threads.json", json);
-                }
+            let _ = std::fs::create_dir_all("/data/sms");
+            if let Ok(json) = serde_json::to_string_pretty(&state.messages) {
+                let _ = std::fs::write("/data/sms/threads.json", json);
+            }
 
-                #[cfg(unix)]
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                if let Ok(mut s) =
+                    std::os::unix::net::UnixStream::connect("/run/nilos/telephony.sock")
                 {
-                    use std::io::Write;
-                    if let Ok(mut s) =
-                        std::os::unix::net::UnixStream::connect("/run/nilos/telephony.sock")
-                    {
-                        let _ = s.write_all(
-                            format!("AT+CMGS=\"{}\"\r\n{}\x1A", contact, text).as_bytes(),
-                        );
-                    }
+                    let _ = s.write_all(
+                        format!("AT+CMGS=\"{}\"\r\n{}\x1A", contact, text).as_bytes(),
+                    );
                 }
             }
         }

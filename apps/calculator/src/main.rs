@@ -113,13 +113,13 @@ pub fn update(state: &mut CalcState, ev: Ev) {
             state.operation = None;
             state.waiting_for_operand = true;
         }
-        Ev::Click(8324) => {
+        Ev::Click(8324)
             // ⌫
-            if !state.waiting_for_operand {
-                state.display.pop();
-                if state.display.is_empty() {
-                    state.display = "0".into();
-                }
+            if !state.waiting_for_operand =>
+        {
+            state.display.pop();
+            if state.display.is_empty() {
+                state.display = "0".into();
             }
         }
         _ => {}
