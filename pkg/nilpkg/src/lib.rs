@@ -5,6 +5,7 @@
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -56,8 +57,14 @@ pub fn compute_sha256(data: &[u8]) -> String {    let mut hasher = Sha256::new()
 
 /// Generate a new Ed25519 signing keypair
 pub fn generate_keypair() -> (SigningKey, VerifyingKey) {
-    let mut csprng = OsRng;
-    let signing_key = SigningKey::generate(&mut csprng);
+    // An Ed25519 secret key is a 32-byte seed that the crate expands with
+    // SHA-512, so OS randomness is the only requirement. Filling the seed here
+    // keeps this crate on `rand` 0.8 while the crypto crate moves to a newer
+    // `rand_core` (ed25519-dalek 3.x no longer ships a `generate` helper tied to
+    // the old rng traits).
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    let signing_key = SigningKey::from_bytes(&seed);
     let verifying_key = signing_key.verifying_key();
     (signing_key, verifying_key)
 }
