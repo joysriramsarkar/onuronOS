@@ -6,7 +6,7 @@
 > [`docs/design/ui-2.0.md`](../design/ui-2.0.md) (ADR-0011); the palette table
 > below describes 1.7 and no longer matches the shell.
 
-Source of truth: `অনুরণ ওএস — অ্যাপ UI ডিজাইন-png/` (35 screens × dark/light),
+Source of truth: `docs/design/অনুরণ ওএস — অ্যাপ UI ডিজাইন-png/` (35 screens × dark/light),
 780×1592 px each. The phone canvas used by `nilsim` is **390×796**, exactly half,
 so every metric below is *design px ÷ 2* and can be read straight against the art.
 

@@ -1,6 +1,6 @@
 // runtime/nilui/src/design.rs — OnuronOS Design System
 // Theme tokens from the official OnuronOS UI design system.
-// Source: কালো/আলো বিষয়ক UI ডিজাইন (Design folder PNG + PDF, same content)
+// Source: docs/design/অনুরণ ওএস — অ্যাপ UI ডিজাইন (PNG + PDF, same content)
 // Screen: 780x1592 @ 16:9 portrait, 120Hz, Bengali UI
 
 /// 32-bit ARGB color

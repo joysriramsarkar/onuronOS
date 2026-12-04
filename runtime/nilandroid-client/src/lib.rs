@@ -1,4 +1,4 @@
-// runtime/nilandroid-client/src/lib.rs — Android bridge client
+﻿// runtime/nilandroid-client/src/lib.rs — Android bridge client
 //
 // Talks to `nilandroidd` over `/run/nilos/android.sock` using the canonical
 // ONUR framed protocol. This is what the shell uses to start/stop the container
@@ -8,6 +8,8 @@
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
+
+    use nilprotocol::{Frame, MessageType};
 
 pub const ANDROID_SOCK: &str = "/run/nilos/android.sock";
 
@@ -166,3 +168,4 @@ impl AndroidBridge {
         Ok(false)
     }
 }
+

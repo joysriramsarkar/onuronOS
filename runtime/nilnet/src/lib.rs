@@ -1,4 +1,4 @@
-// runtime/nilnet/src/lib.rs — Client for the netd network service.
+﻿// runtime/nilnet/src/lib.rs — Client for the netd network service.
 //
 // The counterpart to `nilpower`: it replaces the shell's former direct reads of
 // `/sys/class/net`, which violated AGENTS.md §6. Network state is asked for over
@@ -66,6 +66,8 @@ impl NetClient {
     #[cfg(unix)]
     fn request_over_ipc() -> Option<nilprotocol::NetworkStatePayload> {
         use std::os::unix::net::UnixStream;
+
+    use nilprotocol::{Frame, MessageType};
 
         let req = Frame::new(MessageType::NetGetState, 1, Vec::new());
         for sock in socket_candidates() {
@@ -185,3 +187,4 @@ mod tests {
         assert!(dangling.active().is_none());
     }
 }
+

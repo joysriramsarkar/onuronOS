@@ -1,8 +1,9 @@
-// nilsim/src/main.rs — Onuron OS Desktop Mobile Simulator (Alap Framework & Figma 330x680)
+﻿// nilsim/src/main.rs — Onuron OS Desktop Mobile Simulator (Alap Framework & Figma 330x680)
 #![allow(dead_code, unused_variables, unused_imports)]
 
 mod apps;
 mod memories;
+mod nilsend;
 #[cfg(target_os = "windows")]
 mod nilbrowser;
 #[path = "../../services/nilimed/src/engine.rs"]
@@ -119,11 +120,6 @@ pub(crate) fn get_theme(pal: ui::Palette) -> Theme {
         },
     }
 }
-
-// Wi-Fi icon from Flaticon (566280), 18x13 alpha mask
-const WIFI_ICON: &[u8] = include_bytes!("../assets/icons/wifi.bin");
-const WIFI_W: usize = 18;
-const WIFI_H: usize = 13;
 
 // ─── Screen Enum ──────────────────────────────────────────────────────────────
 #[derive(Debug, Clone, PartialEq)]
@@ -1424,6 +1420,14 @@ struct SimState {
     browser_active_tab: usize,
     browser_next_tab_id: usize,
     browser_tab_scroll: i16,
+    /// Live page capabilities reported by the host view.
+    browser_can_back: bool,
+    browser_can_forward: bool,
+    /// Set only when the interactive host could not create the WebView. The
+    /// start page must say that instead of drawing a blank "page".
+    browser_webview_error: Option<String>,
+    /// Background NilSend jobs whose terminal lines are still in flight.
+    nilsend_jobs: Vec<std::sync::mpsc::Receiver<Vec<(String, u32)>>>,
 
     // ── OnuronOS 1.7 shell state (design-system screens) ────────────────────
     pub(crate) oobe_lang: usize,
@@ -1484,6 +1488,7 @@ struct SimState {
     pub(crate) sim_ime_lang: u8,
     pub(crate) show_touch_kbd: bool,
     pub(crate) kbd_symbols: bool,
+    pub(crate) kbd_bn_page: u8,
     pub(crate) alert_cap_summary: String,
     pub(crate) passkey_sig_preview: String,
 }
@@ -2160,6 +2165,10 @@ impl SimState {
             browser_active_tab: 0,
             browser_next_tab_id: 2,
             browser_tab_scroll: 0,
+            browser_can_back: false,
+            browser_can_forward: false,
+            browser_webview_error: None,
+            nilsend_jobs: Vec::new(),
 
             oobe_lang: 0,
             oobe_pin: String::new(),
@@ -2249,6 +2258,7 @@ impl SimState {
             sim_ime_lang: 0,
             show_touch_kbd: false,
             kbd_symbols: false,
+            kbd_bn_page: 0,
             alert_cap_summary: "Sachet CAP ১.২: কোনো সক্রিয় সতর্কতা নেই [SIMULATED]".into(),
             passkey_sig_preview: String::new(),
         }
@@ -3109,330 +3119,92 @@ impl SimState {
         self.browser_bookmarks.retain(|b| b.id != id);
     }
 
+    /// Bookmark the current page, or drop it if it is already bookmarked.
+    /// Returns whether the page is bookmarked afterwards.
+    fn browser_toggle_bookmark(&mut self) -> bool {
+        let url = self.browser_url.trim().to_string();
+        if url.is_empty() {
+            return false;
+        }
+        if let Some(pos) = self.browser_bookmarks.iter().position(|b| b.url == url) {
+            self.browser_bookmarks.remove(pos);
+            return false;
+        }
+        let title = self.browser_title.trim();
+        self.browser_bookmarks.push(Bookmark {
+            id: format!("bm{}", self.browser_bookmarks.len() + 1),
+            name: if title.is_empty() {
+                url.clone()
+            } else {
+                title.to_string()
+            },
+            url,
+            icon: "globe".into(),
+        });
+        true
+    }
+
+    fn browser_is_bookmarked(&self) -> bool {
+        let url = self.browser_url.trim();
+        !url.is_empty() && self.browser_bookmarks.iter().any(|b| b.url == url)
+    }
+
+    /// Routes an address or search to the real engine.
+    ///
+    /// The shell never invents page content: the host WebView navigates and
+    /// `WebViewCtx::sync_browser` folds the engine's real URL/title/loading
+    /// state back into this struct. (The old code built fake Google/Wikipedia
+    /// pages here; that is gone.)
     fn browser_fetch_live(&mut self, query_or_url: &str) {
         let clean = query_or_url.trim();
         if clean.is_empty() {
             return;
         }
 
-        self.browser_loading = true;
-        self.browser_progress = 0.3;
-        self.browser_show_history = false;
-        self.browser_show_bookmarks = false;
-
-        let is_google = clean == "google.com"
-            || clean == "www.google.com"
-            || clean == "https://google.com"
-            || clean == "http://google.com"
-            || clean == "https://www.google.com"
-            || clean == "http://www.google.com"
-            || clean == "google"
-            || clean == "গুগল";
-
-        let is_wiki = clean == "bn.wikipedia.org"
-            || clean == "wikipedia.org"
-            || clean == "https://bn.wikipedia.org"
-            || clean == "https://wikipedia.org"
-            || clean == "উইকি"
-            || clean == "উইকিপিডিয়া";
-
-        let is_ddg = clean == "duckduckgo.com"
-            || clean == "www.duckduckgo.com"
-            || clean == "https://duckduckgo.com"
-            || clean == "http://duckduckgo.com"
-            || clean == "https://www.duckduckgo.com"
-            || clean == "duckduckgo"
-            || clean == "ডাকডাক"
-            || clean == "ডাকডাকগো";
-
-        if is_google {
-            self.browser_url = "https://google.com".into();
-            self.browser_url_input = "https://google.com".into();
-            self.browser_cursor_pos = self.browser_url_input.chars().count();
-            self.browser_is_editing_url = false;
-            self.browser_title = "Google".into();
-            self.browser_status = "✓ SSL TLS 1.3 | 200 OK | Google Mobile".into();
-            self.browser_loading = false;
-            self.browser_progress = 1.0;
-            self.browser_scroll_offset = 0;
-
-            self.browser_web_lines = vec![
-                WebLine {
-                    text: "Google".into(),
-                    is_heading: true,
-                    color: COLOR_CYAN,
-                },
-                WebLine {
-                    text: "বিশ্বের বৃহত্তম তথ্যভাণ্ডার ও সার্চ ইঞ্জিন।".into(),
-                    is_heading: false,
-                    color: COLOR_TEXT_MED,
-                },
-                WebLine {
-                    text: "🔍 যেকোনো কিছু লিখে উপরের অ্যাড্রেস বারে 'গো' চাপুন।".into(),
-                    is_heading: true,
-                    color: COLOR_GREEN,
-                },
-                WebLine {
-                    text: "──────── ট্রেন্ডিং ও খবর ────────".into(),
-                    is_heading: false,
-                    color: COLOR_BORDER,
-                },
-                WebLine {
-                    text: "• অনুরণ ওএস (Onuron OS) আধুনিক বাংলা লিনাক্স অপারেটিং সিস্টেম উন্মোচিত।".into(),
-                    is_heading: false,
-                    color: COLOR_TEXT_HIGH,
-                },
-                WebLine {
-                    text: "• SoftBus ডিস্ট্রিবিউটেড পিয়ার-টু-পিয়ার মেশ নেটওয়ার্ক সক্রিয়।".into(),
-                    is_heading: false,
-                    color: COLOR_TEXT_HIGH,
-                },
-                WebLine {
-                    text: "• ভারতীয় সময় (IST UTC+5:30) অনুযায়ী সম্পূর্ণ বাংলা ক্যালেন্ডার।".into(),
-                    is_heading: false,
-                    color: COLOR_TEXT_HIGH,
-                },
-                WebLine {
-                    text: "───────────────────────────────".into(),
-                    is_heading: false,
-                    color: COLOR_BORDER,
-                },
-                WebLine {
-                    text: "Google offered in: বাংলা (ভারত) English हिन्दी".into(),
-                    is_heading: false,
-                    color: COLOR_AMBER,
-                },
-            ];
-
-            let entry = HistoryEntry {
-                url: self.browser_url.clone(),
-                title: self.browser_title.clone(),
-                time_str: get_ist_time_str(),
-            };
-            self.browser_history.insert(0, entry);
-            return;
-        }
-
-        if is_wiki {
-            self.browser_url = "https://bn.wikipedia.org".into();
-            self.browser_url_input = "https://bn.wikipedia.org".into();
-            self.browser_cursor_pos = self.browser_url_input.chars().count();
-            self.browser_is_editing_url = false;
-            self.browser_title = "উইকিপিডিয়া — মুক্ত বিশ্বকোষ".into();
-            self.browser_status = "✓ SSL TLS 1.3 | 200 OK | উইকিপিডিয়া".into();
-            self.browser_loading = false;
-            self.browser_progress = 1.0;
-            self.browser_scroll_offset = 0;
-
-            self.browser_web_lines = vec![
-                WebLine {
-                    text: "উইকিপিডিয়া — মুক্ত বিশ্বকোষ".into(),
-                    is_heading: true,
-                    color: COLOR_CYAN,
-                },
-                WebLine {
-                    text: "বাংলা ভাষায় সবার জন্য উন্মুক্ত একটি অনলাইন জ্ঞানকোষ।".into(),
-                    is_heading: false,
-                    color: COLOR_TEXT_MED,
-                },
-                WebLine {
-                    text: "✨ আজকের নির্বাচিত তথ্য:".into(),
-                    is_heading: true,
-                    color: COLOR_GREEN,
-                },
-                WebLine {
-                    text: "অপারেটিং সিস্টেম (OS) হলো একটি সিস্টেম সফটওয়্যার যা কম্পিউটারের হার্ডওয়্যার এবং সফটওয়্যার রিসোর্সগুলোর নিয়ন্ত্রণ ও সমন্বয় সাধন করে।".into(),
-                    is_heading: false,
-                    color: COLOR_TEXT_HIGH,
-                },
-                WebLine {
-                    text: "অনুরণ ওএস (Onuron OS) হলো আধুনিক মাইক্রোকার্নেল ও আলাপ ফ্রেমওয়ার্ক ভিত্তিক বাংলা অপারেটিং সিস্টেম।".into(),
-                    is_heading: false,
-                    color: COLOR_TEXT_HIGH,
-                },
-            ];
-
-            let entry = HistoryEntry {
-                url: self.browser_url.clone(),
-                title: self.browser_title.clone(),
-                time_str: get_ist_time_str(),
-            };
-            self.browser_history.insert(0, entry);
-            return;
-        }
-
-        if is_ddg {
-            self.browser_url = "https://duckduckgo.com".into();
-            self.browser_url_input = "https://duckduckgo.com".into();
-            self.browser_cursor_pos = self.browser_url_input.chars().count();
-            self.browser_is_editing_url = false;
-            self.browser_title = "DuckDuckGo — প্রাইভেসি ও নিরাপদ সার্চ".into();
-            self.browser_status = "✓ SSL TLS 1.3 | 200 OK | DuckDuckGo".into();
-            self.browser_loading = false;
-            self.browser_progress = 1.0;
-            self.browser_scroll_offset = 0;
-
-            self.browser_web_lines = vec![
-                WebLine {
-                    text: "DuckDuckGo — Privacy, Simplified.".into(),
-                    is_heading: true,
-                    color: COLOR_AMBER,
-                },
-                WebLine {
-                    text: "আমরা কোনো ব্যবহারকারীর ব্যক্তিগত তথ্য বা সার্চ হিস্ট্রি ট্র্যাক করি না।".into(),
-                    is_heading: false,
-                    color: COLOR_TEXT_MED,
-                },
-                WebLine {
-                    text: "🔍 যেকোনো কিছু লিখে উপরের সার্চ বারে 'গো' চাপুন।".into(),
-                    is_heading: true,
-                    color: COLOR_GREEN,
-                },
-                WebLine {
-                    text: "──────── প্রাইভেসি সুবিধা ────────".into(),
-                    is_heading: false,
-                    color: COLOR_BORDER,
-                },
-                WebLine {
-                    text: "• ট্র্যাকার ব্লক ও অ্যাড-ট্র্যাকিং সম্পূর্ণ প্রতিরোধ".into(),
-                    is_heading: false,
-                    color: COLOR_TEXT_HIGH,
-                },
-                WebLine {
-                    text: "• সম্পূর্ণ এনক্রিপ্টেড HTTPS সংযোগ".into(),
-                    is_heading: false,
-                    color: COLOR_TEXT_HIGH,
-                },
-                WebLine {
-                    text: "• জিরো-লগিং প্রাইভেট সার্চ ইঞ্জিন".into(),
-                    is_heading: false,
-                    color: COLOR_TEXT_HIGH,
-                },
-            ];
-
-            let entry = HistoryEntry {
-                url: self.browser_url.clone(),
-                title: self.browser_title.clone(),
-                time_str: get_ist_time_str(),
-            };
-            self.browser_history.insert(0, entry);
-            return;
-        }
-
-        let is_direct_url = clean.contains('.') && !clean.contains(' ');
-        let target_url = if is_direct_url {
-            if !clean.starts_with("http://") && !clean.starts_with("https://") {
-                format!("https://{}", clean)
-            } else {
-                clean.to_string()
-            }
+        let url = if clean.contains("://") {
+            clean.to_string()
+        } else if clean.contains('.') || clean.starts_with("localhost") {
+            format!("https://{clean}")
         } else {
-            let encoded = clean.replace(' ', "+");
-            format!("https://html.duckduckgo.com/html/?q={}", encoded)
-        };
-
-        self.browser_url = target_url.clone();
-        self.browser_url_input = target_url.clone();
-        self.browser_cursor_pos = self.browser_url_input.chars().count();
-        self.browser_is_editing_url = false;
-        self.browser_status = "লাইভ ইন্টারনেট থেকে লোড হচ্ছে...".into();
-        self.browser_scroll_offset = 0;
-
-        let out = Command::new("curl")
-            .args([
-                "-sL",
-                "-m",
-                "4",
-                "-A",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) NilOS/1.5",
-                &target_url,
-            ])
-            .output();
-
-        self.browser_loading = false;
-        self.browser_progress = 1.0;
-
-        match out {
-            Ok(res) if res.status.success() && !res.stdout.is_empty() => {
-                let html = String::from_utf8_lossy(&res.stdout);
-                self.browser_title = extract_html_title(&html);
-                self.browser_status = "✓ SSL TLS 1.3 | 200 OK | লাইভ ওয়েব".into();
-
-                let mut web_lines = Vec::new();
-                let decoded_title = decode_html_entities(&self.browser_title);
-
-                web_lines.push(WebLine {
-                    text: decoded_title,
-                    is_heading: true,
-                    color: COLOR_CYAN,
-                });
-
-                let clean_text = clean_html_to_text(&html);
-
-                for raw_line in clean_text.lines() {
-                    let trimmed = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if trimmed.len() > 3
-                        && !trimmed.starts_with('{')
-                        && !trimmed.starts_with("function")
-                        && !trimmed.contains("var ")
-                        && !trimmed.contains("document.")
-                        && !trimmed.contains("window.")
-                        && !trimmed.contains("Cookies")
-                        && !trimmed.contains("CSS")
-                        && !trimmed.contains("@media")
-                    {
-                        let is_h = trimmed.len() < 50
-                            && (trimmed.contains("Result")
-                                || trimmed.contains("Search")
-                                || trimmed.contains("উইকিপিডিয়া")
-                                || trimmed.contains("About")
-                                || trimmed.contains("Title"));
-                        web_lines.push(WebLine {
-                            text: trimmed,
-                            is_heading: is_h,
-                            color: if is_h { COLOR_GREEN } else { COLOR_TEXT_HIGH },
-                        });
+            let query: String = clean
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || "-_.~".contains(c) {
+                        c.to_string()
+                    } else {
+                        c.to_string()
+                            .bytes()
+                            .map(|b| format!("%{b:02X}"))
+                            .collect()
                     }
-                }
-
-                if web_lines.is_empty() {
-                    web_lines.push(WebLine {
-                        text: format!("পৃষ্ঠা সফলভাবে লোড হয়েছে: {}", target_url),
-                        is_heading: false,
-                        color: COLOR_GREEN,
-                    });
-                }
-
-                self.browser_web_lines = web_lines;
-            }
-            _ => {
-                self.browser_status = "অফলাইন / সংযোগ ত্রুটি".into();
-                self.browser_title = format!("{} (অফলাইন)", target_url);
-                self.browser_web_lines = vec![
-                    WebLine {
-                        text: "ওয়েবসাইট সরাসরি লোড করা যায়নি।".into(),
-                        is_heading: true,
-                        color: COLOR_RED,
-                    },
-                    WebLine {
-                        text: "অনুগ্রহ করে আপনার ইন্টারনেট সংযোগ বা URL ঠিকানাটি চেক করুন।".into(),
-                        is_heading: false,
-                        color: COLOR_TEXT_MED,
-                    },
-                ];
-            }
-        }
-
-        let entry = HistoryEntry {
-            url: self.browser_url.clone(),
-            title: self.browser_title.clone(),
-            time_str: get_ist_time_str(),
+                })
+                .collect();
+            format!("https://duckduckgo.com/html/?q={query}")
         };
-        self.browser_history.insert(0, entry);
-        if self.browser_history.len() > 100 {
-            self.browser_history.truncate(100);
+
+        self.browser_url = url.clone();
+        self.browser_url_input = url.clone();
+        self.browser_cursor_pos = url.chars().count();
+        self.browser_title = url.clone();
+        self.browser_is_editing_url = false;
+        self.browser_page_open = true;
+        self.browser_pending_nav = Some(url.clone());
+        self.browser_loading = true;
+        self.browser_progress = 0.0;
+        self.browser_status = "লোড হচ্ছে…".into();
+
+        if self.browser_history.last().map(|h| h.url != url).unwrap_or(true) {
+            self.browser_history.push(HistoryEntry {
+                url,
+                title: clean.to_string(),
+                time_str: get_ist_date_str(),
+            });
+            if self.browser_history.len() > 40 {
+                self.browser_history.remove(0);
+            }
         }
     }
+
 
     fn term_char_count(&self) -> usize {
         self.term_input.chars().count()
@@ -3481,6 +3253,79 @@ impl SimState {
             1 => "বাংলা",
             2 => "হিন্দি",
             _ => "EN",
+        }
+    }
+
+    fn active_ime_buf_and_cursor(&self) -> Option<(&str, usize)> {
+        match self.screen {
+            Screen::AppMessages => {
+                if self.sms_composing {
+                    if self.sms_focus_to && self.sms_selected_idx.is_none() {
+                        Some((&self.sms_input_to, self.sms_input_to.chars().count()))
+                    } else {
+                        Some((&self.sms_input_body, self.sms_input_body.chars().count()))
+                    }
+                } else if self.search_focused {
+                    Some((&self.search_query, self.search_query.chars().count()))
+                } else {
+                    None
+                }
+            }
+            Screen::AppNotes => {
+                if self.notes_editing {
+                    if self.notes_editing_title {
+                        Some((&self.notes_edit_title, self.notes_edit_title.chars().count()))
+                    } else {
+                        Some((&self.notes_edit_content, self.notes_cursor_pos))
+                    }
+                } else if self.search_focused {
+                    Some((&self.search_query, self.search_query.chars().count()))
+                } else {
+                    None
+                }
+            }
+            Screen::AppNilPkg if self.search_focused => {
+                Some((&self.search_query, self.search_query.chars().count()))
+            }
+            Screen::AppAndroid
+                if self.android_running_app.is_none() && self.android_search_focused =>
+            {
+                Some((
+                    &self.android_search_query,
+                    self.android_search_query.chars().count(),
+                ))
+            }
+            Screen::AppPhone if self.phone_saving_contact => Some((
+                &self.phone_contact_name_input,
+                self.phone_contact_name_input.chars().count(),
+            )),
+            _ => None,
+        }
+    }
+
+    /// Returns `(ascii_word, converted_word)` for the trailing ASCII phonetic
+    /// word before the cursor in the currently focused input field when
+    /// `sim_ime_lang > 0`, so the touch keyboard can show a live candidate chip.
+    pub(crate) fn ime_live_preview(&self) -> Option<(String, String)> {
+        let lang = match self.sim_ime_lang {
+            1 => nilimed_engine::ImeLanguage::Bengali,
+            2 => nilimed_engine::ImeLanguage::Hindi,
+            _ => return None,
+        };
+        let (buf, cursor) = self.active_ime_buf_and_cursor()?;
+        let chars: Vec<char> = buf.chars().collect();
+        let cur = cursor.min(chars.len());
+        let mut start = cur;
+        while start > 0 && chars[start - 1].is_ascii_alphabetic() {
+            start -= 1;
+        }
+        if start < cur {
+            let word: String = chars[start..cur].iter().collect();
+            let engine = nilimed_engine::PhoneticEngine::new();
+            let converted = engine.transliterate_with_lang(&word, lang);
+            Some((word, converted))
+        } else {
+            None
         }
     }
 
@@ -3783,13 +3628,7 @@ impl SimState {
                     self.search_query.pop();
                 }
             }
-            Screen::AppCalculator => {
-                if self.calc_expr.chars().count() > 1 {
-                    self.calc_expr.pop();
-                } else {
-                    self.calc_expr = "০".into();
-                }
-            }
+            Screen::AppCalculator => self.exec_calc_press("⌫"),
             Screen::Lockscreen => {
                 if self.lock_mode == 1 {
                     self.password_input.pop();
@@ -3923,6 +3762,41 @@ impl SimState {
         }
     }
 
+    /// Folds finished background NilSend work into the terminal. Called once
+    /// per frame; the network call itself never runs on the UI thread.
+    fn poll_nilsend_jobs(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let jobs = std::mem::take(&mut self.nilsend_jobs);
+        let mut still_running = Vec::new();
+        for rx in jobs {
+            match rx.try_recv() {
+                Ok(lines) => {
+                    for (line, color) in lines {
+                        self.push_term_line(line, color);
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.push_term_line("[FAIL] NilSend worker বন্ধ হয়ে গেছে".into(), COLOR_RED);
+                }
+                Err(TryRecvError::Empty) => still_running.push(rx),
+            }
+        }
+        self.nilsend_jobs = still_running;
+    }
+
+    /// Waits for background NilSend work (headless `--terminal-cmd`), so the
+    /// command's output is complete before the process prints it.
+    fn wait_nilsend_jobs(&mut self, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        while !self.nilsend_jobs.is_empty() && std::time::Instant::now() < deadline {
+            self.poll_nilsend_jobs();
+            if self.nilsend_jobs.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     fn short_cwd(&self) -> String {
         disk_to_prompt_display(&self.storage_root, &self.term_cwd)
     }
@@ -4020,8 +3894,15 @@ impl SimState {
     }
 
     fn exec_calc_press(&mut self, btn: &str) {
-        if btn == "C" {
+        if btn == "AC" || btn == "C" {
             self.calc_expr = "০".into();
+            self.calc_result.clear();
+        } else if btn == "⌫" {
+            if self.calc_expr.chars().count() > 1 {
+                self.calc_expr.pop();
+            } else {
+                self.calc_expr = "০".into();
+            }
             self.calc_result.clear();
         } else if btn == "=" {
             let ascii_expr = self
@@ -4078,6 +3959,7 @@ impl SimState {
                 && btn != "."
                 && btn != "+"
                 && btn != "-"
+                && btn != "−"
                 && btn != "×"
                 && btn != "÷"
                 && btn != "%"
@@ -4136,10 +4018,13 @@ impl SimState {
             return;
         }
 
-        let prompt = format!("joy@onuron:{}$ {}", self.short_cwd(), cmd);
+        // Never echo a password typed as `nilsend login <user> <password>`:
+        // it would otherwise sit in the scrollback and the history buffer.
+        let shown_cmd = redact_term_command(cmd);
+        let prompt = format!("joy@onuron:{}$ {}", self.short_cwd(), shown_cmd);
         self.push_term_line(prompt, COLOR_CYAN);
 
-        self.term_history.push(cmd.to_string());
+        self.term_history.push(shown_cmd.clone());
         self.term_history_idx = None;
         self.term_scroll_offset = 0;
 
@@ -4151,6 +4036,26 @@ impl SimState {
                 self.push_term_line("[*] মিডিয়া চালাতে ব্রাউজারে খুলুন।".into(), COLOR_TEXT_MED);
             }
             self.screen = Screen::AppBrowser;
+            return;
+        }
+
+        // Builtin: NilSend — NilLang app that posts to Matrix through the host
+        // `matrix.send` binding (ADR-0014). Network work runs on a worker
+        // thread; the lines it produces are folded in by the frame loop.
+        if cmd == "nilsend" || cmd.starts_with("nilsend ") {
+            match nilsend::run_terminal(cmd, &self.storage_root) {
+                nilsend::Outcome::Immediate(lines) => {
+                    for (line, color) in lines {
+                        self.push_term_line(line, color);
+                    }
+                }
+                nilsend::Outcome::Pending { ack, rx } => {
+                    for (line, color) in ack {
+                        self.push_term_line(line, color);
+                    }
+                    self.nilsend_jobs.push(rx);
+                }
+            }
             return;
         }
 
@@ -4282,6 +4187,14 @@ impl SimState {
                 "  nano [file], python, vlc [file], nilpkg [list|install], browser [url]".into(),
                 COLOR_AMBER,
             );
+            self.push_term_line(
+                "  nilsend <বার্তা> | login | rooms | whoami | build | install | info".into(),
+                COLOR_AMBER,
+            );
+            self.push_term_line(
+                "           — NilLang অ্যাপ দিয়ে Matrix-এ পাঠান (nilsend help)".into(),
+                COLOR_AMBER,
+            );
             return;
         }
 
@@ -4292,26 +4205,46 @@ impl SimState {
         }
 
         if cmd == "free" || cmd.starts_with("free ") {
-            self.push_term_line(
-                "        total   used   free  cache  avail".into(),
-                COLOR_CYAN,
-            );
-            self.push_term_line(
-                "Mem:    4.0Gi  1.2Gi  2.1Gi  720Mi  2.8Gi".into(),
-                COLOR_GREEN,
-            );
-            self.push_term_line(
-                "Swap:   2.0Gi   64Mi  1.9Gi    0B   1.9Gi".into(),
-                COLOR_TEXT_HIGH,
-            );
+            // Report the machine this simulator is actually running on, not a
+            // made-up phone. If the host cannot be read, say so.
+            match host_memory() {
+                Some((total, available, swap_total, swap_free)) => {
+                    let mib = |kb: u64| kb as f64 / 1024.0;
+                    self.push_term_line(
+                        "              total      used      free  available".into(),
+                        COLOR_CYAN,
+                    );
+                    self.push_term_line(
+                        format!(
+                            "Mem:    {:8.1}Mi {:8.1}Mi {:8.1}Mi {:8.1}Mi",
+                            mib(total),
+                            mib(total.saturating_sub(available)),
+                            mib(available),
+                            mib(available)
+                        ),
+                        COLOR_GREEN,
+                    );
+                    self.push_term_line(
+                        format!(
+                            "Swap:   {:8.1}Mi {:8.1}Mi {:8.1}Mi",
+                            mib(swap_total),
+                            mib(swap_total.saturating_sub(swap_free)),
+                            mib(swap_free)
+                        ),
+                        COLOR_TEXT_HIGH,
+                    );
+                    self.push_term_line("[simulator host]".to_string(), COLOR_TEXT_MED);
+                }
+                None => self.push_term_line(
+                    "[SIMULATED] হোস্টের মেমরি পড়া যায়নি — কোনো সংখ্যা বানানো হয়নি".into(),
+                    COLOR_AMBER,
+                ),
+            }
             return;
         }
 
         if cmd == "uname" || cmd.starts_with("uname ") {
-            self.push_term_line(
-                "Linux onuron 6.12.0-lts #1 SMP PREEMPT aarch64 NilOS".into(),
-                COLOR_GREEN,
-            );
+            self.push_term_line(host_uname(), COLOR_GREEN);
             return;
         }
 
@@ -4673,9 +4606,17 @@ fn eval_simple_math(expr: &str) -> Result<f64, ()> {
         return Err(());
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum MathFn {
+        Sqrt,
+        Sin,
+        Cos,
+    }
+
     #[derive(Clone, PartialEq)]
     enum Tok {
         Num(f64),
+        Fn(MathFn),
         Plus,
         Minus,
         Mul,
@@ -4716,6 +4657,28 @@ fn eval_simple_math(expr: &str) -> Result<f64, ()> {
             ')' => {
                 tokens.push(Tok::RParen);
                 i += 1;
+            }
+            'π' => {
+                tokens.push(Tok::Num(std::f64::consts::PI));
+                i += 1;
+            }
+            '√' => {
+                tokens.push(Tok::Fn(MathFn::Sqrt));
+                i += 1;
+            }
+            c if c.is_ascii_alphabetic() => {
+                let start = i;
+                while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                let ident: String = chars[start..i].iter().collect();
+                match ident.to_ascii_lowercase().as_str() {
+                    "sin" => tokens.push(Tok::Fn(MathFn::Sin)),
+                    "cos" => tokens.push(Tok::Fn(MathFn::Cos)),
+                    "sqrt" => tokens.push(Tok::Fn(MathFn::Sqrt)),
+                    "pi" => tokens.push(Tok::Num(std::f64::consts::PI)),
+                    _ => return Err(()),
+                }
             }
             c if c.is_ascii_digit() || c == '.' => {
                 let start = i;
@@ -4776,6 +4739,10 @@ fn eval_simple_math(expr: &str) -> Result<f64, ()> {
                         }
                         l %= r;
                     }
+                    Tok::Num(_) | Tok::LParen | Tok::Fn(_) => {
+                        // Implicit multiplication: 2π, 2(3), (2)(3), 64√(16), 2sin(0)
+                        l *= self.factor()?;
+                    }
                     _ => break,
                 }
             }
@@ -4797,6 +4764,15 @@ fn eval_simple_math(expr: &str) -> Result<f64, ()> {
                 Tok::Num(n) => {
                     self.pos += 1;
                     Ok(n)
+                }
+                Tok::Fn(func) => {
+                    self.pos += 1;
+                    let arg = self.factor()?;
+                    Ok(match func {
+                        MathFn::Sqrt => arg.sqrt(),
+                        MathFn::Sin => arg.sin(),
+                        MathFn::Cos => arg.cos(),
+                    })
                 }
                 Tok::LParen => {
                     self.pos += 1;
@@ -4822,25 +4798,6 @@ fn eval_simple_math(expr: &str) -> Result<f64, ()> {
     }
 }
 
-fn draw_wifi_png(p: &mut FramePainter, x: i16, y: i16, color: u32) {
-    for dy in 0..WIFI_H {
-        for dx in 0..WIFI_W {
-            let a = WIFI_ICON[(dy * WIFI_W + dx) * 4 + 3];
-            if a > 0 {
-                p.blend_px(x + dx as i16, y + dy as i16, color, a);
-            }
-        }
-    }
-}
-
-fn draw_location_pin(p: &mut FramePainter, x: i16, y: i16, color: u32, cutout_bg: u32) {
-    p.fill_rounded_rect(x, y, 11, 11, 5, color);
-    p.fill_rect(x + 2, y + 9, 7, 2, color);
-    p.fill_rect(x + 3, y + 11, 5, 1, color);
-    p.fill_rect(x + 4, y + 12, 3, 1, color);
-    p.fill_rounded_rect(x + 4, y + 3, 3, 3, 1, cutout_bg);
-}
-
 fn seg_dist(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
     let vx = x2 - x1;
     let vy = y2 - y1;
@@ -4851,127 +4808,6 @@ fn seg_dist(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
     let dx = px - (x1 + t * vx);
     let dy = py - (y1 + t * vy);
     (dx * dx + dy * dy).sqrt()
-}
-
-fn draw_bluetooth_icon(p: &mut FramePainter, x: i16, y: i16, color: u32) {
-    // True Bluetooth rune: vertical stem + crossing X + upper/lower right arms
-    let segs = [
-        (7.5f32, 1.0f32, 7.5f32, 15.0f32), // vertical stem
-        (7.5, 1.0, 12.5, 4.75),            // top-right arm
-        (12.5, 4.75, 2.5, 11.75),          // diagonal top-right to bottom-left
-        (2.5, 4.25, 12.5, 11.25),          // diagonal top-left to bottom-right
-        (12.5, 11.25, 7.5, 15.0),          // bottom-right arm
-    ];
-    for dy in 0..16i16 {
-        for dx in 0..16i16 {
-            let px = dx as f32 + 0.5;
-            let py = dy as f32 + 0.5;
-            let mut d = f32::MAX;
-            for &(x1, y1, x2, y2) in segs.iter() {
-                d = d.min(seg_dist(px, py, x1, y1, x2, y2));
-            }
-            let cov = (1.0 - (d - 0.72).max(0.0)).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                p.blend_px(x + dx, y + dy, color, (cov * 255.0) as u8);
-            }
-        }
-    }
-}
-fn draw_tower_bars(
-    p: &mut FramePainter,
-    x: i16,
-    base_y: i16,
-    state: &SimState,
-    on_col: u32,
-    off_col: u32,
-) {
-    for i in 0..4i16 {
-        let h = 3 + i * 2;
-        let filled = (i as u8) < state.cellular_signal_level;
-        let col = if filled { on_col } else { off_col };
-        p.fill_rect(x + i * 5, base_y - h, 3, h as u16, col);
-    }
-}
-fn render_status_bar(p: &mut FramePainter, state: &SimState) {
-    let th = ui::tp(p);
-    let pw = p.width as i16;
-    p.fill_rect(0, 0, p.width as u16, 32, th.bg);
-    p.fill_rect(0, 31, p.width as u16, 1, th.border);
-
-    // Keep the legacy shell's status strip compatible with the redesigned
-    // shell: tapping the clock/left side always opens the notification shade.
-    // This was previously only registered by ui::status_bar(), so Terminal,
-    // Memories and the call screen silently lost the old affordance.
-    p.register_button(0, 2, 210, 30, "open_control");
-
-    // Time (left)
-    let time_str = get_ist_time_str();
-    p.draw_text_smooth(12, 8, 13.0, &time_str, th.text, true);
-
-    // Battery (far right), then signal bars, generation label to the LEFT of
-    // bars, and wifi / bluetooth / location shifted left ~18px so zero icons collide.
-    let bat_x: i16 = pw - 30;
-    let tower_x: i16 = bat_x - 28;
-    let gen_x: i16 = tower_x - 21;
-    let wifi_x: i16 = gen_x - 26;
-    let bt_x: i16 = wifi_x - 22;
-    let loc_x: i16 = bt_x - 19;
-
-    // Location / Bluetooth indicators (interactive toggles, matching status bar icon color)
-    let loc_col = if state.location_enabled {
-        th.text
-    } else {
-        th.dim
-    };
-    draw_location_pin(p, loc_x, 9, loc_col, th.bg);
-    p.register_button(loc_x - 3, 4, 18, 24, "toggle_location");
-
-    let bt_col = if state.bt_enabled { th.text } else { th.dim };
-    draw_bluetooth_icon(p, bt_x, 8, bt_col);
-    p.register_button(bt_x - 3, 4, 20, 24, "toggle_bt");
-
-    // Wi-Fi (Flaticon 566280)
-    let wifi_col = if state.wifi_enabled { th.text } else { th.dim };
-    draw_wifi_png(p, wifi_x, 9, wifi_col);
-    p.register_button(wifi_x - 4, 4, 26, 24, "toggle_wifi");
-
-    // Cellular generation tag cleanly to the LEFT of the signal bars
-    let cell_col = if state.cellular_enabled {
-        th.text
-    } else {
-        th.dim
-    };
-    let gen = match state.cellular_signal_level {
-        4 | 3 => "৫জি",
-        2 => "৪জি",
-        1 => "৩জি",
-        _ => "—",
-    };
-    let gw = p.text_width(8.5, gen, false);
-    p.draw_text_smooth((tower_x - 4 - gw).min(gen_x), 11, 8.5, gen, cell_col, false);
-    draw_tower_bars(p, tower_x, 23, state, cell_col, th.border);
-
-    p.fill_rounded_rect(bat_x, 10, 24, 12, 2, th.card);
-    p.draw_rect_outline(bat_x, 10, 24, 12, th.dim);
-    p.fill_rect(bat_x + 24, 13, 2, 6, th.dim);
-    let fill_w = ((state.battery_level as i16 * 18) / 100).clamp(2, 18);
-    let fill_color = if state.battery_level <= 20 {
-        th.danger
-    } else if state.battery_level <= 40 {
-        th.warn
-    } else {
-        th.ok
-    };
-    p.fill_rounded_rect(bat_x + 2, 12, fill_w as u16, 8, 1, fill_color);
-    if state.battery_charging {
-        let bx = bat_x + 10;
-        let by = 13;
-        p.fill_rect(bx + 1, by, 3, 2, th.accent);
-        p.fill_rect(bx - 1, by + 2, 5, 2, th.accent);
-        p.fill_rect(bx, by + 4, 3, 2, th.accent);
-    }
-    p.register_button(0, 0, (loc_x - 6) as u16, 32, "toggle_island");
-    p.register_button(bat_x - 2, 4, 32, 24, "toggle_battery_charge");
 }
 fn render_bottom_nav(p: &mut FramePainter, _current: &Screen) {
     let th = ui::tp(p);
@@ -5718,6 +5554,49 @@ fn export_ui(
             );
         }
     }
+
+    // The open page owns a live toolbar (history availability, bookmark state,
+    // loading bar) and, when the host has no WebView2, an explicit failure
+    // card. Neither state appears on the start-page art, so export them too.
+    let dark = ui::Palette::Dark;
+    state.dark_mode = true;
+    state.amoled = false;
+    state.theme_mode = 1;
+    state.screen = Screen::AppBrowser;
+    state.browser_page_open = true;
+    state.browser_title = "উইকিপিডিয়া, মুক্ত বিশ্বকোষ".into();
+    state.browser_url = "https://bn.m.wikipedia.org/wiki/বাংলা_ভাষা".into();
+    state.browser_url_input = state.browser_url.clone();
+
+    let page_variants: [(&str, bool, bool, bool, bool); 3] = [
+        ("browser_page", false, false, false, false),
+        ("browser_page_nav", true, true, true, false),
+        ("browser_page_no_webview", false, false, false, true),
+    ];
+    for (name, can_back, can_forward, loading, no_webview) in page_variants {
+        state.browser_can_back = can_back;
+        state.browser_can_forward = can_forward;
+        state.browser_loading = loading;
+        state.browser_webview_error = if no_webview {
+            Some("WebView2 রানটাইম পাওয়া যায়নি (0x80070002)".into())
+        } else {
+            None
+        };
+        buffer.fill(get_theme(dark).bg);
+        {
+            let mut painter =
+                FramePainter::new(&mut buffer, SCREEN_WIDTH, SCREEN_HEIGHT, fonts, dark);
+            paint_screen(&mut painter, state);
+        }
+        save_bmp(
+            &out_dir.join(format!("{name}.bmp")),
+            &buffer,
+            SCREEN_WIDTH,
+            SCREEN_HEIGHT,
+        );
+    }
+    state.browser_page_open = false;
+    state.browser_webview_error = None;
     Ok(())
 }
 
@@ -5767,20 +5646,14 @@ fn paint_screen(painter: &mut FramePainter, state: &SimState) {
         Screen::Oobe(step) => screens::render_oobe(painter, state, *step),
     }
 
-    // Chrome. Terminal and Memories keep their original status bar and
-    // navigation bar (they are out of scope for the 1.7 redesign); every
-    // redesigned screen draws the design-system status bar instead.
-    let legacy_chrome = matches!(
+    // Unified design-system status bar across ALL screens; legacy screens
+    // still keep their floating bottom navigation capsule.
+    ui::status_bar(painter, state);
+    if matches!(
         state.screen,
-        Screen::AppTerminal | Screen::AppMemories | Screen::NanoEditor | Screen::InCall
-    );
-    if legacy_chrome {
-        render_status_bar(painter, state);
-        if state.screen != Screen::NanoEditor {
-            render_bottom_nav(painter, &state.screen);
-        }
-    } else {
-        ui::status_bar(painter, state);
+        Screen::AppTerminal | Screen::AppMemories | Screen::InCall
+    ) {
+        render_bottom_nav(painter, &state.screen);
     }
 
     // Gesture navigation capsule (hidden on lock/OOBE/legacy screens).
@@ -5831,6 +5704,10 @@ pub struct WebViewCtx {
     sandboxes: std::collections::HashMap<String, nilbrowser::chromium::NilBrowser>,
     #[cfg(target_os = "windows")]
     hwnd: isize,
+    /// Last `NavState::revision` applied to `SimState`, so the per-frame sync
+    /// does no work when the page has not changed.
+    #[cfg(target_os = "windows")]
+    last_nav_revision: u64,
 }
 
 impl WebViewCtx {
@@ -5846,6 +5723,7 @@ impl WebViewCtx {
             browser,
             sandboxes,
             hwnd,
+            last_nav_revision: 0,
         }
     }
 
@@ -5858,6 +5736,7 @@ impl WebViewCtx {
             browser: None,
             sandboxes: std::collections::HashMap::new(),
             hwnd: 0,
+            last_nav_revision: 0,
         }
     }
 
@@ -5865,6 +5744,132 @@ impl WebViewCtx {
     #[allow(dead_code)]
     pub fn headless() -> Self {
         Self {}
+    }
+
+    /// Whether a real host view exists. The start page says so when it does
+    /// not, instead of drawing an empty rectangle that looks like a blank site.
+    pub fn has_browser(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.browser.is_some()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    /// Copy the live page state (URL after redirects, real title, loading,
+    /// history availability, last failure) into the shell state.
+    pub(crate) fn sync_browser(&mut self, state: &mut SimState) {
+        #[cfg(target_os = "windows")]
+        {
+            let Some(browser) = self.browser.as_ref() else {
+                return;
+            };
+            // A navigation requested in this frame has not reached the engine
+            // yet; keep the optimistic state the user just caused.
+            if state.browser_pending_nav.is_some() {
+                return;
+            }
+            let nav = nilbrowser::chromium::nav_state(browser);
+            if nav.revision == self.last_nav_revision {
+                return;
+            }
+            self.last_nav_revision = nav.revision;
+            if std::env::var("ONURON_TRACE").is_ok() {
+                println!(
+                    "[nav] rev={} loading={} back={} forward={} err={:?} url={} title={}",
+                    nav.revision,
+                    nav.is_loading,
+                    nav.can_back,
+                    nav.can_forward,
+                    nav.last_error,
+                    nav.url,
+                    nav.title
+                );
+            }
+
+            if !nav.url.is_empty() && nav.url != state.browser_url {
+                state.browser_url = nav.url.clone();
+                state.browser_url_input = nav.url.clone();
+                state.browser_cursor_pos = nav.url.chars().count();
+            }
+            if !nav.title.is_empty() {
+                state.browser_title = nav.title.clone();
+            }
+            state.browser_loading = nav.is_loading;
+            state.browser_progress = if nav.is_loading { 0.5 } else { 1.0 };
+            state.browser_can_back = nav.can_back;
+            state.browser_can_forward = nav.can_forward;
+            state.browser_status = match &nav.last_error {
+                Some(reason) => reason.clone(),
+                None if nav.is_loading => "Loading…".to_string(),
+                None => format!("{} ✓", nav.url),
+            };
+
+            // A finished navigation is a visited page: record it once, and keep
+            // the active tab's label in step with the real document title.
+            if !nav.is_loading && !nav.url.is_empty() {
+                let already = state
+                    .browser_history
+                    .last()
+                    .map(|h| h.url == nav.url)
+                    .unwrap_or(false);
+                if !already {
+                    state.browser_history.push(HistoryEntry {
+                        url: nav.url.clone(),
+                        title: if nav.title.is_empty() {
+                            nav.url.clone()
+                        } else {
+                            nav.title.clone()
+                        },
+                        time_str: get_ist_date_str(),
+                    });
+                    if state.browser_history.len() > 40 {
+                        state.browser_history.remove(0);
+                    }
+                }
+                if state.browser_active_tab < state.browser_tabs.len() {
+                    state.browser_tabs[state.browser_active_tab].url = nav.url.clone();
+                    if !nav.title.is_empty() {
+                        state.browser_tabs[state.browser_active_tab].title = nav.title;
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = state;
+    }
+
+    /// Go back in the page's own history. Returns false when there is nothing
+    /// to go back to, which is the caller's signal to leave the page.
+    pub fn back_main(&mut self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(ref browser) = self.browser {
+                return nilbrowser::chromium::back(browser);
+            }
+            false
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    pub fn forward_main(&mut self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(ref browser) = self.browser {
+                return nilbrowser::chromium::forward(browser);
+            }
+            false
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
     }
 
     /// Evaluate `js` in the main embedded view and every sandbox.
@@ -5895,13 +5900,6 @@ impl WebViewCtx {
         #[cfg(target_os = "windows")]
         if let Some(ref b) = self.browser {
             let _ = nilbrowser::chromium::reload(b);
-        }
-    }
-
-    pub fn back_main(&mut self) {
-        #[cfg(target_os = "windows")]
-        if let Some(ref b) = self.browser {
-            let _ = nilbrowser::chromium::go_back(b);
         }
     }
 
@@ -5966,7 +5964,20 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
     if apps::handle_action(state, id) {
         return true;
     }
-    if id == "home_page_toggle" {
+    if id == "browser:back" {
+        // Real page history first. At the start of history (or with no host
+        // view at all) "back" leaves the page, which is what the chevron in
+        // the top bar of a phone browser does.
+        if !wv.back_main() {
+            state.browser_page_open = false;
+            state.browser_is_editing_url = false;
+            state.show_touch_kbd = false;
+            state.browser_can_back = false;
+            state.browser_can_forward = false;
+        }
+    } else if id == "browser:forward" {
+        let _ = wv.forward_main();
+    } else if id == "home_page_toggle" {
         state.home_page = if state.home_page == 0 { 1 } else { 0 };
     } else if id == "home_page_next" {
         state.home_page = 1;
@@ -7021,6 +7032,98 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
     true
 }
 
+/// Host memory in kB: (total, available, swap total, swap free).
+/// `None` when the platform has no readable source — the terminal then says so
+/// instead of printing invented numbers.
+#[cfg(target_os = "windows")]
+fn host_memory() -> Option<(u64, u64, u64, u64)> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GlobalMemoryStatusEx(&mut status) }.is_err() {
+        return None;
+    }
+    Some((
+        status.ullTotalPhys / 1024,
+        status.ullAvailPhys / 1024,
+        status.ullTotalPageFile.saturating_sub(status.ullTotalPhys) / 1024,
+        status.ullAvailPageFile.saturating_sub(status.ullAvailPhys) / 1024,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn host_memory() -> Option<(u64, u64, u64, u64)> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let field = |key: &str| -> u64 {
+        text.lines()
+            .find(|line| line.starts_with(key))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    Some((
+        field("MemTotal:"),
+        field("MemAvailable:"),
+        field("SwapTotal:"),
+        field("SwapFree:"),
+    ))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn host_memory() -> Option<(u64, u64, u64, u64)> {
+    None
+}
+
+/// The machine this process actually runs on. The shell is a simulator, so it
+/// must not claim a kernel it is not running on.
+fn host_uname() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .map(|value| value.trim().to_string())
+            .unwrap_or_default();
+        let release = if release.is_empty() {
+            "(unknown release)"
+        } else {
+            release.as_str()
+        };
+        format!(
+            "Linux onuron {} #1 SMP {} — simulator host",
+            release,
+            std::env::consts::ARCH
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        format!(
+            "Windows ({}) — OnuronOS simulator host, no Linux kernel in this process",
+            std::env::consts::ARCH
+        )
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        format!(
+            "{} ({}) — simulator host",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    }
+}
+
+fn redact_term_command(cmd: &str) -> String {
+    let mut parts = cmd.split_whitespace();
+    if parts.next() == Some("nilsend") && parts.next() == Some("login") {
+        if let Some(user) = parts.next() {
+            if parts.next().is_some() {
+                return format!("nilsend login {user} ******");
+            }
+        }
+    }
+    cmd.to_string()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "windows")]
     unsafe {
@@ -7034,6 +7137,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--selftest") {
         let code = run_selftest();
         std::process::exit(code);
+    }
+
+    // One terminal command, headless, with the lines it produced on stdout.
+    // Used to verify terminal commands (and the NilLang Matrix sender) without
+    // needing synthetic keyboard input in a focused window.
+    if let Some(pos) = std::env::args().position(|a| a == "--terminal-cmd") {
+        let command = std::env::args()
+            .nth(pos + 1)
+            .ok_or("--terminal-cmd needs a command string")?;
+        let mut st = SimState::new();
+        st.load_prefs();
+        let before = st.term_lines.len();
+        st.exec_term_command(&command);
+        st.wait_nilsend_jobs(std::time::Duration::from_secs(25));
+        for line in st.term_lines.iter().skip(before) {
+            println!("{}", line.text);
+        }
+        return Ok(());
     }
 
     let fonts = FontEngine::load();
@@ -7069,15 +7190,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "windows")]
     let parent_hwnd = window.get_window_handle() as isize;
     #[cfg(target_os = "windows")]
-    let embedded_browser = nilbrowser::chromium::create_embedded_browser(
+    let browser_start = nilbrowser::chromium::create_embedded_browser(
         parent_hwnd,
         4,
         76,
         382,
         672,
         "https://www.google.com",
-    )
-    .ok();
+    );
+    // A host that cannot create a WebView2 must be able to say so; the shell
+    // renders this instead of an empty panel that looks like a blank page.
+    #[cfg(target_os = "windows")]
+    let browser_error = browser_start.as_ref().err().map(|e| format!("{e}"));
+    #[cfg(target_os = "windows")]
+    let embedded_browser = browser_start.ok();
     #[cfg(target_os = "windows")]
     let android_sandboxes: std::collections::HashMap<String, nilbrowser::chromium::NilBrowser> =
         std::collections::HashMap::new();
@@ -7119,6 +7245,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut state = SimState::new();
+    #[cfg(target_os = "windows")]
+    {
+        state.browser_webview_error = browser_error;
+    }
     state.load_prefs();
     state.set_theme_from_mode();
     state.refresh_storage();
@@ -7148,7 +7278,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 state.browser_pending_nav = Some(state.browser_url.clone());
             }
             "settings" => state.screen = Screen::AppSettings,
+            "terminal" => state.screen = Screen::AppTerminal,
             _ => {}
+        }
+    }
+
+    // Run one terminal command at start-up and show the terminal. Diagnostics
+    // only: it is how a command's real output can be inspected without
+    // synthetic keyboard input in a focused window.
+    if let Ok(command) = std::env::var("ONURON_TERM_CMD") {
+        if !command.trim().is_empty() {
+            state.screen = Screen::AppTerminal;
+            state.exec_term_command(&command);
         }
     }
 
@@ -7762,6 +7903,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             last_painted_screen = state.screen.clone();
         }
 
+        // 3b. Fold the host view's live page state into the shell state, so the
+        // omnibar shows the URL the page actually reached and the toolbar knows
+        // whether back/forward are real.
+        wv.sync_browser(&mut state);
+
+        // Finished NilSend work (Matrix sends run off the UI thread).
+        state.poll_nilsend_jobs();
+
         // 4. Render Frame to Buffer (Deep Space Obsidian Navy Backdrop)
         let th_bg = get_theme(state.palette()).bg;
         buffer.fill(th_bg);
@@ -8266,11 +8415,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     && !state.show_touch_kbd
                     && !ui_overlay_active;
                 if show_browser {
+                    // Edge-to-edge below the compact open-page omnibar (y=40..82),
+                    // stopping above the y=716..748 toolbar + 44px gesture bar.
                     let (vx, vy, vw, vh) = (
-                        8,
-                        152,
-                        (SCREEN_WIDTH as i32) - 16,
-                        (SCREEN_HEIGHT as i32) - 152 - 96,
+                        0,
+                        88,
+                        SCREEN_WIDTH as i32,
+                        (SCREEN_HEIGHT as i32) - 88 - 86,
                     );
                     let (rx, ry, rw, rh) = logical_rect_to_present(vx, vy, vw, vh, cw, ch);
                     let _ = nilbrowser::chromium::set_bounds(b, rx, ry, rw.max(100), rh.max(100));
@@ -8697,6 +8848,46 @@ fn run_selftest() -> i32 {
         st.ring_vol > 40 && st.volume_level > 40 && st.alarm_vol > 40,
     );
 
+    // Terminal ⇄ NilLang ⇄ Matrix: the command is reachable, and the
+    // unconfigured path explains itself instead of claiming a send.
+    {
+        let before = st.term_lines.len();
+        st.exec_term_command("nilsend help");
+        let help = st
+            .term_lines
+            .get(before..)
+            .map(|lines| lines.iter().any(|l| l.text.contains("nilsend")))
+            .unwrap_or(false);
+        let honest = nilsend::run_app(
+            nilsend::EMBEDDED_SOURCE,
+            "!room:example.org",
+            "hello",
+            Err(format!("{} সেট করা নেই", nilmsg::ENV_TOKEN)),
+        )
+        .expect_err("unconfigured host must fail");
+        check(
+            "terminal nilsend: NilLang app reachable, failures honest",
+            help && honest.contains(nilmsg::ENV_TOKEN),
+        );
+
+        // Package lifecycle: compile → sign → install → verify in a scratch
+        // app root, then clean up what the check created.
+        let tmp = std::env::temp_dir().join(format!(
+            "onuron-selftest-nilsend-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(tmp.join("etc"));
+        let built = nilsend::build_package(&tmp).is_ok();
+        let installed = nilsend::install_package(&tmp).is_ok();
+        let verified = nilsend::installed_manifest(&tmp).is_ok();
+        let _ = std::fs::remove_dir_all(&tmp);
+        check(
+            "nilsend: .nilax build → install → signature verify",
+            built && installed && verified,
+        );
+    }
+
     // Browser: start page vs. opened page, and the navigation request is raised.
     st.browser_page_open = false;
     st.browser_pending_nav = None;
@@ -8707,6 +8898,41 @@ fn run_selftest() -> i32 {
         "browser opens a page and returns to the start page",
         opened && !st.browser_page_open,
     );
+
+    // Bookmarking is a toggle, and it refuses to store an empty address.
+    st.browser_url.clear();
+    let before_empty = st.browser_bookmarks.len();
+    apps_mod_handle(&mut st, "browser:save");
+    let rejected_empty = st.browser_bookmarks.len() == before_empty;
+    st.browser_url = "https://example.test/page".into();
+    st.browser_title = "Example".into();
+    apps_mod_handle(&mut st, "browser:save");
+    let added = st
+        .browser_bookmarks
+        .iter()
+        .any(|b| b.url == "https://example.test/page");
+    apps_mod_handle(&mut st, "browser:save");
+    let removed = !st
+        .browser_bookmarks
+        .iter()
+        .any(|b| b.url == "https://example.test/page");
+    check(
+        "browser bookmark button toggles and rejects empty URLs",
+        rejected_empty && added && removed,
+    );
+
+    // With no host view there is no page history, so "back" is a way out of
+    // the page rather than a no-op control.
+    {
+        let mut wv = WebViewCtx::headless();
+        st.screen = Screen::AppBrowser;
+        st.browser_page_open = true;
+        let handled = shell_tap(&mut st, "browser:back", 200, &mut wv);
+        check(
+            "browser back with no page history leaves the page",
+            handled && !st.browser_page_open,
+        );
+    }
 
     // Gesture capsule is reachable from any screen.
     st.screen = Screen::AppSettings;
@@ -9663,6 +9889,80 @@ mod tests {
         assert_eq!(eval_simple_math("17 % 5").unwrap(), 2.0);
         assert_eq!(eval_simple_math("-5 + 15").unwrap(), 10.0);
         assert!(eval_simple_math("10 / 0").is_err());
+
+        // Scientific functions, pi, and implicit multiplication
+        assert_eq!(eval_simple_math("√(16)").unwrap(), 4.0);
+        assert_eq!(eval_simple_math("sin(0)").unwrap(), 0.0);
+        assert_eq!(eval_simple_math("cos(0)").unwrap(), 1.0);
+        assert!((eval_simple_math("2π").unwrap() - std::f64::consts::TAU).abs() < 1e-10);
+        assert_eq!(eval_simple_math("2(3)").unwrap(), 6.0);
+        assert_eq!(eval_simple_math("64√(16)").unwrap(), 256.0);
+        assert!(eval_simple_math("√(-1)").is_err());
+    }
+
+    #[test]
+    fn test_calc_ac_backspace_and_ime_preview_and_unified_status_bar() {
+        let mut st = SimState::new();
+        assert_eq!(st.kbd_bn_page, 0);
+
+        // Calculator AC / C / backspace + scientific evaluation
+        st.exec_calc_press("√(");
+        st.exec_calc_press("১৬");
+        st.exec_calc_press(")");
+        assert_eq!(st.calc_expr, "√(১৬)");
+        st.exec_calc_press("=");
+        assert_eq!(st.calc_result, "৪");
+
+        st.exec_calc_press("⌫");
+        assert_eq!(st.calc_expr, "√(১৬");
+        assert!(st.calc_result.is_empty());
+
+        st.exec_calc_press("AC");
+        assert_eq!(st.calc_expr, "০");
+        assert!(st.calc_result.is_empty());
+
+        st.exec_calc_press("৭");
+        st.exec_calc_press("⌫");
+        assert_eq!(st.calc_expr, "০");
+
+        st.exec_calc_press("sin(");
+        st.exec_calc_press("০");
+        st.exec_calc_press(")");
+        st.exec_calc_press("=");
+        assert_eq!(st.calc_result, "০");
+
+        // Live IME preview
+        st.screen = Screen::AppMessages;
+        st.sms_composing = true;
+        st.sms_focus_to = false;
+        st.sim_ime_lang = 1;
+        st.sms_input_body = "ami".into();
+        assert_eq!(
+            st.ime_live_preview(),
+            Some(("ami".to_string(), "আমি".to_string()))
+        );
+        st.sms_input_body.push(' ');
+        assert_eq!(st.ime_live_preview(), None);
+
+        // Unified status bar on both Home and AppMemories
+        let fonts = FontEngine::load();
+        let mut buf = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        for scr in [Screen::Home, Screen::AppMemories] {
+            st.screen = scr;
+            let mut painter = FramePainter::new(
+                &mut buf,
+                SCREEN_WIDTH,
+                SCREEN_HEIGHT,
+                &fonts,
+                ui::Palette::Dark,
+            );
+            paint_screen(&mut painter, &st);
+            let ids: Vec<&str> = painter.buttons.iter().map(|b| b.id.as_str()).collect();
+            assert!(ids.contains(&"status_location"));
+            assert!(ids.contains(&"status_bt"));
+            assert!(ids.contains(&"status_wifi"));
+            assert!(ids.contains(&"status_battery"));
+        }
     }
 
     #[test]
@@ -9928,6 +10228,23 @@ mod tests {
         assert_eq!(st.recents_drag_dx, 0.0);
         assert_eq!(st.recents_drag_dy, 0.0);
         assert_eq!(st.recents_drag_idx, None);
+    }
+
+    #[test]
+    fn terminal_never_echoes_a_login_password() {
+        assert_eq!(
+            redact_term_command("nilsend login joy secret-pw"),
+            "nilsend login joy ******"
+        );
+        // No password argument: nothing to hide.
+        assert_eq!(
+            redact_term_command("nilsend login joy"),
+            "nilsend login joy"
+        );
+        assert_eq!(
+            redact_term_command("nilsend hello"),
+            "nilsend hello"
+        );
     }
 
     #[test]

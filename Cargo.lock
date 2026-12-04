@@ -1316,6 +1316,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nilmsg"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "nilnet"
 version = "0.1.0"
 dependencies = [
@@ -1422,9 +1431,13 @@ name = "nilsim"
 version = "0.1.0"
 dependencies = [
  "fontdue",
+ "hex",
  "minifb",
  "nilbus-client",
  "nilhal",
+ "nillang",
+ "nilmsg",
+ "nilpkg",
  "nilrt",
  "rustybuzz",
  "serde",

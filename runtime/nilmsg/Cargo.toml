@@ -1,0 +1,10 @@
+[package]
+name = "nilmsg"
+version = "0.1.0"
+edition = "2021"
+description = "OnuronOS Matrix messaging client: send a text message to a Matrix room"
+
+[dependencies]
+ureq = { version = "2", features = ["tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

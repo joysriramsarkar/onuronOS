@@ -10,7 +10,7 @@
 ## Context
 
 The project holds a complete visual reference for the phone shell:
-`অনুরণ ওএস — অ্যাপ UI ডিজাইন-png/` — 35 screens, each in a dark and a light
+`docs/design/অনুরণ ওএস — অ্যাপ UI ডিজাইন-png/` — 35 screens, each in a dark and a light
 variant, 780×1592 px. Until now the simulator drew ad-hoc screens with hard-coded
 colours, per-screen geometry and icons assembled inside each renderer. That made
 "does the OS look like the design?" unanswerable and made every new screen a copy

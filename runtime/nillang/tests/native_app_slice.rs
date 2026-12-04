@@ -15,6 +15,10 @@ app HelloNative {
     @State app_title: string = "Onuron Native NilLang"
     @State status: string = "Active"
 
+    on btn_launch {
+        status = "Launched"
+    }
+
     build() {
         Column {
             Text("Welcome to OnuronOS Native Runtime")
@@ -305,6 +309,10 @@ import { Text, Column, Button } from "nil/ui"
 app HelloCounter {
     @State count: string = "0"
 
+    on btn_increment {
+        count = int(count) + 1
+    }
+
     build() {
         Column {
             Text("Hello Counter")
@@ -409,22 +417,26 @@ fn test_hello_counter_persistent_lifecycle_and_capability_enforcement() {
 
     // 8. Capability enforcement: allowed vs ungranted vs revoked
     assert!(
-        reopened_vm
-            .invoke_host_call("net.fetch", "https://onuron.org")
-            .is_ok(),
-        "Granted network capability must allow net.fetch"
+        reopened_vm.authorize_host_op("net.fetch").is_ok(),
+        "Granted network capability must authorize net.fetch"
     );
     assert!(
         reopened_vm
-            .invoke_host_call("std.audio.play", "beep.wav")
+            .authorize_host_op("std.audio.play")
             .is_err(),
         "Ungranted audio capability must reject std.audio.play"
     );
     assert!(
-        reopened_vm
-            .invoke_host_call("camera.capture", "front")
-            .is_err(),
+        reopened_vm.authorize_host_op("camera.capture").is_err(),
         "Ungranted camera capability must reject camera.capture"
+    );
+    // Authorization is not execution: without a host binding the call fails
+    // loudly instead of reporting a fake network success.
+    assert!(
+        reopened_vm
+            .invoke_host_call("net.fetch", "https://onuron.org")
+            .is_err(),
+        "An unbound host operation must not report success"
     );
 
     // Revoke storage.write capability at runtime -> subsequent save & db calls must fail

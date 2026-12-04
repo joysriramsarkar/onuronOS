@@ -1,4 +1,4 @@
-// services/nilandroidd/src/container.rs — Real Android container lifecycle
+﻿// services/nilandroidd/src/container.rs — Real Android container lifecycle
 //
 // This is the piece that turns the Android bridge from a socket that answers
 // "OK" into something that actually runs Android.
@@ -441,7 +441,11 @@ fn spawn_container(
     let old_root = rootfs.join(".onuron-old-root");
     let hostname = format!("onuron-android-{}", std::process::id() % 1000);
 
-    let mut cmd = Command::new(init);
+    // Exec the init by its path *inside* the container: after pivot_root the
+    // host-absolute path does not resolve any more.
+    let init_in_container = container_path(&rootfs, init);
+
+    let mut cmd = Command::new(&init_in_container);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -460,20 +464,31 @@ fn spawn_container(
     unsafe {
         cmd.pre_exec(move || {
             use nix::sched::{unshare, CloneFlags};
-            // Isolate in the CHILD, not the daemon. NEWUSER scopes the container's
-            // root so it cannot touch the host.
-            let flags = CloneFlags::CLONE_NEWUSER
-                | CloneFlags::CLONE_NEWPID
-                | CloneFlags::CLONE_NEWNS
+            use nix::sys::wait::{waitpid, WaitStatus};
+            use nix::unistd::{fork, ForkResult};
+
+            // Report the failing stage from inside the child: std turns any
+            // pre_exec error into a generic message in the parent, which hides
+            // exactly what the container setup could not do.
+            let fail = |stage: &str, err: String| {
+                eprintln!("[nilandroidd] container setup failed at {stage}: {err}");
+                std::io::Error::other(format!("{stage}: {err}"))
+            };
+
+            // ── Phase 1: root switch while still privileged ────────────────
+            //
+            // Order matters on mainline kernels: when a mount namespace is
+            // created *inside* a new user namespace, copy_mnt_ns() marks every
+            // inherited mount MNT_LOCKED, a bind of those mounts inherits the
+            // flag, and pivot_root() refuses a locked new root with EINVAL.
+            // The root switch therefore happens first, as root; the user
+            // namespace is entered only afterwards, once no further mounting of
+            // inherited paths is needed.
+            let mount_ns = CloneFlags::CLONE_NEWNS
                 | CloneFlags::CLONE_NEWIPC
                 | CloneFlags::CLONE_NEWUTS
                 | CloneFlags::CLONE_NEWNET;
-            unshare(flags)
-                .map_err(|e| std::io::Error::other(format!("unshare({flags:?}) failed: {e}")))?;
-            // Identity mapping keeps uid 0 usable inside but scoped to this ns.
-            let _ = std::fs::write("/proc/self/setgroups", "deny");
-            let _ = std::fs::write("/proc/self/uid_map", "0 0 1\n");
-            let _ = std::fs::write("/proc/self/gid_map", "0 0 1\n");
+            unshare(mount_ns).map_err(|e| fail("unshare(mount/ipc/uts/net)", e.to_string()))?;
             nix::mount::mount(
                 None::<&str>,
                 "/",
@@ -481,13 +496,89 @@ fn spawn_container(
                 nix::mount::MsFlags::MS_REC | nix::mount::MsFlags::MS_PRIVATE,
                 None::<&str>,
             )
-            .map_err(|e| std::io::Error::other(format!("make-rprivate: {e}")))?;
+            .map_err(|e| fail("make-rprivate", e.to_string()))?;
+
+            // Bind mounts resolve against the host root, so they precede pivot.
+            apply_bind_mounts(&plan_for_child, &rootfs_for_child)
+                .map_err(|e| fail("bind mounts", e.clone()))?;
             enter_container_root(&rootfs_for_child, &old_root_for_child)
-                .map_err(|e| std::io::Error::other(format!("container root setup: {e}")))?;
-            apply_container_mounts(&plan_for_child)
-                .map_err(|e| std::io::Error::other(format!("container mounts: {e}")))?;
+                .map_err(|e| fail("pivot_root/root setup", e))?;
+            // procfs is the exception: it must be mounted in the new PID
+            // namespace (phase 2), or the container would see host processes.
+            apply_virtual_mounts(&plan_for_child, false)
+                .map_err(|e| fail("virtual mounts", e))?;
             nix::unistd::sethostname(&hostname_for_child)
-                .map_err(|e| std::io::Error::other(format!("sethostname: {e}")))?;
+                .map_err(|e| fail("sethostname", e.to_string()))?;
+
+            // ── Phase 2: scope the container, then give it PID 1 ───────────
+            //
+            // Fail closed by default: without a user namespace the container's
+            // root would be host root. Bring-up images that cannot provide
+            // user namespaces may opt into the degraded mode explicitly, and
+            // the container manager says so out loud.
+            match unshare(CloneFlags::CLONE_NEWUSER) {
+                Ok(()) => {
+                    // Identity mapping keeps uid 0 usable inside but scoped.
+                    let _ = std::fs::write("/proc/self/setgroups", "deny");
+                    let _ = std::fs::write("/proc/self/uid_map", "0 0 1\n");
+                    let _ = std::fs::write("/proc/self/gid_map", "0 0 1\n");
+                }
+                Err(e) => {
+                    if std::env::var_os("ONURON_ANDROID_ALLOW_NO_USERNS").is_some() {
+                        eprintln!(
+                            "[nilandroidd] WARNING: user namespaces unavailable ({e}); \
+                             container runs with HOST ROOT — bring-up mode only"
+                        );
+                    } else {
+                        let max_ns = std::fs::read_to_string("/proc/sys/user/max_user_namespaces")
+                            .map(|value| value.trim().to_string())
+                            .unwrap_or_else(|_| "unreadable".to_string());
+                        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                            .map(|value| value.trim().to_string())
+                            .unwrap_or_default();
+                        return Err(fail(
+                            "unshare(user)",
+                            format!(
+                                "{e} (kernel={release}, max_user_namespaces={max_ns}; the compatibility \
+                                 kernel must enable user namespaces; set \
+                                 ONURON_ANDROID_ALLOW_NO_USERNS=1 only for bring-up)"
+                            ),
+                        ));
+                    }
+                }
+            }
+            // A mount namespace owned by this user namespace; the inherited
+            // tree is locked now, which is exactly what stops the container
+            // from remounting its way out.
+            unshare(CloneFlags::CLONE_NEWNS)
+                .map_err(|e| fail("unshare(mount, owned)", e.to_string()))?;
+
+            // A PID namespace applies to *children*, so unshare and fork: the
+            // child is the container init (PID 1 in the new ns); the parent is
+            // a shim that waits and mirrors the exit status, so the manager's
+            // `Child` still tracks the container's real lifetime.
+            unshare(CloneFlags::CLONE_NEWPID)
+                .map_err(|e| fail("unshare(pid)", e.to_string()))?;
+            match fork() {
+                Ok(ForkResult::Parent { child }) => {
+                    let code = loop {
+                        match waitpid(child, None) {
+                            Ok(WaitStatus::Exited(_, code)) => break code,
+                            Ok(WaitStatus::Signaled(_, signal, _)) => break 128 + signal as i32,
+                            Ok(_) => continue,
+                            Err(nix::errno::Errno::EINTR) => continue,
+                            Err(_) => break 1,
+                        }
+                    };
+                    libc::_exit(code);
+                }
+                Ok(ForkResult::Child) => {}
+                Err(e) => return Err(fail("fork", e.to_string())),
+            }
+
+            // Fresh procfs, now that this process is PID 1 in the new
+            // namespace and the mount namespace belongs to its user namespace.
+            mount_procfs().map_err(|e| fail("mount /proc", e))?;
             Ok(())
         });
     }
@@ -501,9 +592,19 @@ fn spawn_container(
     Ok(child)
 }
 
+/// Translate a host path under `rootfs` into the path the container sees after
+/// `pivot_root`. Exec targets and `put_old` both need this: the host-absolute
+/// form stops resolving the moment the root is pivoted.
+fn container_path(rootfs: &Path, host_path: &Path) -> PathBuf {
+    host_path
+        .strip_prefix(rootfs)
+        .map(|rest| Path::new("/").join(rest))
+        .unwrap_or_else(|_| host_path.to_path_buf())
+}
+
 #[cfg(target_os = "linux")]
 fn enter_container_root(rootfs: &Path, old_root: &Path) -> Result<(), String> {
-    use nix::unistd::{chdir, pivot_root};
+    use nix::unistd::{chdir, chroot, pivot_root};
 
     std::fs::create_dir_all(old_root).map_err(|e| format!("mkdir {}: {e}", old_root.display()))?;
 
@@ -518,11 +619,46 @@ fn enter_container_root(rootfs: &Path, old_root: &Path) -> Result<(), String> {
     )
     .map_err(|e| format!("bind rootfs: {e}"))?;
 
-    pivot_root(rootfs, old_root).map_err(|e| format!("pivot_root: {e}"))?;
+    let first = pivot_root(rootfs, old_root);
+    if first.is_err() {
+        // pivot_root() refuses when the *path root* is the mount-namespace
+        // root, because it must move the old root under put_old. An initramfs
+        // boot has exactly that shape (the kernel's rootfs mount is
+        // self-parented), so the syscall returns EINVAL. Bind the current root
+        // onto an anchor and chroot into it: the path root gains a parent
+        // without changing the tree. Only done when the direct call failed, so
+        // a normal root keeps the simpler path (and can still create a user
+        // namespace afterwards).
+        let anchor = Path::new("/run/onuron-root-anchor");
+        std::fs::create_dir_all(anchor)
+            .map_err(|e| format!("mkdir {}: {e}", anchor.display()))?;
+        nix::mount::mount(
+            Some("/"),
+            anchor,
+            None::<&str>,
+            nix::mount::MsFlags::MS_REC | nix::mount::MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .map_err(|e| format!("bind root anchor: {e}"))?;
+        chroot(anchor).map_err(|e| format!("chroot anchor: {e}"))?;
+        chdir("/").map_err(|e| format!("chdir / after anchor: {e}"))?;
+        if let Err(e) = pivot_root(rootfs, old_root) {
+            return Err(format!(
+                "pivot_root: {e} (direct attempt: {})",
+                first.err().map(|value| value.to_string()).unwrap_or_default()
+            ));
+        }
+    }
 
-    // Detach the old root: nothing under it is reachable afterwards.
-    if let Err(e) = nix::mount::umount2(old_root, nix::mount::MntFlags::MNT_DETACH) {
-        eprintln!("[nilandroidd] warning: old-root detach failed: {e}");
+    // After pivot_root the old root is reachable at put_old *inside* the new
+    // root, not at its host path. Using the host path here silently skipped the
+    // detach and left the host root mounted inside the container.
+    let put_old = container_path(rootfs, old_root);
+    if let Err(e) = nix::mount::umount2(&put_old, nix::mount::MntFlags::MNT_DETACH) {
+        eprintln!(
+            "[nilandroidd] warning: old-root detach failed at {}: {e}",
+            put_old.display()
+        );
     }
 
     // chdir("/") is mandatory: a retained CWD under the old root would let the
@@ -532,10 +668,81 @@ fn enter_container_root(rootfs: &Path, old_root: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn apply_container_mounts(plan: &[ContainerMount]) -> Result<(), String> {
+fn apply_bind_mounts(plan: &[ContainerMount], rootfs: &Path) -> Result<(), String> {
     use nix::mount::{mount, MsFlags};
 
-    for m in plan {
+    // Bind mounts are resolved against the host root, so they must happen before
+    // pivot_root. Mount them at `<rootfs>/<target>` so they appear at the
+    // container path once the root is pivoted.
+    for m in plan.iter().filter(|m| m.fstype.is_none()) {
+        let target = rootfs.join(m.target.trim_start_matches('/'));
+        if std::fs::create_dir_all(&target).is_err() {
+            if m.fatal {
+                return Err(format!("cannot create mount point {}", target.display()));
+            }
+            continue;
+        }
+
+        let mut flags = MsFlags::MS_BIND;
+        if m.no_dev {
+            flags |= MsFlags::MS_NODEV;
+        }
+        if m.no_suid {
+            flags |= MsFlags::MS_NOSUID;
+        }
+
+        match mount(Some(m.source.as_str()), &target, None::<&str>, flags, None::<&str>) {
+            Ok(()) => {
+                // The kernel ignores MS_RDONLY on the initial bind mount, so a
+                // second remount is required to actually make /system and
+                // /vendor read-only.
+                if m.read_only {
+                    let remount_flags = MsFlags::MS_REMOUNT
+                        | MsFlags::MS_BIND
+                        | MsFlags::MS_RDONLY
+                        | MsFlags::MS_NOSUID
+                        | MsFlags::MS_NODEV;
+                    if let Err(e) = mount(
+                        Some(m.source.as_str()),
+                        &target,
+                        None::<&str>,
+                        remount_flags,
+                        None::<&str>,
+                    ) {
+                        eprintln!(
+                            "[nilandroidd] warning: read-only remount of {} failed: {e}",
+                            m.target
+                        );
+                    }
+                }
+            }
+            Err(e) if !m.fatal => {
+                eprintln!(
+                    "[nilandroidd] optional bind {} on {} failed: {e}",
+                    m.source,
+                    target.display()
+                );
+            }
+            Err(e) => {
+                return Err(format!("bind {} on {}: {e}", m.source, target.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn apply_virtual_mounts(plan: &[ContainerMount], include_proc: bool) -> Result<(), String> {
+    use nix::mount::{mount, MsFlags};
+
+    // Virtual filesystems have no host source path. Everything except procfs
+    // can be mounted right after pivot_root; procfs is mounted later, inside
+    // the new PID namespace, so the container only sees its own processes.
+    for m in plan
+        .iter()
+        .filter(|m| m.fstype.is_some())
+        .filter(|m| include_proc || m.fstype.as_deref() != Some("proc"))
+    {
         if std::fs::create_dir_all(&m.target).is_err() && std::fs::metadata(&m.target).is_err() {
             if m.fatal {
                 return Err(format!("cannot create mount point {}", m.target));
@@ -553,10 +760,6 @@ fn apply_container_mounts(plan: &[ContainerMount]) -> Result<(), String> {
         if m.no_suid {
             flags |= MsFlags::MS_NOSUID;
         }
-        let bind = m.fstype.is_none();
-        if bind {
-            flags |= MsFlags::MS_BIND;
-        }
 
         match mount(
             Some(m.source.as_str()),
@@ -565,30 +768,7 @@ fn apply_container_mounts(plan: &[ContainerMount]) -> Result<(), String> {
             flags,
             None::<&str>,
         ) {
-            Ok(()) => {
-                // The kernel ignores MS_RDONLY on the initial bind mount, so a
-                // second remount is required to actually make bind-mounted
-                // /system and /vendor read-only.
-                if bind && m.read_only {
-                    let remount_flags = MsFlags::MS_REMOUNT
-                        | MsFlags::MS_BIND
-                        | MsFlags::MS_RDONLY
-                        | MsFlags::MS_NOSUID
-                        | MsFlags::MS_NODEV;
-                    if let Err(e) = mount(
-                        Some(m.source.as_str()),
-                        m.target.as_str(),
-                        None::<&str>,
-                        remount_flags,
-                        None::<&str>,
-                    ) {
-                        eprintln!(
-                            "[nilandroidd] warning: read-only remount of {} failed: {e}",
-                            m.target
-                        );
-                    }
-                }
-            }
+            Ok(()) => {}
             Err(e) if !m.fatal => {
                 eprintln!(
                     "[nilandroidd] optional mount {} on {} failed: {e}",
@@ -599,6 +779,22 @@ fn apply_container_mounts(plan: &[ContainerMount]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Fresh procfs at `/proc` (called in the container's PID namespace).
+#[cfg(target_os = "linux")]
+fn mount_procfs() -> Result<(), String> {
+    use nix::mount::{mount, MsFlags};
+
+    std::fs::create_dir_all("/proc").map_err(|e| format!("mkdir /proc: {e}"))?;
+    mount(
+        Some("proc"),
+        "/proc",
+        Some("proc"),
+        MsFlags::MS_NODEV | MsFlags::MS_NOSUID,
+        None::<&str>,
+    )
+    .map_err(|e| format!("mount proc: {e}"))
 }
 
 #[cfg(target_os = "linux")]
@@ -625,6 +821,21 @@ fn attach_container_cgroup(pid: &u32) {
                     "[nilandroidd] container PID {pid} attached to cgroup {}",
                     dir.display()
                 );
+            }
+            // With the PID-namespace shim, the container init is the shim's
+            // child; cgroup membership is not inherited retroactively, so move
+            // that process too when it is already visible.
+            let children = format!("/proc/{pid}/task/{pid}/children");
+            if let Ok(list) = std::fs::read_to_string(&children) {
+                if let Some(child_pid) = list
+                    .split_whitespace()
+                    .next()
+                    .and_then(|value| value.parse::<u32>().ok())
+                {
+                    if let Err(e) = nilrt::cgroup::attach_pid_to_cgroup(&dir, child_pid) {
+                        eprintln!("[nilandroidd] container init cgroup attach failed: {e}");
+                    }
+                }
             }
         }
         Err(e) => eprintln!("[nilandroidd] cgroup setup failed: {e}"),
@@ -752,6 +963,24 @@ mod tests {
     }
 
     #[test]
+    fn container_path_strips_the_rootfs_prefix() {
+        let rootfs = Path::new("/data/android/rootfs");
+        assert_eq!(
+            container_path(rootfs, Path::new("/data/android/rootfs/system/bin/init")),
+            Path::new("/system/bin/init")
+        );
+        assert_eq!(
+            container_path(rootfs, Path::new("/data/android/rootfs/.onuron-old-root")),
+            Path::new("/.onuron-old-root")
+        );
+        // A path outside the rootfs is left alone rather than mangled.
+        assert_eq!(
+            container_path(rootfs, Path::new("/elsewhere/init")),
+            Path::new("/elsewhere/init")
+        );
+    }
+
+    #[test]
     fn container_state_labels_are_stable() {
         assert_eq!(ContainerState::Stopped.label(), "STOPPED");
         assert_eq!(ContainerState::Running { pid: 7 }.label(), "RUNNING");
@@ -762,3 +991,4 @@ mod tests {
             .contains("x"));
     }
 }
+

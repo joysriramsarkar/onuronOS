@@ -105,21 +105,19 @@ fn focus_input_card(p: &mut FramePainter, spec: InputCardSpec<'_>) {
     let text_x = MARGIN + 18;
     let text_y = spec.y + 13;
     let max_w = CARD_W as i16 - 44;
+    let caret_h = (spec.size as u16 + 3).max(16);
     if spec.value.is_empty() {
+        let ph = fit_text(p, spec.placeholder, spec.size, spec.bold, max_w);
+        text(p, text_x, text_y, spec.size, &ph, th.dim, spec.bold);
         if spec.focused && spec.show_caret {
-            text(p, text_x, text_y, spec.size, "|", th.accent, true);
-            let ph = fit_text(p, spec.placeholder, spec.size, spec.bold, max_w - 10);
-            text(p, text_x + 8, text_y, spec.size, &ph, th.dim, spec.bold);
-        } else {
-            let ph = fit_text(p, spec.placeholder, spec.size, spec.bold, max_w);
-            text(p, text_x, text_y, spec.size, &ph, th.dim, spec.bold);
+            p.fill_rect(text_x - 4, text_y + 1, 2, caret_h, th.accent);
         }
     } else {
         let fitted = fit_text(p, spec.value, spec.size, spec.bold, max_w);
         let end_x = text(p, text_x, text_y, spec.size, &fitted, th.text, spec.bold);
         if spec.focused && spec.show_caret {
-            let cx = end_x.min(MARGIN + CARD_W as i16 - 14);
-            text(p, cx, text_y, spec.size, "|", th.accent, true);
+            let caret_x = (end_x + 1).min(MARGIN + CARD_W as i16 - 14);
+            p.fill_rect(caret_x, text_y + 1, 2, caret_h, th.accent);
         }
     }
     p.register_button(MARGIN, spec.y, CARD_W, 44, spec.id);
@@ -157,15 +155,13 @@ fn focus_multiline_card(p: &mut FramePainter, spec: MultilineCardSpec<'_>) {
     let footer_h = 30i16;
     let max_lines = (((spec.h as i16 - 16 - footer_h).max(line_h)) / line_h) as usize;
 
+    let caret_h = (spec.size as u16 + 3).max(16);
     if spec.value.is_empty() {
         let ly = spec.y + 16;
+        let ph = fit_text(p, spec.placeholder, spec.size, false, max_w);
+        text(p, text_x, ly, spec.size, &ph, th.dim, false);
         if spec.focused && spec.show_caret {
-            text(p, text_x, ly, spec.size, "|", th.accent, true);
-            let ph = fit_text(p, spec.placeholder, spec.size, false, max_w - 10);
-            text(p, text_x + 8, ly, spec.size, &ph, th.dim, false);
-        } else {
-            let ph = fit_text(p, spec.placeholder, spec.size, false, max_w);
-            text(p, text_x, ly, spec.size, &ph, th.dim, false);
+            p.fill_rect(text_x - 4, ly + 1, 2, caret_h, th.accent);
         }
     } else {
         let spans = wrap_text_spans(p, spec.value, spec.size, false, max_w);
@@ -194,10 +190,14 @@ fn focus_multiline_card(p: &mut FramePainter, spec: MultilineCardSpec<'_>) {
             text(p, text_x, ly, spec.size, line, th.text, false);
             if spec.focused && spec.show_caret && vis_i == caret_line {
                 let col = cursor.saturating_sub(*start);
-                let prefix: String = line.chars().take(col).collect();
-                let cx = (text_x + text_w(p, spec.size, &prefix, false))
-                    .min(MARGIN + CARD_W as i16 - 14);
-                text(p, cx, ly, spec.size, "|", th.accent, true);
+                let cx = if col == 0 {
+                    text_x - 4
+                } else {
+                    let prefix: String = line.chars().take(col).collect();
+                    (text_x + text_w(p, spec.size, &prefix, false) + 1)
+                        .min(MARGIN + CARD_W as i16 - 14)
+                };
+                p.fill_rect(cx, ly + 1, 2, caret_h, th.accent);
             }
         }
     }
@@ -342,11 +342,12 @@ pub fn render_app_messages(p: &mut FramePainter, state: &SimState) {
         }
 
         let body_y = qy + 44;
+        let body_h = if state.show_touch_kbd { 185u16 } else { 210u16 };
         focus_multiline_card(
             p,
             MultilineCardSpec {
                 y: body_y,
-                h: 210,
+                h: body_h,
                 value: &state.sms_input_body,
                 placeholder: "বার্তা লিখুন…",
                 size: 13.5,
@@ -357,9 +358,10 @@ pub fn render_app_messages(p: &mut FramePainter, state: &SimState) {
                 id: "sms:focus_body",
             },
         );
-        kbd_toggle_pill(p, state, MARGIN, body_y + 220);
+        let row_y = body_y + body_h as i16 + 10;
+        kbd_toggle_pill(p, state, MARGIN, row_y);
         if state.show_touch_kbd {
-            compact_action_button(p, SW - MARGIN - 124, body_y + 215, 124, "পাঠান", "sms:send");
+            compact_action_button(p, SW - MARGIN - 124, row_y - 5, 124, "পাঠান", "sms:send");
             render_touch_keyboard(p, state);
         } else {
             primary_button(p, 708, "পাঠান", "sms:send");
@@ -481,7 +483,7 @@ pub fn render_app_notes(p: &mut FramePainter, state: &SimState) {
                 id: "note:focus_title",
             },
         );
-        let body_h = if state.show_touch_kbd { 298 } else { 340 };
+        let body_h = if state.show_touch_kbd { 256 } else { 340 };
         focus_multiline_card(
             p,
             MultilineCardSpec {
@@ -498,8 +500,8 @@ pub fn render_app_notes(p: &mut FramePainter, state: &SimState) {
             },
         );
         if state.show_touch_kbd {
-            kbd_toggle_pill(p, state, MARGIN, 472);
-            compact_action_button(p, SW - MARGIN - 128, 468, 128, "সংরক্ষণ", "note:save");
+            kbd_toggle_pill(p, state, MARGIN, 430);
+            compact_action_button(p, SW - MARGIN - 128, 425, 128, "সংরক্ষণ", "note:save");
             render_touch_keyboard(p, state);
         } else {
             kbd_toggle_pill(p, state, MARGIN, 512);
@@ -749,9 +751,199 @@ fn browser_open(state: &mut SimState, url: &str, title: &str) {
     }
 }
 
+fn render_browser_omnibar_text(
+    p: &mut FramePainter,
+    state: &SimState,
+    text_x: i16,
+    text_y: i16,
+    max_url_w: i16,
+    show_caret: bool,
+) {
+    let th = tp(p);
+    if state.browser_is_editing_url {
+        let raw = &state.browser_url_input;
+        if raw.is_empty() {
+            let ph = fit_text(p, "ঠিকানা লিখুন বা খুঁজুন", 13.5, false, max_url_w);
+            text(p, text_x, text_y, 13.5, &ph, th.dim, false);
+            if show_caret {
+                p.fill_rect(text_x - 4, text_y + 1, 2, 16, th.accent);
+            }
+        } else {
+            let fitted = fit_text(p, raw, 13.5, false, max_url_w - 8);
+            let end_x = text(p, text_x, text_y, 13.5, &fitted, th.text, false);
+            if show_caret {
+                let cx = (end_x + 1).min(text_x + max_url_w);
+                p.fill_rect(cx, text_y + 1, 2, 16, th.accent);
+            }
+        }
+    } else {
+        let (addr, addr_color) = if state.browser_url.is_empty() {
+            ("ঠিকানা লিখুন বা খুঁজুন", th.med)
+        } else {
+            (state.browser_url.as_str(), th.text)
+        };
+        let fitted = fit_text(p, addr, 13.5, false, max_url_w);
+        text(p, text_x, text_y, 13.5, &fitted, addr_color, false);
+    }
+}
+
 pub fn render_app_browser(p: &mut FramePainter, state: &SimState) {
     let th = tp(p);
     clear(p);
+    let show_caret = (state.term_cursor_ticks / 25).is_multiple_of(2);
+
+    if state.browser_page_open {
+        // Mobile Chrome-style compact omnibar right below the status bar (y=40..82),
+        // freeing full edge-to-edge vertical space for the WebView.
+        rr(p, 10, 40, 370, 42, 21, th.card);
+        rrb(
+            p,
+            10,
+            40,
+            370,
+            42,
+            21,
+            if state.browser_is_editing_url {
+                th.accent
+            } else {
+                th.border
+            },
+        );
+
+        // Back is page history, not "leave the app"; the × on the right is the
+        // way out. Dimmed chevrons say there is nowhere to go yet.
+        icon(
+            p,
+            "chevron_l",
+            28.0,
+            61.0,
+            14.0,
+            if state.browser_can_back {
+                th.text
+            } else {
+                th.med
+            },
+        );
+        p.register_button(10, 40, 36, 42, "browser:back");
+
+        let mut content_x = 44i16;
+        if state.browser_can_forward {
+            icon(p, "chevron_r", 62.0, 61.0, 13.0, th.text);
+            p.register_button(46, 40, 34, 42, "browser:forward");
+            content_x = 76;
+        }
+
+        if !state.browser_is_editing_url && state.browser_url.starts_with("https://") {
+            icon(p, "lock", (content_x + 10) as f32, 61.0, 13.5, th.ok);
+        } else {
+            icon(p, "search", (content_x + 10) as f32, 61.0, 14.0, th.dim);
+        }
+        let text_x = content_x + 24;
+        render_browser_omnibar_text(p, state, text_x, 53, 340 - text_x, show_caret);
+
+        icon(p, "close", 361.0, 61.0, 13.0, th.med);
+        p.register_button(342, 40, 38, 42, "browser:close");
+        p.register_button(content_x, 40, (342 - content_x) as u16, 42, "browser:omni");
+
+        // Loading is a real event from the engine, so the bar appears and
+        // disappears with it rather than animating on a timer.
+        if state.browser_loading {
+            p.fill_rect(10, 83, 370, 2, th.accent);
+        }
+
+        // Edge-to-edge WebView frame (0, 88, 390, 622), or 392px tall when touch kbd is open.
+        let panel_h = if state.show_touch_kbd { 392u16 } else { 622u16 };
+        p.fill_rect(0, 88, SW as u16, panel_h, th.tile);
+        p.fill_rect(0, 88, SW as u16, 1, th.border);
+        p.fill_rect(0, 88 + panel_h as i16 - 1, SW as u16, 1, th.border);
+
+        if state.browser_is_editing_url {
+            let ime_w = ime_switcher_pill(p, state, 98);
+            let kbd_w = kbd_toggle_pill_w(p);
+            kbd_toggle_pill(p, state, SW - MARGIN - ime_w - 8 - kbd_w, 98);
+        }
+
+        let center_y = if state.show_touch_kbd { 250 } else { 320 };
+        if let Some(reason) = &state.browser_webview_error {
+            // No host view: say so loudly. An empty panel would read as a
+            // blank page and hide a broken install.
+            icon(
+                p,
+                "triangle",
+                (SW / 2) as f32,
+                (center_y - 34) as f32,
+                34.0,
+                th.dim,
+            );
+            text_center(
+                p,
+                SW / 2,
+                center_y + 4,
+                14.0,
+                "এমবেডেড WebView2 চালু হয়নি",
+                th.text,
+                true,
+            );
+            let fitted = fit_text(p, reason, 11.0, false, 340);
+            text_center(p, SW / 2, center_y + 28, 11.0, &fitted, th.med, false);
+            text_center(
+                p,
+                SW / 2,
+                center_y + 52,
+                11.0,
+                "ঠিকানা দেখা যায়, পৃষ্ঠা রেন্ডার করা যায় না।",
+                th.dim,
+                false,
+            );
+        } else {
+            let bt = fit_text(p, &state.browser_title, 15.0, true, 340);
+            let bu = fit_text(p, &state.browser_url, 12.0, false, 340);
+            text_center(p, SW / 2, center_y, 15.0, &bt, th.text, true);
+            text_center(p, SW / 2, center_y + 26, 12.0, &bu, th.med, false);
+            text_center(
+                p,
+                SW / 2,
+                center_y + 56,
+                11.5,
+                if state.browser_loading {
+                    "পৃষ্ঠা রেন্ডার হচ্ছে…"
+                } else {
+                    ""
+                },
+                th.dim,
+                false,
+            );
+        }
+
+        if state.show_touch_kbd {
+            render_touch_keyboard(p, state);
+        } else {
+            // Compact bottom bar cleanly at y=716..748 above the gesture bar.
+            rr(p, 16, 716, CARD_W, 32, 14, th.card);
+            rrb(p, 16, 716, CARD_W, 32, 14, th.border);
+            let bookmarked = state.browser_is_bookmarked();
+            let slots: [(&str, &str, bool); 4] = [
+                ("chevron_l", "browser:back", !state.browser_can_back),
+                ("chevron_r", "browser:forward", !state.browser_can_forward),
+                ("rotate", "browser:reload", false),
+                ("bookmark", "browser:save", false),
+            ];
+            for (i, (glyph, id, disabled)) in slots.iter().enumerate() {
+                let cx = 58 + i as i16 * 84;
+                let color = if *id == "browser:save" && bookmarked {
+                    th.accent
+                } else if *disabled {
+                    th.dim
+                } else {
+                    th.text
+                };
+                icon(p, glyph, cx as f32, 732.0, 16.0, color);
+                p.register_button(cx - 26, 714, 52, 36, id);
+            }
+        }
+        return;
+    }
+
     screen_title(p, "ব্রাউজার", None);
     if state.browser_is_editing_url {
         let ime_w = ime_switcher_pill(p, state, 62);
@@ -759,8 +951,7 @@ pub fn render_app_browser(p: &mut FramePainter, state: &SimState) {
         kbd_toggle_pill(p, state, SW - MARGIN - ime_w - 8 - kbd_w, 62);
     }
 
-    // Address / search field
-    let show_caret = (state.term_cursor_ticks / 25).is_multiple_of(2);
+    // Start-page address / search field
     rr(p, MARGIN, 104, CARD_W, 44, CARD_R, th.card);
     rrb(
         p,
@@ -776,81 +967,8 @@ pub fn render_app_browser(p: &mut FramePainter, state: &SimState) {
         },
     );
     icon(p, "search", 42.0, 126.0, 17.0, th.dim);
-
-    let max_url_w = if state.browser_page_open {
-        CARD_W as i16 - 44 - 64
-    } else {
-        CARD_W as i16 - 64
-    };
-    if state.browser_is_editing_url {
-        let raw = &state.browser_url_input;
-        if raw.is_empty() {
-            if show_caret {
-                text(p, 60, 117, 13.5, "|", th.accent, true);
-            }
-            let ph = fit_text(p, "ঠিকানা লিখুন বা খুঁজুন", 13.5, false, max_url_w - 10);
-            text(p, 68, 117, 13.5, &ph, th.dim, false);
-        } else {
-            let fitted = fit_text(p, raw, 13.5, false, max_url_w - 8);
-            let end_x = text(p, 60, 117, 13.5, &fitted, th.text, false);
-            if show_caret {
-                let cx = end_x.min(60 + max_url_w);
-                text(p, cx, 117, 13.5, "|", th.accent, true);
-            }
-        }
-    } else {
-        let (addr, addr_color) = if state.browser_url.is_empty() {
-            ("ঠিকানা লিখুন বা খুঁজুন", th.med)
-        } else {
-            (state.browser_url.as_str(), th.text)
-        };
-        let fitted = fit_text(p, addr, 13.5, false, max_url_w);
-        text(p, 60, 117, 13.5, &fitted, addr_color, false);
-    }
-
-    if state.browser_page_open {
-        // close (back to start page) — registered before omni bar for crisp hit-testing
-        icon(p, "close", (SW - 34) as f32, 126.0, 14.0, th.med);
-        p.register_button(SW - 56, 104, 44, 44, "browser:close");
-    }
-    p.register_button(16, 104, CARD_W - 44, 44, "browser:omni");
-
-    if state.browser_page_open {
-        // The native WebView2 surface is positioned by the host at
-        // (8,152)-(382,700); this panel is what shows if no engine is available.
-        let panel = th.tile;
-        let panel_h = if state.show_touch_kbd { 368 } else { 548 };
-        rr(p, 8, 152, 374, panel_h, 10, panel);
-        rrb(p, 8, 152, 374, panel_h, 10, th.border);
-        let bt = fit_text(p, &state.browser_title, 15.0, true, 340);
-        let bu = fit_text(p, &state.browser_url, 12.0, false, 340);
-        let center_y = if state.show_touch_kbd { 248 } else { 300 };
-        text_center(p, SW / 2, center_y, 15.0, &bt, th.text, true);
-        text_center(p, SW / 2, center_y + 26, 12.0, &bu, th.med, false);
-        text_center(
-            p,
-            SW / 2,
-            center_y + 56,
-            11.5,
-            "পৃষ্ঠা রেন্ডার হচ্ছে…",
-            th.dim,
-            false,
-        );
-
-        if state.show_touch_kbd {
-            render_touch_keyboard(p, state);
-        } else {
-            // Toolbar: back, reload, bookmark
-            card(p, 16, 712, CARD_W, 20);
-            icon(p, "chevron_l", 52.0, 722.0, 15.0, th.text);
-            p.register_button(24, 706, 56, 36, "browser:close");
-            icon(p, "rotate", (SW / 2) as f32, 722.0, 16.0, th.text);
-            p.register_button(SW / 2 - 28, 706, 56, 36, "browser:reload");
-            icon(p, "bookmark", (SW - 52) as f32, 722.0, 16.0, th.text);
-            p.register_button(SW - 80, 706, 56, 36, "browser:save");
-        }
-        return;
-    }
+    render_browser_omnibar_text(p, state, 60, 117, CARD_W as i16 - 64, show_caret);
+    p.register_button(16, 104, CARD_W, 44, "browser:omni");
 
     let shortcuts = [
         (
@@ -1997,6 +2115,15 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
         state.kbd_symbols = !state.kbd_symbols;
         return true;
     }
+    if id == "kbd:bnpage" {
+        state.kbd_bn_page = (state.kbd_bn_page + 1) % 3;
+        state.kbd_symbols = false;
+        return true;
+    }
+    if id == "kbd:commit" {
+        state.apply_ime_commit();
+        return true;
+    }
     if id == "kbd:bksp" {
         state.backspace_active_input();
         return true;
@@ -2164,7 +2291,12 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
     if let Some(rest) = id.strip_prefix("calc:fn") {
         let idx: usize = rest.parse().unwrap_or(0);
         let token = ["sin(", "cos(", "√(", "π"][idx.min(3)];
-        state.calc_expr.push_str(token);
+        if state.calc_expr == "০" || state.calc_expr == "0" {
+            state.calc_expr = token.to_string();
+        } else {
+            state.calc_expr.push_str(token);
+        }
+        state.calc_result.clear();
         return true;
     }
     if id == "music:toggle" {
@@ -2243,19 +2375,18 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
         return true;
     }
     if id == "browser:save" {
-        state.browser_bookmarks.push(Bookmark {
-            id: format!("bm{}", state.browser_bookmarks.len() + 1),
-            name: state.browser_title.clone(),
-            url: state.browser_url.clone(),
-            icon: "globe".into(),
+        // A bookmark button is a toggle: pressing it on a bookmarked page
+        // removes the bookmark, and it never stores an empty URL.
+        if state.browser_url.trim().is_empty() {
+            state.toast("আগে একটি পৃষ্ঠা খুলুন");
+            return true;
+        }
+        let bookmarked = state.browser_toggle_bookmark();
+        state.toast(if bookmarked {
+            "বুকমার্ক সংরক্ষিত"
+        } else {
+            "বুকমার্ক মুছে ফেলা হয়েছে"
         });
-        state.toast("বুকমার্ক সংরক্ষিত");
-        return true;
-    }
-    if id == "browser:back" {
-        state.browser_is_editing_url = false;
-        state.show_touch_kbd = false;
-        state.screen = Screen::Home;
         return true;
     }
 
@@ -2889,7 +3020,7 @@ mod tests {
         st.browser_url_input = st.browser_url.clone();
 
         let mut buf = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        let ids: Vec<(String, i16, u16)> = {
+        let ids: Vec<(String, i16, i16, u16, u16)> = {
             let mut p = FramePainter::new(
                 &mut buf,
                 SCREEN_WIDTH,
@@ -2898,14 +3029,55 @@ mod tests {
                 Palette::Light,
             );
             render_app_browser(&mut p, &st);
-            p.buttons.iter().map(|b| (b.id.clone(), b.x, b.w)).collect()
+            p.buttons
+                .iter()
+                .map(|b| (b.id.clone(), b.x, b.y, b.w, b.h))
+                .collect()
         };
         let omni = ids
             .iter()
-            .find(|(id, _, _)| id == "browser:omni")
+            .find(|(id, _, _, _, _)| id == "browser:omni")
             .expect("browser:omni missing");
-        assert_eq!((omni.1, omni.2), (16, CARD_W - 44));
-        assert!(ids.iter().any(|(id, _, _)| id == "browser:close"));
+        // Back is a history control now, so the omnibar starts right after it
+        // and stops before the close button (342). No forward control exists
+        // until the engine says there is somewhere to go forward to.
+        assert_eq!((omni.1, omni.2, omni.3, omni.4), (44, 40, 298, 42));
+        assert!(ids.iter().any(|(id, _, y, _, _)| id == "browser:back"));
+        // The bottom bar always offers forward; the *top* bar only adds a
+        // forward chevron when the engine reports forward history.
+        assert!(!ids
+            .iter()
+            .any(|(id, _, y, _, _)| id == "browser:forward" && *y == 40));
+        assert!(ids.iter().any(|(id, _, y, _, _)| id == "browser:close" && *y == 40));
+        assert!(ids.iter().any(|(id, _, y, _, _)| id == "browser:reload" && *y >= 714));
+        assert!(ids.iter().any(|(id, _, y, _, _)| id == "browser:save" && *y >= 714));
+
+        // With real history available the forward chevron appears and the
+        // omnibar moves right instead of overlapping it.
+        st.browser_can_back = true;
+        st.browser_can_forward = true;
+        let ids: Vec<(String, i16, i16, u16, u16)> = {
+            let mut p = FramePainter::new(
+                &mut buf,
+                SCREEN_WIDTH,
+                SCREEN_HEIGHT,
+                &fonts,
+                Palette::Light,
+            );
+            render_app_browser(&mut p, &st);
+            p.buttons
+                .iter()
+                .map(|b| (b.id.clone(), b.x, b.y, b.w, b.h))
+                .collect()
+        };
+        let omni = ids
+            .iter()
+            .find(|(id, _, _, _, _)| id == "browser:omni")
+            .expect("browser:omni missing");
+        assert_eq!((omni.1, omni.3), (76, 266));
+        assert!(ids
+            .iter()
+            .any(|(id, _, y, _, _)| id == "browser:forward" && *y == 40));
 
         // Android runtime view uses theme tile colors across Light/Dark/Amoled.
         st.screen = Screen::AppAndroid;
@@ -3080,5 +3252,183 @@ mod tests {
         assert!(handle_action(&mut st, "svc:passkey_enroll"));
         assert!(!st.passkey_enrolled);
         assert!(st.passkey_sig_preview.is_empty());
+    }
+
+    #[test]
+    fn calc_ac_backspace_and_fn_clean_zero() {
+        let mut st = SimState::new();
+        st.screen = Screen::AppCalculator;
+        st.calc_expr = "০".into();
+        st.calc_result.clear();
+
+        // calc:fn2 ("√(") replaces default "০" cleanly rather than "০√("
+        assert!(handle_action(&mut st, "calc:fn2"));
+        assert_eq!(st.calc_expr, "√(");
+        assert!(handle_action(&mut st, "calc:key১"));
+        assert!(handle_action(&mut st, "calc:key৬"));
+        assert!(handle_action(&mut st, "calc:key)"));
+        assert!(handle_action(&mut st, "calc:key="));
+        assert_eq!(st.calc_result, "৪");
+
+        // Backspace trims one char at a time and falls back to "০"
+        assert!(handle_action(&mut st, "calc:key⌫"));
+        assert_eq!(st.calc_expr, "√(১৬");
+        assert!(st.calc_result.is_empty());
+
+        // AC resets expression and result
+        assert!(handle_action(&mut st, "calc:keyAC"));
+        assert_eq!(st.calc_expr, "০");
+        assert!(st.calc_result.is_empty());
+        assert!(handle_action(&mut st, "calc:key⌫"));
+        assert_eq!(st.calc_expr, "০");
+    }
+
+    #[test]
+    fn non_shifting_placeholder_across_blink_ticks() {
+        let fonts = FontEngine::load();
+        let mut st = SimState::new();
+        st.screen = Screen::AppNotes;
+        st.notes_editing = true;
+        st.notes_editing_title = true;
+        st.notes_edit_title.clear();
+        st.notes_edit_content.clear();
+
+        let mut buf_on = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        let mut buf_off = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+
+        st.term_cursor_ticks = 0; // caret ON
+        {
+            let mut p = FramePainter::new(
+                &mut buf_on,
+                SCREEN_WIDTH,
+                SCREEN_HEIGHT,
+                &fonts,
+                Palette::Light,
+            );
+            render_app_notes(&mut p, &st);
+        }
+        st.term_cursor_ticks = 25; // caret OFF
+        {
+            let mut p = FramePainter::new(
+                &mut buf_off,
+                SCREEN_WIDTH,
+                SCREEN_HEIGHT,
+                &fonts,
+                Palette::Light,
+            );
+            render_app_notes(&mut p, &st);
+        }
+
+        // Title placeholder sits at x >= MARGIN + 18 (34), y = 117..134; pixels must not shift.
+        let text_x = (MARGIN + 18) as usize;
+        for y in 115..136 {
+            assert_eq!(
+                &buf_on[y * SCREEN_WIDTH + text_x..y * SCREEN_WIDTH + 300],
+                &buf_off[y * SCREEN_WIDTH + text_x..y * SCREEN_WIDTH + 300],
+                "title placeholder shifted at row {y}"
+            );
+        }
+        // Caret at text_x - 4 (30..32) must toggle between frames.
+        let caret_diff = (118..134).any(|y| {
+            buf_on[y * SCREEN_WIDTH + (text_x - 4)] != buf_off[y * SCREEN_WIDTH + (text_x - 4)]
+        });
+        assert!(caret_diff, "expected 2px caret bar to blink at text_x - 4");
+
+        // Also check multiline body placeholder when body is focused.
+        st.notes_editing_title = false;
+        buf_on.fill(0);
+        buf_off.fill(0);
+        st.term_cursor_ticks = 0;
+        {
+            let mut p = FramePainter::new(
+                &mut buf_on,
+                SCREEN_WIDTH,
+                SCREEN_HEIGHT,
+                &fonts,
+                Palette::Dark,
+            );
+            render_app_notes(&mut p, &st);
+        }
+        st.term_cursor_ticks = 25;
+        {
+            let mut p = FramePainter::new(
+                &mut buf_off,
+                SCREEN_WIDTH,
+                SCREEN_HEIGHT,
+                &fonts,
+                Palette::Dark,
+            );
+            render_app_notes(&mut p, &st);
+        }
+        for y in 174..194 {
+            assert_eq!(
+                &buf_on[y * SCREEN_WIDTH + text_x..y * SCREEN_WIDTH + 300],
+                &buf_off[y * SCREEN_WIDTH + text_x..y * SCREEN_WIDTH + 300],
+                "body placeholder shifted at row {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn bengali_touch_keyboard_keys_kar_bar_and_bnpage_commit() {
+        let fonts = FontEngine::load();
+        let mut st = SimState::new();
+        st.screen = Screen::AppNotes;
+        st.notes_editing = true;
+        st.notes_editing_title = false;
+        st.notes_edit_content.clear();
+        st.notes_cursor_pos = 0;
+        st.show_touch_kbd = true;
+        st.sim_ime_lang = 1;
+        st.kbd_bn_page = 0;
+        st.kbd_symbols = false;
+
+        let mut buf = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        let collect_kbd = |st: &SimState, buf: &mut [u32]| -> Vec<String> {
+            let mut p = FramePainter::new(buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, Palette::Dark);
+            render_touch_keyboard(&mut p, st);
+            p.buttons.iter().map(|b| b.id.clone()).collect()
+        };
+
+        // Page 0: direct Bengali vowels/consonants + 10 কার pills + kbd:bnpage
+        let p0 = collect_kbd(&st, &mut buf);
+        for id in ["kbd:ch:অ", "kbd:ch:ক", "kbd:ch:া", "kbd:ch:ি", "kbd:bnpage"] {
+            assert!(p0.iter().any(|b| b == id), "page 0 missing {id}");
+        }
+        assert!(handle_action(&mut st, "kbd:ch:ক"));
+        assert!(handle_action(&mut st, "kbd:ch:া"));
+        assert_eq!(st.notes_edit_content, "কা");
+
+        // Page 1: remaining Bengali letters
+        assert!(handle_action(&mut st, "kbd:bnpage"));
+        assert_eq!(st.kbd_bn_page, 1);
+        let p1 = collect_kbd(&st, &mut buf);
+        for id in ["kbd:ch:ঈ", "kbd:ch:য", "kbd:ch:ং", "kbd:bnpage"] {
+            assert!(p1.iter().any(|b| b == id), "page 1 missing {id}");
+        }
+
+        // Page 2: Phonetic QWERTY + live preview candidate pill kbd:commit
+        assert!(handle_action(&mut st, "kbd:bnpage"));
+        assert_eq!(st.kbd_bn_page, 2);
+        let p2 = collect_kbd(&st, &mut buf);
+        assert!(p2.iter().any(|b| b == "kbd:ch:a"));
+        assert!(p2.iter().any(|b| b == "kbd:ch:m"));
+        assert!(p2.iter().any(|b| b == "kbd:ch:i"));
+
+        st.notes_edit_content.clear();
+        st.notes_cursor_pos = 0;
+        for ch in ["a", "m", "i"] {
+            assert!(handle_action(&mut st, &format!("kbd:ch:{ch}")));
+        }
+        let preview = st.ime_live_preview();
+        assert_eq!(preview, Some(("ami".into(), "আমি".into())));
+        let p2_cand = collect_kbd(&st, &mut buf);
+        assert!(p2_cand.iter().any(|b| b == "kbd:commit"));
+        assert!(handle_action(&mut st, "kbd:commit"));
+        assert_eq!(st.notes_edit_content, "আমি");
+
+        // Third tap cycles back to page 0
+        assert!(handle_action(&mut st, "kbd:bnpage"));
+        assert_eq!(st.kbd_bn_page, 0);
     }
 }

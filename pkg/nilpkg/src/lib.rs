@@ -11,6 +11,10 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+/// Key types the public API exposes (callers store/load dev keys without
+/// taking a direct dependency on the crypto crate).
+pub use ed25519_dalek::{Signature as Ed25519Signature, SigningKey as Ed25519SigningKey};
+
 pub mod durable;
 pub mod extract;
 pub mod fetch;
@@ -44,8 +48,7 @@ pub struct Manifest {
 }
 
 /// Compute true cryptographic SHA-256 hex digest using sha2
-pub fn compute_sha256(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
+pub fn compute_sha256(data: &[u8]) -> String {    let mut hasher = Sha256::new();
     hasher.update(data);
     let result = hasher.finalize();
     format!("{:064x}", result)
@@ -57,6 +60,19 @@ pub fn generate_keypair() -> (SigningKey, VerifyingKey) {
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
     (signing_key, verifying_key)
+}
+
+/// Rebuild a signing key from its 32-byte seed (e.g. a developer key on disk).
+pub fn signing_key_from_bytes(bytes: &[u8]) -> Result<SigningKey, String> {
+    let seed: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| format!("signing key must be 32 bytes, got {}", bytes.len()))?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+/// The public key bytes a trust store records for this signing key.
+pub fn verifying_key_bytes(signing_key: &SigningKey) -> [u8; 32] {
+    signing_key.verifying_key().to_bytes()
 }
 
 /// Sign bytes using an Ed25519 signing key

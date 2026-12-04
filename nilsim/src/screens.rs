@@ -1,7 +1,7 @@
 // nilsim/src/screens.rs — OnuronOS shell + Settings, built on the design system.
 //
 // Every screen here is laid out against the reference art in
-// "অনুরণ ওএস — অ্যাপ UI ডিজাইন-png/" (780x1592 = 2x this 390x796 canvas).
+// "docs/design/অনুরণ ওএস — অ্যাপ UI ডিজাইন-png/" (780x1592 = 2x this 390x796 canvas).
 //
 // The Terminal and Memories apps are deliberately NOT implemented here: they
 // keep their pre-existing renderers (see main.rs / memories.rs), per the
