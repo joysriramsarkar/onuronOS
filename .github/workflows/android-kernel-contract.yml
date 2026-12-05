@@ -1,0 +1,49 @@
+name: Android kernel contract (binderfs)
+
+# ADR-0017 decides Android compatibility runs in a container, which needs
+# binderfs/cgroup2/mount namespaces. The repo's pinned QEMU kernel (Alpine
+# vmlinuz-virt) has no binderfs, so this job builds a small kernel that does and
+# proves the contract with build/binderfs-probe.py in QEMU.
+#
+# It is manual/monthly on purpose: building a kernel on every PR is wasteful,
+# and this gate only becomes a release blocker once the container work starts.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 1 * *"
+
+permissions:
+  contents: read
+
+jobs:
+  binderfs:
+    name: Build binderfs kernel and probe it in QEMU
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.98.0
+
+      - name: Install build and QEMU dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bison flex bc libelf-dev libssl-dev m4 \
+            qemu-system-x86 python3
+
+      - name: Build a binderfs-enabled kernel
+        run: bash build/android/build-binderfs-kernel.sh "$RUNNER_TEMP/kbuild"
+
+      - name: Probe the kernel contract (binderfs + cgroup2 + mount namespace)
+        run: |
+          python3 build/binderfs-probe.py \
+            --kernel "$RUNNER_TEMP/kbuild/linux-6.6.110/arch/x86/boot/bzImage" \
+            --require-ready
+
+      - name: Build nilandroidd
+        run: cargo build -p nilandroidd --release
+
+      - name: Prove the real container launch (stub rootfs, PID 1, pivot_root)
+        run: |
+          sudo python3 build/android/container-launch-test.py \
+            --binary target/release/nilandroidd

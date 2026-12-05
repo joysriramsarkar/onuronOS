@@ -1,15 +1,161 @@
-// runtime/nillang/src/vm.rs — Execution Virtual Machine for NilLang
-use crate::ast::{AppDef, UIElement};
+﻿// runtime/nillang/src/vm.rs — Execution Virtual Machine for NilLang
+use crate::ast::{AppDef, BinOp, Expr, NativeDecl, Stmt, UIElement, UnOp};
 use crate::bytecode::CompiledPackage;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 pub const MAX_UI_RECURSION_DEPTH: usize = 64;
+/// Ceiling on statements a single event handler (and any functions it calls)
+/// may execute. Loops are bounded by this, not by a wall clock.
+pub const MAX_HANDLER_STEPS: usize = 16_384;
+/// User function calls may nest this deep before the VM refuses, so a runaway
+/// recursion is an error rather than a stack overflow.
+pub const MAX_CALL_DEPTH: usize = 32;
+
+/// What executing a block produced.
+enum Flow {
+    Next,
+    Return(Value),
+}
+
+/// A value inside an expression. State is stored as strings (the bytecode and
+/// the UI both speak text), so `from_state` picks the natural interpretation:
+/// integer, boolean, otherwise string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Value {
+    Str(String),
+    Int(i64),
+    Bool(bool),
+}
+
+impl Value {
+    fn from_state(raw: &str) -> Self {
+        if raw.eq_ignore_ascii_case("true") {
+            return Value::Bool(true);
+        }
+        if raw.eq_ignore_ascii_case("false") {
+            return Value::Bool(false);
+        }
+        if let Ok(number) = raw.trim().parse::<i64>() {
+            return Value::Int(number);
+        }
+        Value::Str(raw.to_string())
+    }
+
+    fn truthy(&self) -> bool {
+        match self {
+            Value::Bool(flag) => *flag,
+            Value::Int(number) => *number != 0,
+            Value::Str(text) => !text.is_empty() && !text.eq_ignore_ascii_case("false"),
+        }
+    }
+
+    fn display(&self) -> String {
+        match self {
+            Value::Str(text) => text.clone(),
+            Value::Int(number) => number.to_string(),
+            Value::Bool(flag) => flag.to_string(),
+        }
+    }
+
+    fn to_state_string(self) -> String {
+        match self {
+            Value::Str(text) => text,
+            Value::Int(number) => number.to_string(),
+            Value::Bool(flag) => flag.to_string(),
+        }
+    }
+
+    fn type_name(&self) -> &'static str {
+        match self {
+            Value::Str(_) => "string",
+            Value::Int(_) => "number",
+            Value::Bool(_) => "boolean",
+        }
+    }
+}
+
+impl BinOp {
+    fn symbol(self) -> &'static str {
+        match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Mod => "%",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            BinOp::And => "&&",
+            BinOp::Or => "||",
+        }
+    }
+}
+
+/// A host function bound to one declared capability.
+pub type NativeBinding = Arc<dyn Fn(&[String]) -> Result<String, String> + Send + Sync>;
+
+/// Host-side registry of native operations.
+///
+/// Nothing is available unless the host explicitly registers it, and the VM
+/// still checks the granted capability before calling into the registry. That
+/// keeps the trust direction one-way: the app declares intent, the host
+/// decides what exists (ADR-0014).
+#[derive(Default, Clone)]
+pub struct NativeRegistry {
+    bindings: HashMap<String, NativeBinding>,
+}
+
+impl NativeRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register<F>(&mut self, capability: &str, handler: F)
+    where
+        F: Fn(&[String]) -> Result<String, String> + Send + Sync + 'static,
+    {
+        self.bindings
+            .insert(capability.to_string(), Arc::new(handler));
+    }
+
+    pub fn is_bound(&self, capability: &str) -> bool {
+        self.bindings.contains_key(capability)
+    }
+
+    pub fn bound_capabilities(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.bindings.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    pub fn invoke(&self, capability: &str, args: &[String]) -> Result<String, String> {
+        match self.bindings.get(capability) {
+            Some(handler) => handler(args),
+            None => Err(format!(
+                "NoNativeBinding: the host does not provide '{capability}'"
+            )),
+        }
+    }
+}
 
 pub struct NilVM {
     pub package: CompiledPackage,
     pub state: HashMap<String, String>,
     pub granted_capabilities: HashSet<String>,
+    /// Host-provided implementations of declared native operations.
+    pub natives: NativeRegistry,
+    /// Why the last `dispatch_event` did not run (unknown event, expression
+    /// error, denied capability). Cleared at the start of each dispatch.
+    pub last_error: Option<String>,
+    /// Local variables of the function calls in flight (innermost last).
+    frames: Vec<HashMap<String, Value>>,
+    call_depth: usize,
+    steps_left: usize,
 }
 
 impl NilVM {
@@ -24,6 +170,82 @@ impl NilVM {
             package,
             state,
             granted_capabilities: HashSet::new(),
+            natives: NativeRegistry::new(),
+            last_error: None,
+            frames: Vec::new(),
+            call_depth: 0,
+            steps_left: 0,
+        }
+    }
+
+    /// Replaces the native registry (e.g. when the host builds its bindings
+    /// before loading the package).
+    pub fn with_natives(mut self, natives: NativeRegistry) -> Self {
+        self.natives = natives;
+        self
+    }
+
+    /// Host operations the loaded app declares, in source order.
+    pub fn native_decls(&self) -> &[NativeDecl] {
+        self.package
+            .program
+            .apps
+            .first()
+            .map(|app| app.natives.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Calls a declared native operation.
+    ///
+    /// Resolution order: declaration → arguments from state → capability
+    /// check → host binding. A failure is written into the declared result
+    /// state variable (so a UI can show it) and returned as `Err`.
+    pub fn invoke_native(&mut self, name: &str) -> Result<String, String> {
+        let decl = self
+            .native_decls()
+            .iter()
+            .find(|decl| decl.name == name)
+            .cloned()
+            .ok_or_else(|| format!("UnknownNative: '{name}' is not declared by this app"))?;
+
+        let mut args = Vec::with_capacity(decl.args.len());
+        for arg in &decl.args {
+            match self.state.get(arg) {
+                Some(value) => args.push(value.clone()),
+                None => {
+                    let reason = format!("NativeCall: argument '{arg}' is not in state");
+                    self.write_native_result(&decl, &reason);
+                    return Err(reason);
+                }
+            }
+        }
+
+        let outcome = Self::required_capability_for_host_op(&decl.capability).and_then(|required| {
+            if self.has_capability(required) {
+                self.natives.invoke(&decl.capability, &args)
+            } else {
+                Err(format!(
+                    "CapabilityDenied: operation '{}' requires capability '{required}'",
+                    decl.capability
+                ))
+            }
+        });
+
+        match outcome {
+            Ok(value) => {
+                self.write_native_result(&decl, &value);
+                Ok(value)
+            }
+            Err(reason) => {
+                self.write_native_result(&decl, &reason);
+                Err(reason)
+            }
+        }
+    }
+
+    fn write_native_result(&mut self, decl: &NativeDecl, value: &str) {
+        if let Some(result) = &decl.result {
+            self.state.insert(result.clone(), value.to_string());
         }
     }
 
@@ -53,7 +275,11 @@ impl NilVM {
     /// Maps a host operation name (direct or indirect alias) to its required capability.
     pub fn required_capability_for_host_op(op: &str) -> Result<&'static str, String> {
         let clean = op.trim();
-        if clean.starts_with("net.") || clean.starts_with("http.") || clean == "fetch" {
+        if clean.starts_with("net.")
+            || clean.starts_with("http.")
+            || clean.starts_with("matrix.")
+            || clean == "fetch"
+        {
             Ok("network")
         } else if clean == "db.read" || clean == "storage.read" {
             Ok("storage.read")
@@ -70,14 +296,26 @@ impl NilVM {
         }
     }
 
-    /// Executes a privileged host operation after enforcing capability authorization.
-    pub fn invoke_host_call(&mut self, op: &str, arg: &str) -> Result<String, String> {
+    /// Authorizes a host operation without executing it: does it map to a
+    /// known capability domain, and has that capability been granted?
+    pub fn authorize_host_op(&self, op: &str) -> Result<&'static str, String> {
         let required = Self::required_capability_for_host_op(op)?;
         if !self.has_capability(required) {
             return Err(format!(
                 "CapabilityDenied: operation '{op}' requires capability '{required}'"
             ));
         }
+        Ok(required)
+    }
+
+    /// Legacy single-string host call.
+    ///
+    /// Only the state-write form has a real implementation here. Everything
+    /// else must go through a bound [`NativeRegistry`] entry
+    /// ([`NilVM::invoke_native`]); without a binding this now fails loudly
+    /// instead of reporting a fake success.
+    pub fn invoke_host_call(&mut self, op: &str, arg: &str) -> Result<String, String> {
+        let required = self.authorize_host_op(op)?;
         match required {
             "storage.write" => {
                 if let Some((k, v)) = arg.split_once('=') {
@@ -86,12 +324,9 @@ impl NilVM {
                 }
                 Ok(format!("storage:ok:{arg}"))
             }
-            "storage.read" => Ok(format!("storage.read:ok:{arg}")),
-            "network" => Ok(format!("network:ok:{arg}")),
-            "audio" => Ok(format!("audio:ok:{arg}")),
-            "camera" => Ok(format!("camera:ok:{arg}")),
-            "location" => Ok(format!("location:ok:{arg}")),
-            _ => Err(format!("Unsupported capability domain: {required}")),
+            _ => Err(format!(
+                "NoNativeBinding: the host does not provide '{op}' (use a @Native declaration)"
+            )),
         }
     }
 
@@ -143,39 +378,303 @@ impl NilVM {
         self.state.get(key).map(|s| s.as_str())
     }
 
-    /// Dispatches an event (e.g. "tap", "click") targeted at a specific component ID,
-    /// triggering reactive state mutations.
+    /// Dispatches an event to the handler declared with `on <event> { ... }`.
+    ///
+    /// Returns whether a handler ran. A handler that starts and then fails
+    /// (bad expression, denied native call, statement budget) returns `false`
+    /// and records the reason in `last_error` — it is never reported as a
+    /// successful dispatch.
     pub fn dispatch_event(&mut self, target_id: &str, _action: &str) -> bool {
-        let normalized = target_id.trim();
-        if (normalized == "btn_launch" || normalized.contains("launch") || normalized == "btn")
-            && self.state.contains_key("status")
+        let event = target_id.trim().to_string();
+        self.last_error = None;
+
+        let body = match self
+            .package
+            .program
+            .apps
+            .first()
+            .and_then(|app| app.handlers.iter().find(|handler| handler.event == event))
         {
-            self.state
-                .insert("status".to_string(), "Launched".to_string());
-            return true;
-        }
-        if (normalized == "inc_btn"
-            || normalized == "btn_increment"
-            || normalized.contains("increment")
-            || normalized == "btn_add")
-            && self.state.contains_key("count")
-        {
-            let cur = self
-                .state
-                .get("count")
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0);
-            self.state
-                .insert("count".to_string(), (cur + 1).to_string());
-            return true;
-        }
-        if let Some(rest) = normalized.strip_prefix("set_") {
-            if let Some((k, v)) = rest.split_once('=') {
-                self.state.insert(k.to_string(), v.to_string());
-                return true;
+            Some(handler) => handler.body.clone(),
+            None => return false,
+        };
+
+        self.steps_left = MAX_HANDLER_STEPS;
+        self.call_depth = 0;
+        self.frames.clear();
+        match self.exec_block(&body) {
+            Ok(_) => true,
+            Err(reason) => {
+                self.last_error = Some(reason);
+                false
             }
         }
-        false
+    }
+
+    fn exec_block(&mut self, body: &[Stmt]) -> Result<Flow, String> {
+        for stmt in body {
+            if self.steps_left == 0 {
+                return Err(format!(
+                    "StatementBudgetExceeded: handler ran more than {MAX_HANDLER_STEPS} statements"
+                ));
+            }
+            self.steps_left -= 1;
+            match stmt {
+                Stmt::Assign { target, value } => {
+                    let value = self.eval(value)?;
+                    self.assign(target, value);
+                }
+                Stmt::NativeCall { name } => {
+                    self.invoke_native(name)?;
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let branch = if self.eval(cond)?.truthy() {
+                        then_body
+                    } else {
+                        else_body
+                    };
+                    if let Flow::Return(value) = self.exec_block(branch)? {
+                        return Ok(Flow::Return(value));
+                    }
+                }
+                Stmt::While { cond, body } => loop {
+                    if self.steps_left == 0 {
+                        return Err(format!(
+                            "StatementBudgetExceeded: handler ran more than {MAX_HANDLER_STEPS} statements"
+                        ));
+                    }
+                    self.steps_left -= 1;
+                    if !self.eval(cond)?.truthy() {
+                        break;
+                    }
+                    if let Flow::Return(value) = self.exec_block(body)? {
+                        return Ok(Flow::Return(value));
+                    }
+                },
+                Stmt::Return(expr) => return Ok(Flow::Return(self.eval(expr)?)),
+            }
+        }
+        Ok(Flow::Next)
+    }
+
+    /// Assignments inside a function update its parameters/local variables;
+    /// anything else is app state.
+    fn assign(&mut self, target: &str, value: Value) {
+        if let Some(frame) = self.frames.last_mut() {
+            if frame.contains_key(target) {
+                frame.insert(target.to_string(), value);
+                return;
+            }
+        }
+        self.state.insert(target.to_string(), value.to_state_string());
+    }
+
+    fn eval(&mut self, expr: &Expr) -> Result<Value, String> {
+        match expr {
+            Expr::Str(text) => Ok(Value::Str(text.clone())),
+            Expr::Int(number) => Ok(Value::Int(*number)),
+            Expr::Bool(flag) => Ok(Value::Bool(*flag)),
+            Expr::Var(name) => {
+                if let Some(frame) = self.frames.last() {
+                    if let Some(value) = frame.get(name) {
+                        return Ok(value.clone());
+                    }
+                }
+                match self.state.get(name) {
+                    Some(raw) => Ok(Value::from_state(raw)),
+                    None => Err(format!(
+                        "UnknownVariable: '{name}' is not a state variable of this app"
+                    )),
+                }
+            }
+            Expr::Unary { op, expr } => {
+                let value = self.eval(expr)?;
+                match op {
+                    UnOp::Not => Ok(Value::Bool(!value.truthy())),
+                    UnOp::Neg => match value {
+                        Value::Int(number) => Ok(Value::Int(-number)),
+                        other => Err(format!(
+                            "TypeError: unary '-' needs a number, got {}",
+                            other.type_name()
+                        )),
+                    },
+                }
+            }
+            Expr::Binary { op, left, right } => self.eval_binary(*op, left, right),
+            Expr::Call { name, args } => self.eval_call(name, args),
+        }
+    }
+
+    fn eval_binary(&mut self, op: BinOp, left: &Expr, right: &Expr) -> Result<Value, String> {
+        // Short-circuit before evaluating the right-hand side.
+        if op == BinOp::And || op == BinOp::Or {
+            let l = self.eval(left)?.truthy();
+            if op == BinOp::And && !l {
+                return Ok(Value::Bool(false));
+            }
+            if op == BinOp::Or && l {
+                return Ok(Value::Bool(true));
+            }
+            return Ok(Value::Bool(self.eval(right)?.truthy()));
+        }
+
+        let l = self.eval(left)?;
+        let r = self.eval(right)?;
+        match op {
+            BinOp::Add => match (&l, &r) {
+                (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a + b)),
+                _ => Ok(Value::Str(format!("{}{}", l.display(), r.display()))),
+            },
+            BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                let (a, b) = match (&l, &r) {
+                    (Value::Int(a), Value::Int(b)) => (*a, *b),
+                    _ => {
+                        return Err(format!(
+                            "TypeError: arithmetic needs numbers, got {} and {}",
+                            l.type_name(),
+                            r.type_name()
+                        ))
+                    }
+                };
+                let result = match op {
+                    BinOp::Sub => a - b,
+                    BinOp::Mul => a * b,
+                    BinOp::Div => {
+                        if b == 0 {
+                            return Err("DivideByZero: division by zero".to_string());
+                        }
+                        a / b
+                    }
+                    BinOp::Mod => {
+                        if b == 0 {
+                            return Err("DivideByZero: modulo by zero".to_string());
+                        }
+                        a % b
+                    }
+                    _ => unreachable!(),
+                };
+                Ok(Value::Int(result))
+            }
+            BinOp::Eq => Ok(Value::Bool(l == r)),
+            BinOp::Ne => Ok(Value::Bool(l != r)),
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => match (&l, &r) {
+                (Value::Int(a), Value::Int(b)) => Ok(Value::Bool(match op {
+                    BinOp::Lt => a < b,
+                    BinOp::Le => a <= b,
+                    BinOp::Gt => a > b,
+                    _ => a >= b,
+                })),
+                (Value::Str(a), Value::Str(b)) => Ok(Value::Bool(match op {
+                    BinOp::Lt => a < b,
+                    BinOp::Le => a <= b,
+                    BinOp::Gt => a > b,
+                    _ => a >= b,
+                })),
+                _ => Err(format!(
+                    "TypeError: '{}' compares two {} values",
+                    op.symbol(),
+                    l.type_name()
+                )),
+            },
+            BinOp::And | BinOp::Or => unreachable!("handled above"),
+        }
+    }
+
+    fn eval_call(&mut self, name: &str, args: &[Expr]) -> Result<Value, String> {
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            values.push(self.eval(arg)?);
+        }
+        let want = |n: usize| -> Result<(), String> {
+            if values.len() == n {
+                Ok(())
+            } else {
+                Err(format!(
+                    "ArgumentError: {name}() takes {n} argument(s), got {}",
+                    values.len()
+                ))
+            }
+        };
+        match name {
+            "len" => {
+                want(1)?;
+                Ok(Value::Int(values[0].display().chars().count() as i64))
+            }
+            "int" => {
+                want(1)?;
+                let text = values[0].display();
+                text.trim()
+                    .parse::<i64>()
+                    .map(Value::Int)
+                    .map_err(|_| format!("ValueError: int('{}') is not a number", text))
+            }
+            "str" => {
+                want(1)?;
+                Ok(Value::Str(values[0].display()))
+            }
+            "upper" => {
+                want(1)?;
+                Ok(Value::Str(values[0].display().to_uppercase()))
+            }
+            "lower" => {
+                want(1)?;
+                Ok(Value::Str(values[0].display().to_lowercase()))
+            }
+            "now" => {
+                want(0)?;
+                Ok(Value::Int(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0),
+                ))
+            }
+            other => {
+                // User-defined functions live in the app, not the VM.
+                let function = self
+                    .package
+                    .program
+                    .apps
+                    .first()
+                    .and_then(|app| app.functions.iter().find(|f| f.name == other))
+                    .cloned();
+                let Some(function) = function else {
+                    return Err(format!("UnknownFunction: {other}()"));
+                };
+                if function.params.len() != values.len() {
+                    return Err(format!(
+                        "ArgumentError: {other}() takes {} argument(s), got {}",
+                        function.params.len(),
+                        values.len()
+                    ));
+                }
+                if self.call_depth >= MAX_CALL_DEPTH {
+                    return Err(format!(
+                        "CallDepthExceeded: {other}() nested deeper than {MAX_CALL_DEPTH} calls"
+                    ));
+                }
+
+                let mut frame = HashMap::new();
+                for (param, value) in function.params.iter().zip(values) {
+                    frame.insert(param.clone(), value);
+                }
+                self.call_depth += 1;
+                self.frames.push(frame);
+                let result = self.exec_block(&function.body);
+                self.frames.pop();
+                self.call_depth -= 1;
+
+                match result? {
+                    Flow::Return(value) => Ok(value),
+                    // A function without a `return` yields an empty string.
+                    Flow::Next => Ok(Value::Str(String::new())),
+                }
+            }
+        }
     }
 
     /// Hit-tests a display coordinate against rendered `TouchTarget`s and dispatches the
@@ -439,6 +938,9 @@ mod tests {
                             },
                         ],
                     }),
+                    natives: vec![],
+                    handlers: vec![],
+                    functions: vec![],
                 }],
             },
         );
@@ -489,8 +991,7 @@ mod tests {
     }
 
     #[test]
-    fn test_vm_recursion_depth_limit() {
-        let mut deeply_nested = UIElement {
+    fn test_vm_recursion_depth_limit() {        let mut deeply_nested = UIElement {
             tag: "Text".into(),
             text_content: Some("Leaf".into()),
             properties: vec![],
@@ -517,6 +1018,9 @@ mod tests {
                     name: "OverdeepApp".into(),
                     state_vars: vec![],
                     root_ui: Some(deeply_nested),
+                    natives: vec![],
+                    handlers: vec![],
+                    functions: vec![],
                 }],
             },
         );
@@ -524,4 +1028,284 @@ mod tests {
         assert!(vm.render_scene().is_err());
         assert!(vm.to_alap_component().is_err());
     }
+
+    const NATIVE_NIL: &str = r#"
+app NilSend {
+    @State room: string = "!room:example.org"
+    @State text: string = "hello"
+    @State status: string = "ready"
+
+    @Native send = "matrix.send" (room, text) -> status
+
+    build() {
+        Column {
+            Text(status)
+        }
+    }
 }
+"#;
+
+    fn native_vm(source: &str) -> NilVM {
+        let bytes = crate::compile_source(source, "nilsend").expect("compile");
+        crate::load_package(&bytes).expect("load")
+    }
+
+    #[test]
+    fn native_declaration_is_compiled_into_the_package() {
+        let vm = native_vm(NATIVE_NIL);
+        let decls = vm.native_decls();
+        assert_eq!(decls.len(), 1);
+        assert_eq!(decls[0].name, "send");
+        assert_eq!(decls[0].capability, "matrix.send");
+        assert_eq!(decls[0].args, vec!["room", "text"]);
+        assert_eq!(decls[0].result.as_deref(), Some("status"));
+    }
+
+    #[test]
+    fn granted_native_call_passes_state_and_stores_the_result() {
+        let mut vm = native_vm(NATIVE_NIL);
+        let mut registry = NativeRegistry::new();
+        let received = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&received);
+        registry.register("matrix.send", move |args| {
+            *seen.lock().unwrap() = args.to_vec();
+            Ok("event:$sent".to_string())
+        });
+        vm.natives = registry;
+        vm.grant_capability("network");
+
+        let value = vm.invoke_native("send").expect("native call");
+        assert_eq!(value, "event:$sent");
+        assert_eq!(vm.get_state("status"), Some("event:$sent"));
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec!["!room:example.org".to_string(), "hello".to_string()]
+        );
+    }
+
+    #[test]
+    fn native_call_without_the_capability_is_denied_and_explained() {
+        let mut vm = native_vm(NATIVE_NIL);
+        let mut registry = NativeRegistry::new();
+        registry.register("matrix.send", |_| Ok("should not run".to_string()));
+        vm.natives = registry;
+
+        let err = vm.invoke_native("send").expect_err("must be denied");
+        assert!(err.contains("CapabilityDenied"), "{err}");
+        // The failure is visible to the app's UI, not swallowed.
+        let status = vm.get_state("status").unwrap_or_default();
+        assert!(status.contains("CapabilityDenied"), "{status}");
+    }
+
+    #[test]
+    fn native_call_without_a_host_binding_fails_instead_of_faking_success() {
+        let mut vm = native_vm(NATIVE_NIL);
+        vm.grant_capability("network");
+
+        let err = vm.invoke_native("send").expect_err("must fail");
+        assert!(err.contains("NoNativeBinding"), "{err}");
+    }
+
+    #[test]
+    fn unknown_native_is_rejected() {
+        let mut vm = native_vm(NATIVE_NIL);
+        vm.grant_capability("network");
+        let err = vm.invoke_native("missing").expect_err("must fail");
+        assert!(err.contains("UnknownNative"), "{err}");
+    }
+
+    const HANDLER_NIL: &str = r#"
+app Counter {
+    @State count: string = "0"
+    @State label: string = ""
+    @State status: string = "idle"
+
+    on increment {
+        count = int(count) + 1
+        label = "count-" + str(count)
+    }
+
+    on maybe {
+        if int(count) >= 2 {
+            status = "many"
+        } else {
+            status = "few"
+        }
+    }
+
+    on boom {
+        count = 1 / 0
+    }
+
+    build() {
+        Column {
+            Text(label)
+        }
+    }
+}
+"#;
+
+    fn handler_vm() -> NilVM {
+        let bytes = crate::compile_source(HANDLER_NIL, "counter").expect("compile");
+        crate::load_package(&bytes).expect("load")
+    }
+
+    #[test]
+    fn handlers_evaluate_expressions_and_write_state() {
+        let mut vm = handler_vm();
+        assert!(vm.dispatch_event("increment", "tap"));
+        assert_eq!(vm.get_state("count"), Some("1"));
+        assert_eq!(vm.get_state("label"), Some("count-1"));
+        assert!(vm.dispatch_event("increment", "tap"));
+        assert_eq!(vm.get_state("count"), Some("2"));
+        assert_eq!(vm.last_error, None);
+    }
+
+    #[test]
+    fn if_else_picks_the_branch_from_state() {
+        let mut vm = handler_vm();
+        assert!(vm.dispatch_event("maybe", "tap"));
+        assert_eq!(vm.get_state("status"), Some("few"));
+        vm.update_state("count", "5");
+        assert!(vm.dispatch_event("maybe", "tap"));
+        assert_eq!(vm.get_state("status"), Some("many"));
+    }
+
+    #[test]
+    fn unknown_event_is_not_dispatched() {
+        let mut vm = handler_vm();
+        assert!(!vm.dispatch_event("nope", "tap"));
+        assert!(vm.last_error.is_none());
+    }
+
+    /// A handler that starts and then fails must not look successful.
+    #[test]
+    fn runtime_errors_are_reported_not_swallowed() {
+        let mut vm = handler_vm();
+        assert!(!vm.dispatch_event("boom", "tap"));
+        let reason = vm.last_error.clone().expect("error must be reported");
+        assert!(reason.contains("DivideByZero"), "{reason}");
+        // The assignment never happened.
+        assert_eq!(vm.get_state("count"), Some("0"));
+    }
+
+    #[test]
+    fn missing_state_variable_is_a_named_error() {
+        let mut vm = handler_vm();
+        vm.update_state("count", "not-a-number");
+        assert!(!vm.dispatch_event("increment", "tap"));
+        let reason = vm.last_error.clone().expect("error must be reported");
+        assert!(reason.contains("ValueError"), "{reason}");
+    }
+
+    #[test]
+    fn builtins_work_on_state_values() {
+        let mut vm = handler_vm();
+        vm.update_state("label", "AbC");
+        assert!(vm.dispatch_event("increment", "tap"));
+        assert_eq!(vm.get_state("label"), Some("count-1"));
+        // `len`/`upper` are exercised through an expression update.
+        vm.update_state("label", "AbC");
+        let stmts = vec![Stmt::Assign {
+            target: "label".into(),
+            value: Expr::Binary {
+                op: BinOp::Add,
+                left: Box::new(Expr::Call {
+                    name: "upper".into(),
+                    args: vec![Expr::Var("label".into())],
+                }),
+                right: Box::new(Expr::Call {
+                    name: "len".into(),
+                    args: vec![Expr::Var("label".into())],
+                }),
+            },
+        }];
+        vm.steps_left = MAX_HANDLER_STEPS;
+        vm.exec_block(&stmts).expect("builtins");
+        assert_eq!(vm.get_state("label"), Some("ABC3"));
+    }
+
+    const LOOP_FUNC_NIL: &str = r#"
+app Looper {
+    @State total: string = "0"
+    @State out: string = ""
+
+    func double(n) {
+        return int(n) * 2
+    }
+
+    func add(a, b) {
+        total = int(total) + int(a) + int(b)
+        a = 999
+        return "ok"
+    }
+
+    on loop {
+        total = "0"
+        while int(total) < 5 {
+            total = int(total) + 1
+        }
+        out = double(total)
+    }
+
+    on call_func {
+        total = "0"
+        out = add(2, 3)
+    }
+
+    on forever {
+        while true {
+            total = "spin"
+        }
+    }
+
+    build() {
+        Column {
+            Text(out)
+        }
+    }
+}
+"#;
+
+    fn loop_vm() -> NilVM {
+        let bytes = crate::compile_source(LOOP_FUNC_NIL, "looper").expect("compile");
+        crate::load_package(&bytes).expect("load")
+    }
+
+    #[test]
+    fn while_loop_runs_until_the_condition_is_false() {
+        let mut vm = loop_vm();
+        assert!(vm.dispatch_event("loop", "tap"));
+        assert_eq!(vm.get_state("total"), Some("5"));
+        assert_eq!(vm.get_state("out"), Some("10"));
+    }
+
+    #[test]
+    fn user_functions_take_arguments_and_return_values() {
+        let mut vm = loop_vm();
+        assert!(vm.dispatch_event("call_func", "tap"));
+        // a + b are added to state by the function body...
+        assert_eq!(vm.get_state("total"), Some("5"));
+        // ...the call's return value lands in `out`...
+        assert_eq!(vm.get_state("out"), Some("ok"));
+    }
+
+    #[test]
+    fn a_parameter_is_local_to_the_call() {
+        let mut vm = loop_vm();
+        vm.dispatch_event("call_func", "tap");
+        // `a = 999` inside add() must not leak a state variable named `a`.
+        assert_eq!(vm.get_state("a"), None);
+    }
+
+    #[test]
+    fn an_unbounded_loop_hits_the_statement_budget() {
+        let mut vm = loop_vm();
+        assert!(!vm.dispatch_event("forever", "tap"));
+        let reason = vm.last_error.clone().expect("budget error");
+        assert!(reason.contains("StatementBudgetExceeded"), "{reason}");
+    }
+}
+
+
+

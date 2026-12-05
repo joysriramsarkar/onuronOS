@@ -4,9 +4,10 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+nilprotocol = { path = "../../protocol" }
 nilsd = { path = "../../runtime/nilsd" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 getrandom = "0.2"
 sha2 = "0.10"
-ed25519-dalek = "2.1"
+ed25519-dalek = { version = "3.0", features = ["signature"] }

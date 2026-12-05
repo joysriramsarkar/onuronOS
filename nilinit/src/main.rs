@@ -344,6 +344,25 @@ fn load_selinux() {
     let policy = match fs::read(policy_path) {
         Ok(p) => p,
         Err(e) => {
+            // Explicit, loudly-logged bring-up opt-out: a developer image whose
+            // kernel has SELinux but which ships no policy can ask for an
+            // unenforced boot on the kernel command line. The default stays
+            // "refuse", because a device that silently runs unenforced is worse
+            // than one that stops.
+            let unenforced_requested = fs::read_to_string("/proc/cmdline")
+                .map(|cmdline| {
+                    cmdline
+                        .split_ascii_whitespace()
+                        .any(|token| token == "onuron.selinux=off")
+                })
+                .unwrap_or(false);
+            if unenforced_requested {
+                kmsg(&format!(
+                    "\\x1b[1;33m[ WARN ]\\x1b[0m SELinux policy missing at {} and onuron.selinux=off was requested: booting WITHOUT SELinux (bring-up only)",
+                    policy_path
+                ));
+                return;
+            }
             kmsg(&format!(
                 "\\x1b[1;31m[ FATAL ]\\x1b[0m SELinux policy file not found at {}: {} (refusing unenforced boot)",
                 policy_path, e

@@ -7,7 +7,7 @@ pub mod vm;
 pub use ast::*;
 pub use bytecode::CompiledPackage;
 pub use parser::Parser;
-pub use vm::NilVM;
+pub use vm::{NativeRegistry, NilVM};
 
 /// Compiles `.nil` source code into portable binary bytecode.
 pub fn compile_source(source: &str, app_name: &str) -> Result<Vec<u8>, String> {
@@ -67,5 +67,36 @@ app NotesApp {
     fn test_corrupt_bytecode_rejected() {
         let corrupt = b"BAD_DATA_FOR_BYTECODE";
         assert!(load_package(corrupt).is_err());
+    }
+
+    #[test]
+    fn native_declarations_survive_the_bytecode_roundtrip() {
+        let src = r#"
+app MatrixSender {
+    @State room: string = "!r:example.org"
+    @State body: string = "hi"
+    @State status: string = "idle"
+
+    @Native send = "matrix.send" (room, body) -> status
+    @Native ping = "matrix.ping"
+
+    build() {
+        Column {
+            Text(status)
+        }
+    }
+}
+"#;
+        let bytes = compile_source(src, "org.onuron.nilsend").expect("compile");
+        let vm = load_package(&bytes).expect("load");
+        let decls = vm.native_decls();
+        assert_eq!(decls.len(), 2);
+        assert_eq!(decls[0].capability, "matrix.send");
+        assert_eq!(decls[0].args, vec!["room", "body"]);
+        assert_eq!(decls[0].result.as_deref(), Some("status"));
+        // A fire-and-forget declaration has no result variable.
+        assert_eq!(decls[1].name, "ping");
+        assert!(decls[1].args.is_empty());
+        assert!(decls[1].result.is_none());
     }
 }

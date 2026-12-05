@@ -242,6 +242,121 @@ function. Consequences worth remembering:
   touched (notes, prefs, sms store, backup dir). A new flow check that
   persists must capture-and-restore the same way.
 
+### Simulator browser: one view, one contract
+
+`nilsim` embeds exactly one WebView2 on Windows and drives it through
+`nilbrowser::chromium`. Every other target — and the headless selftest —
+compiles the *same* function signatures against an in-memory model, so the
+dispatcher cannot drift per platform. Two rules keep the browser honest:
+
+- **The toolbar reports the page, not the intention.** `NavState` is written by
+  the engine's `NavigationStarting` / `SourceChanged` / `DocumentTitleChanged` /
+  `NavigationCompleted` handlers (on the WebView2 thread) and read once per
+  frame by `WebViewCtx::sync_browser`. The omnibar must show the URL the page
+  actually reached after redirects, the real document title, and the real
+  loading state. Back/forward call the engine's own history (`back`/`forward`);
+  do not reintroduce a parallel list that can disagree with the page.
+- **A missing WebView2 runtime is a reported state.** `browser_webview_error`
+  renders a failure card with the reason. Do not draw an empty panel: it reads
+  as a blank page and hides a broken install.
+
+`ONURON_TRACE=1` prints a `[nav]` line per state change (URL, title, loading,
+history availability, failure reason) — that is how the live wiring was
+verified without a click robot. `--export-ui` writes `browser_page.bmp`,
+`browser_page_nav.bmp` and `browser_page_no_webview.bmp` alongside the start
+page, so toolbar/layout changes stay reviewable in exported art.
+
+### NilLang native calls: declare, grant, bind
+
+`.nil` apps have no ambient I/O. They declare a host operation
+(`@Native send = "matrix.send" (room, text) -> status`), and the host must do
+two things before it runs: grant the capability (`network`) **and** register a
+binding (`NativeRegistry::register`). Without either, the call fails with
+`CapabilityDenied` / `NoNativeBinding` — never a fabricated `network:ok`.
+ADR-0014 owns this boundary; `apps/nilsend/src/main.nil` is the first app and
+`nilsim`'s `nilsend` terminal command is its first host. Two rules:
+
+- A failure is written into the app's declared result variable so the UI can
+  show it, and returned as `Err`. Do not add a binding that swallows errors.
+- The host decides the destination. `matrix.send` refuses a room other than the
+  one `ONURON_MATRIX_ROOM` configured; do not let app state pick the target of a
+  privileged token.
+
+`nilsim --terminal-cmd "nilsend …"` runs one terminal command headless and
+prints its lines — that is how the NilLang→Matrix path is verified without
+synthetic keyboard input.
+
+`nilsend` also owns the app's local lifecycle: `build` signs a `.nilax` with a
+**development** key under `<storage>/var/keys/` (not a release trust anchor),
+`install` runs `nilpkg install_local` + `verify_installed`, and a send executes
+the installed bytes with exactly `manifest.permissions`. Matrix credentials live
+in `<storage>/etc/nilmsg-session.json` (owner-only on Unix; `nilsend logout`
+removes it) and session beats environment. Network commands (`login`, `rooms`,
+send) run on a worker thread and their lines are drained by
+`SimState::poll_nilsend_jobs` — do not call the Matrix client from the UI loop,
+and do not print the access token. ADR-0015 owns these decisions.
+
+### NilLang behaviour lives in the app, not the VM
+
+The VM no longer knows any control id. `on <event> { ... }` is parsed into
+handlers (assignment, `native <decl>`, `if/else`, `while`, `return`; expressions
+with `len/int/str/upper/lower/now`), and `dispatch_event` matches the control id
+against the handler name. User functions (`func name(a, b) { ... }`) are called
+from expressions; parameters are local to the call, everything else assigns app
+state. One shared 16384-statement budget bounds loops **and** the whole call
+tree; call depth is capped at 32. Adding behaviour means editing the `.nil`
+source — never adding another branch to the VM. A handler that starts and fails
+returns `false` and sets `NilVM::last_error`; partial state is not rolled back,
+so do not treat a `false` dispatch as "nothing happened". ADR-0016 owns this.
+
+Do not print invented system facts either: the simulator terminal's `free` and
+`uname` report the real host (or say the host could not be read) instead of
+fixed numbers, and the legacy `browser` command navigates the real WebView
+instead of building fake page text.
+
+### Android compatibility needs a kernel feature the pinned image lacks
+
+ADR-0017 chooses a container, which needs binderfs. The kernel every other QEMU
+test boots (Alpine `vmlinuz-virt`, pinned in `targets/qemu-x86_64/target.toml`)
+**has no binderfs**: `python3 build/binderfs-probe.py` reports
+`binderfs_mount=FAIL errno=19` and exits 77. cgroup2, mount namespaces and PID
+namespaces already pass on it. A container claim therefore requires the kernel
+from `build/android/build-binderfs-kernel.sh`, and the probe must print READY
+(exit 0) before the compatibility layer is described as working. Two traps:
+`BINDER_CTL_ADD` is `_IOWR('b', 1, …)` (nr 1, not 3), and
+`CONFIG_ANDROID_BINDER_DEVICES="binder"` pre-creates the device at mount, so
+`EEXIST` is success, not failure. The probe boots a single static PID 1 — it is
+not `nilinit` supervision and involves no Android userspace.
+
+The container launch itself is gated by
+`python3 build/android/container-launch-test.py` (Linux + root, else exit 77).
+It caught four spawn-path bugs and now guards them: `unshare(CLONE_NEWPID)`
+applies to *children* (so the init must be a forked child, with the direct child
+as a wait-and-mirror shim); exec must use the in-container path after
+`pivot_root`; bind mounts must happen **before** the pivot while virtual
+filesystems (procfs especially) happen after; and the old root must be detached
+at its in-root path or the host root stays reachable. Do not claim container
+support on the strength of the code existing — run this harness.
+
+The supervised path is gated by `python3 build/android/container-boot-test.py`,
+which boots the image and lets nilinit run the launch. Two kernel traps it
+exposed, both real: an **initramfs root cannot be pivot_root()ed directly**
+(self-parented mount → EINVAL; the code retries after an anchor bind + chroot),
+and **a user namespace cannot be created after that chroot** —
+`create_user_ns()` refuses when the process root differs from the mount-namespace
+root, so `CONFIG_USER_NS=y` alone does not help an all-initramfs image. A device
+mounts a real root filesystem with `switch_root` and does not hit this (the WSL
+harness proves the userns path). The bring-up image therefore opts into
+`ONURON_ANDROID_ALLOW_NO_USERNS=1`, which logs a warning and runs with host root;
+the proof asserts the warning, and the product default fails closed. Never enable
+that flag outside a test.
+
+SELinux: a kernel with SELinux but no policy makes nilinit refuse to boot
+(correctly). `onuron.selinux=off` on the kernel command line is the explicit,
+logged bring-up opt-out; the default stays refuse. A compiled policy is still
+missing (the Debian policy modules would not resolve in a private store), so the
+compatibility image needs: a real rootfs + binderfs + user namespaces + a policy.
+
 ### Recovery path: what is proven and how
 
 `build/qemu-recovery-test.py` gates the recovery boot path on live QEMU boots,

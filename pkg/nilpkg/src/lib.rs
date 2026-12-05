@@ -5,11 +5,16 @@
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+/// Key types the public API exposes (callers store/load dev keys without
+/// taking a direct dependency on the crypto crate).
+pub use ed25519_dalek::{Signature as Ed25519Signature, SigningKey as Ed25519SigningKey};
 
 pub mod durable;
 pub mod extract;
@@ -44,8 +49,7 @@ pub struct Manifest {
 }
 
 /// Compute true cryptographic SHA-256 hex digest using sha2
-pub fn compute_sha256(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
+pub fn compute_sha256(data: &[u8]) -> String {    let mut hasher = Sha256::new();
     hasher.update(data);
     let result = hasher.finalize();
     format!("{:064x}", result)
@@ -53,10 +57,29 @@ pub fn compute_sha256(data: &[u8]) -> String {
 
 /// Generate a new Ed25519 signing keypair
 pub fn generate_keypair() -> (SigningKey, VerifyingKey) {
-    let mut csprng = OsRng;
-    let signing_key = SigningKey::generate(&mut csprng);
+    // An Ed25519 secret key is a 32-byte seed that the crate expands with
+    // SHA-512, so OS randomness is the only requirement. Filling the seed here
+    // keeps this crate on `rand` 0.8 while the crypto crate moves to a newer
+    // `rand_core` (ed25519-dalek 3.x no longer ships a `generate` helper tied to
+    // the old rng traits).
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    let signing_key = SigningKey::from_bytes(&seed);
     let verifying_key = signing_key.verifying_key();
     (signing_key, verifying_key)
+}
+
+/// Rebuild a signing key from its 32-byte seed (e.g. a developer key on disk).
+pub fn signing_key_from_bytes(bytes: &[u8]) -> Result<SigningKey, String> {
+    let seed: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| format!("signing key must be 32 bytes, got {}", bytes.len()))?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+/// The public key bytes a trust store records for this signing key.
+pub fn verifying_key_bytes(signing_key: &SigningKey) -> [u8; 32] {
+    signing_key.verifying_key().to_bytes()
 }
 
 /// Sign bytes using an Ed25519 signing key

@@ -7,6 +7,10 @@ edition = "2021"
 nilrt = { path = "../runtime/nilrt" }
 nilhal = { path = "../runtime/nilhal" }
 nilbus-client = { path = "../runtime/nilbus-client" }
+nillang = { path = "../runtime/nillang" }
+nilmsg = { path = "../runtime/nilmsg" }
+nilpkg = { path = "../pkg/nilpkg" }
+hex = "0.4"
 minifb = "0.27"
 fontdue = "0.9"
 rustybuzz = "0.14"
@@ -19,5 +23,6 @@ webview2-com = "0.34"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_System_Com",
+    "Win32_System_SystemInformation",
     "Win32_UI_WindowsAndMessaging",
 ] }

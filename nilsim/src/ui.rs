@@ -1,7 +1,7 @@
 // nilsim/src/ui.rs — OnuronOS design system for the phone shell.
 //
 // Source of truth: the reference screens in
-//   "অনুরণ ওএস — অ্যাপ UI ডিজাইন-png/"
+//   "docs/design/অনুরণ ওএস — অ্যাপ UI ডিজাইন-png/"
 // Those PNGs are 780x1592, i.e. exactly 2x the logical canvas used here
 // (390x796). Every metric below was measured from the PNGs and divided by two,
 // so layout code can read directly against the reference art.
@@ -85,8 +85,7 @@ pub struct T {
 
 pub fn t(pal: Palette) -> T {
     match pal {
-        Palette::Dark =>
-        T {
+        Palette::Dark => T {
             bg: 0x0B0F22,
             card: 0x151B33,
             tile: 0x1E2542,
@@ -106,24 +105,25 @@ pub fn t(pal: Palette) -> T {
         // True-black ground for OLED panels. Surfaces lift by hairline only;
         // the ivory/brass pair is unchanged so state contrast is identical to
         // the ink dark theme.
-        T {
-            bg: 0x000000,
-            card: 0x0F0F14,
-            tile: 0x16161D,
-            border: 0x24242E,
-            text: 0xF4EEE2,
-            med: 0xB6B2C4,
-            dim: 0x86839A,
-            accent: 0xD9A441,
-            on_accent: 0x191207,
-            icon: 0xE6DCC8,
-            track: 0x181820,
-            danger: 0xE0604A,
-            ok: 0x4FA97D,
-            warn: 0xD08A3E,
-        },
-        Palette::Light =>
-        T {
+        {
+            T {
+                bg: 0x000000,
+                card: 0x0F0F14,
+                tile: 0x16161D,
+                border: 0x24242E,
+                text: 0xF4EEE2,
+                med: 0xB6B2C4,
+                dim: 0x86839A,
+                accent: 0xD9A441,
+                on_accent: 0x191207,
+                icon: 0xE6DCC8,
+                track: 0x181820,
+                danger: 0xE0604A,
+                ok: 0x4FA97D,
+                warn: 0xD08A3E,
+            }
+        }
+        Palette::Light => T {
             bg: 0xF6F1E6,
             card: 0xFFFCF5,
             tile: 0xEFE7D7,
@@ -718,15 +718,7 @@ pub fn icon(p: &mut FramePainter, kind: &str, cx: f32, cy: f32, s: f32, color: u
         }
         // Signed transactional update: circular arrow.
         "update" => {
-            let arc_pts: Vec<(f32, f32)> = arc_points(
-                12.0,
-                12.0,
-                7.6,
-                7.6,
-                -1.15,
-                4.05,
-                26,
-            );
+            let arc_pts: Vec<(f32, f32)> = arc_points(12.0, 12.0, 7.6, 7.6, -1.15, 4.05, 26);
             let mapped: Vec<(f32, f32)> = arc_pts.iter().map(|(x, y)| (px(*x), py(*y))).collect();
             stroke(p, &mapped, w, color);
             path!(&[(17.2, 3.2), (17.2, 7.0), (13.4, 7.0)]);
@@ -806,7 +798,33 @@ pub fn icon(p: &mut FramePainter, kind: &str, cx: f32, cy: f32, s: f32, color: u
         }
         "chevron_r" => path!(&[(9.6, 4.8), (16.4, 12.0), (9.6, 19.2)]),
         "chevron_l" => path!(&[(14.4, 4.8), (7.6, 12.0), (14.4, 19.2)]),
+        "chevron_d" => path!(&[(4.8, 9.6), (12.0, 16.4), (19.2, 9.6)]),
         "check" => path!(&[(4.4, 12.8), (9.6, 18.0), (19.6, 6.4)]),
+        "keyboard" => {
+            path!(&[
+                (3.0, 6.4),
+                (21.0, 6.4),
+                (21.0, 17.6),
+                (3.0, 17.6),
+                (3.0, 6.4),
+            ]);
+            for kx in [6.4f32, 10.2, 14.0, 17.6] {
+                disc(p, px(kx), py(10.0), 1.0 * k, color);
+            }
+            path!(&[(7.6, 14.4), (16.4, 14.4)]);
+        }
+        "backspace" => {
+            path!(&[
+                (8.6, 5.6),
+                (20.4, 5.6),
+                (20.4, 18.4),
+                (8.6, 18.4),
+                (3.2, 12.0),
+                (8.6, 5.6),
+            ]);
+            path!(&[(11.4, 9.2), (16.8, 14.8)]);
+            path!(&[(16.8, 9.2), (11.4, 14.8)]);
+        }
         // Wi-Fi: three concentric fan arcs over a dot. Drawn with a thinner
         // stroke than the rest of the set so the arcs separate at tile size.
         "wifi" => {
@@ -873,8 +891,20 @@ pub fn icon(p: &mut FramePainter, kind: &str, cx: f32, cy: f32, s: f32, color: u
         // Torch: a flashlight with a head, ribbed body and three light rays.
         "torch" => {
             // head (trapezoid) and body (tapered shaft)
-            path!(&[(9.0, 7.0), (15.0, 7.0), (14.1, 10.8), (9.9, 10.8), (9.0, 7.0)]);
-            path!(&[(9.9, 10.8), (14.1, 10.8), (13.5, 20.6), (10.5, 20.6), (9.9, 10.8)]);
+            path!(&[
+                (9.0, 7.0),
+                (15.0, 7.0),
+                (14.1, 10.8),
+                (9.9, 10.8),
+                (9.0, 7.0)
+            ]);
+            path!(&[
+                (9.9, 10.8),
+                (14.1, 10.8),
+                (13.5, 20.6),
+                (10.5, 20.6),
+                (9.9, 10.8)
+            ]);
             // switch
             path!(&[(10.9, 14.6), (13.1, 14.6)]);
             // three rays
@@ -897,7 +927,8 @@ pub fn icon(p: &mut FramePainter, kind: &str, cx: f32, cy: f32, s: f32, color: u
             ]);
             path!(&[(4.8, 15.2), (19.2, 15.2)]);
             // clapper: small downward arc centred under the dome
-            let pts: Vec<(f32, f32)> = arc_points(12.0, 17.9, 1.6, 1.6, 0.15, std::f32::consts::PI - 0.15, 10);
+            let pts: Vec<(f32, f32)> =
+                arc_points(12.0, 17.9, 1.6, 1.6, 0.15, std::f32::consts::PI - 0.15, 10);
             let mapped: Vec<(f32, f32)> = pts.iter().map(|(x, y)| (px(*x), py(*y))).collect();
             stroke(p, &mapped, ww, color);
             // slash
@@ -1189,7 +1220,11 @@ fn fill_poly(p: &mut FramePainter, v: &[(f32, f32)], color: u32) {
         return;
     }
     let miny = v.iter().map(|q| q.1).fold(f32::INFINITY, f32::min).floor() as i16;
-    let maxy = v.iter().map(|q| q.1).fold(f32::NEG_INFINITY, f32::max).ceil() as i16;
+    let maxy = v
+        .iter()
+        .map(|q| q.1)
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil() as i16;
     for y in miny..=maxy {
         let yc = y as f32 + 0.5;
         let mut xs: Vec<f32> = Vec::new();
@@ -1216,62 +1251,116 @@ fn fill_poly(p: &mut FramePainter, v: &[(f32, f32)], color: u32) {
 
 pub fn status_bar(p: &mut FramePainter, state: &SimState) {
     let th = tp(p);
+    p.fill_rect(0, 0, SW as u16, 32, th.bg);
+    p.fill_rect(0, 31, SW as u16, 1, th.border);
+
     let (hh, mm) = crate::get_ist_time_parts();
     let clock = format!(
         "{}:{}",
         to_bengali_digits(&format!("{:02}", hh)),
         to_bengali_digits(&format!("{:02}", mm))
     );
-    text(p, 23, 9, 14.5, &clock, th.med, true);
+    text(p, 16, 8, 13.5, &clock, th.text, true);
 
-    // The status bar itself is the notification-panel handle, exactly as in the
-    // pre-1.7 shell (`toggle_island` covered this same region). Suppressed on the
+    // The status bar itself is the notification-panel handle. Suppressed on the
     // lock screen and first-boot flow so notifications cannot be reached without
     // unlocking.
     if !matches!(state.screen, Screen::Lockscreen | Screen::Oobe(_)) {
-        p.register_button(0, 2, 228, 30, "open_control");
+        p.register_button(0, 2, 200, 30, "open_control");
     }
 
-    // Right cluster: location, bluetooth, wifi, signal, battery.
-    let mut x = 236.0f32;
+    // Right cluster (right-to-left): battery, 4 signal bars, network generation
+    // tag (৫জি/৪জি/৩জি) cleanly LEFT of the bars, wifi, bluetooth, location pin.
+    let bat_x: i16 = SW - 36;
+    rr(p, bat_x, 10, 24, 12, 3, th.card);
+    rrb(p, bat_x, 10, 24, 12, 3, th.dim);
+    p.fill_rect(bat_x + 24, 13, 2, 6, th.dim);
+    let fill_w = ((state.battery_level as i16 * 18) / 100).clamp(2, 18) as u16;
+    let fill_color = if state.battery_level <= 20 {
+        th.danger
+    } else if state.battery_level <= 40 {
+        th.warn
+    } else {
+        th.ok
+    };
+    rr(p, bat_x + 3, 12, fill_w, 8, 1, fill_color);
+    if state.battery_charging {
+        let bx = bat_x + 10;
+        let by = 13;
+        p.fill_rect(bx + 1, by, 3, 2, th.accent);
+        p.fill_rect(bx - 1, by + 2, 5, 2, th.accent);
+        p.fill_rect(bx, by + 4, 3, 2, th.accent);
+    }
+    p.register_button(bat_x - 3, 4, 32, 24, "status_battery");
+
+    let cell_col = if state.cellular_enabled {
+        th.text
+    } else {
+        th.dim
+    };
+    let level = if state.cellular_enabled {
+        state.cellular_signal_level.min(4)
+    } else {
+        0
+    };
+    let sig_x: i16 = bat_x - 24;
+    for (i, h) in [4u16, 7, 10, 13].iter().enumerate() {
+        let bx = sig_x + (i as i16) * 4;
+        let by = 22 - *h as i16;
+        let col = if (i as u8) < level {
+            cell_col
+        } else {
+            th.border
+        };
+        rr(p, bx, by, 3, *h, 1, col);
+    }
+
+    let gen = match state.cellular_signal_level {
+        4 | 3 => "৫জি",
+        2 => "৪জি",
+        1 => "৩জি",
+        _ => "—",
+    };
+    let gw = text_w(p, 10.0, gen, true);
+    let gen_x = sig_x - 4 - gw;
+    text(p, gen_x, 10, 10.0, gen, cell_col, true);
+
+    let wifi_cx = (gen_x - 14) as f32;
+    icon(
+        p,
+        "wifi",
+        wifi_cx,
+        16.5,
+        15.0,
+        if state.wifi_enabled { th.text } else { th.dim },
+    );
+    p.register_button(wifi_cx as i16 - 10, 4, 20, 24, "status_wifi");
+
+    let bt_cx = wifi_cx - 21.0;
+    icon(
+        p,
+        "bluetooth",
+        bt_cx,
+        16.0,
+        13.5,
+        if state.bt_enabled { th.text } else { th.dim },
+    );
+    p.register_button(bt_cx as i16 - 9, 4, 18, 24, "status_bt");
+
+    let loc_cx = bt_cx - 20.0;
     icon(
         p,
         "pin",
-        x,
-        19.0,
-        15.0,
+        loc_cx,
+        16.0,
+        14.0,
         if state.location_enabled {
             th.text
         } else {
             th.dim
         },
     );
-    p.register_button((x - 9.0) as i16, 8, 18, 22, "status_location");
-    x += 24.0;
-    icon(
-        p,
-        "bluetooth",
-        x,
-        19.0,
-        14.0,
-        if state.bt_enabled { th.text } else { th.dim },
-    );
-    p.register_button((x - 9.0) as i16, 8, 18, 22, "status_bt");
-    x += 23.0;
-    icon(
-        p,
-        "wifi",
-        x,
-        19.5,
-        16.0,
-        if state.wifi_enabled { th.text } else { th.dim },
-    );
-    p.register_button((x - 10.0) as i16, 8, 20, 22, "status_wifi");
-    x += 21.0;
-    icon(p, "signal", x + 3.0, 19.0, 16.0, th.text);
-    x += 24.0;
-    icon(p, "battery", x + 8.0, 19.0, 17.0, th.text);
-    p.register_button((x - 2.0) as i16, 8, 34, 22, "status_battery");
+    p.register_button(loc_cx as i16 - 9, 4, 18, 24, "status_location");
 }
 
 /// Large screen title. `back` adds the circular back button used by sub-screens.
@@ -1597,7 +1686,15 @@ pub fn theme_selector(p: &mut FramePainter, y: i16, active: usize) {
         let is_active = i == active;
         rr(p, x, y, w as u16, h as u16, CARD_R, th.card);
         if is_active {
-            rrb(p, x - 1, y - 1, (w + 2) as u16, (h + 2) as u16, CARD_R + 1, th.accent);
+            rrb(
+                p,
+                x - 1,
+                y - 1,
+                (w + 2) as u16,
+                (h + 2) as u16,
+                CARD_R + 1,
+                th.accent,
+            );
         } else {
             rrb(p, x, y, w as u16, h as u16, CARD_R, th.border);
         }
@@ -1607,7 +1704,15 @@ pub fn theme_selector(p: &mut FramePainter, y: i16, active: usize) {
             // Auto: ink ground with a paper panel on the left — both palettes.
             rr(p, px_, py_, pv_w as u16, pv_h as u16, 7, 0x0B0F22);
             rrb(p, px_, py_, pv_w as u16, pv_h as u16, 7, 0x2A3152);
-            rr(p, px_ + 7, py_ + 10, (pv_w / 2 - 10) as u16, (pv_h - 20) as u16, 5, 0xF6F1E6);
+            rr(
+                p,
+                px_ + 7,
+                py_ + 10,
+                (pv_w / 2 - 10) as u16,
+                (pv_h - 20) as u16,
+                5,
+                0xF6F1E6,
+            );
             // left (paper): brass bar + ink lines
             rr(p, px_ + 12, py_ + 19, 14, 3, 1, 0x8A5B12);
             rr(p, px_ + 12, py_ + 26, 13, 2, 1, 0x4A4A5E);
@@ -1705,6 +1810,285 @@ pub fn gesture_bar(p: &mut FramePainter, state: &SimState) {
     rrb(p, cx - 4, cy, 12, 12, 3, th.med);
     rrb(p, cx + 1, cy + 4, 12, 12, 3, th.med);
     p.register_button(x + w as i16 - 52, y, 52, h, "gesture:recents");
+}
+
+// ─── HarmonyUX On-Screen Touch Keyboard ─────────────────────────────────────
+/// Sleek touch keyboard with top IME / কার-চিহ্ন / phonetic candidate strip
+/// (`y=484..732`), rendered ONLY when `state.show_touch_kbd` is `true`.
+/// Key buttons are registered before the `"noop"` background guard so key hits
+/// always take priority over underlying controls or inter-key gaps.
+pub fn render_touch_keyboard(p: &mut FramePainter, state: &SimState) {
+    if !state.show_touch_kbd {
+        return;
+    }
+    let th = tp(p);
+    let panel_x = 4i16;
+    let panel_y = 484i16;
+    let panel_w = (SW - 8) as u16;
+    let panel_h = 248u16;
+
+    rr(p, panel_x, panel_y, panel_w, panel_h, 18, th.card);
+    rrb(p, panel_x, panel_y, panel_w, panel_h, 18, th.border);
+
+    let bn_direct = state.sim_ime_lang == 1 && !state.kbd_symbols && state.kbd_bn_page < 2;
+
+    // Top strip (y = 490..522): live phonetic candidate pill, or 10 Bengali
+    // কার/স্বরচিহ্ন pills, or current mode label.
+    if let Some((raw, conv)) = state.ime_live_preview() {
+        let pill_label = format!("{} → {}", raw, conv);
+        let pw = (text_w(p, 13.0, &pill_label, true) + 28).clamp(96, 250) as u16;
+        rr(p, 12, 491, pw, 30, 15, th.accent);
+        text_center(
+            p,
+            12 + pw as i16 / 2,
+            498,
+            13.0,
+            &pill_label,
+            th.on_accent,
+            true,
+        );
+        p.register_button(12, 491, pw, 30, "kbd:commit");
+        if pw <= 220 {
+            text_right(p, SW - 14, 499, 10.5, "ট্যাপ করে বসান", th.dim, false);
+        }
+    } else if bn_direct {
+        let kars: [&str; 10] = ["া", "ি", "ী", "ু", "ূ", "ে", "ো", "্", "ং", "ঁ"];
+        let kw = 33u16;
+        let gap = 4i16;
+        for (i, ch) in kars.iter().enumerate() {
+            let x = 12 + (i as i16) * (kw as i16 + gap);
+            rr(p, x, 490, kw, 32, 8, th.tile);
+            rrb(p, x, 490, kw, 32, 8, th.border);
+            text_center(p, x + kw as i16 / 2, 497, 15.0, ch, th.accent, true);
+            let id = format!("kbd:ch:{}", ch);
+            p.register_button(x, 490, kw, 32, &id);
+        }
+    } else {
+        let hint = if state.kbd_symbols {
+            "সংখ্যা ও চিহ্ন"
+        } else if state.sim_ime_lang == 1 && state.kbd_bn_page == 2 {
+            "বাংলা ফোনেটিক (অভ্র ধারা) — ইংরেজিতে লিখুন"
+        } else if state.sim_ime_lang == 2 {
+            "হিন্দি ফোনেটিক — ইংরেজিতে লিখুন"
+        } else {
+            "English QWERTY"
+        };
+        text(p, 14, 498, 11.0, hint, th.dim, false);
+    }
+
+    let row_h = 42u16;
+    let row0_y = 536i16;
+    let row1_y = 584i16;
+    let row2_y = 632i16;
+    let row3_y = 680i16;
+
+    let draw_char_key = |p: &mut FramePainter, x: i16, y: i16, kw: u16, ch: &str| {
+        rr(p, x, y, kw, row_h, 10, th.tile);
+        rrb(p, x, y, kw, row_h, 10, th.border);
+        text_center(p, x + kw as i16 / 2, y + 12, 15.0, ch, th.text, true);
+        let id = format!("kbd:ch:{}", ch);
+        p.register_button(x, y, kw, row_h, &id);
+    };
+
+    // Row 0 (10 keys)
+    let row0: [&str; 10] = if state.kbd_symbols {
+        ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]
+    } else if bn_direct {
+        if state.kbd_bn_page == 0 {
+            ["অ", "আ", "ই", "উ", "এ", "ও", "ক", "খ", "গ", "ঘ"]
+        } else {
+            ["ঈ", "ঊ", "ঋ", "ঐ", "ঔ", "ঙ", "ছ", "ঝ", "ঞ", "ঠ"]
+        }
+    } else {
+        ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"]
+    };
+    let kw0 = 33u16;
+    let gap0 = 4i16;
+    let x0_r0 = 12i16;
+    for (i, ch) in row0.iter().enumerate() {
+        let x = x0_r0 + (i as i16) * (kw0 as i16 + gap0);
+        draw_char_key(p, x, row0_y, kw0, ch);
+    }
+
+    // Row 1 (9 keys)
+    let row1: [&str; 9] = if state.kbd_symbols {
+        ["@", "#", "/", "_", "-", "+", "(", ")", "="]
+    } else if bn_direct {
+        if state.kbd_bn_page == 0 {
+            ["চ", "জ", "ট", "ড", "ত", "থ", "দ", "ধ", "ন"]
+        } else {
+            ["ঢ", "ণ", "য", "শ", "ষ", "স", "হ", "ড়", "ঢ়"]
+        }
+    } else {
+        ["a", "s", "d", "f", "g", "h", "j", "k", "l"]
+    };
+    let kw1 = 35u16;
+    let gap1 = 4i16;
+    let x0_r1 = 21i16;
+    for (i, ch) in row1.iter().enumerate() {
+        let x = x0_r1 + (i as i16) * (kw1 as i16 + gap1);
+        draw_char_key(p, x, row1_y, kw1, ch);
+    }
+
+    // Row 2 (7 keys + Backspace)
+    let row2: [&str; 7] = if state.kbd_symbols {
+        [".", ",", ":", "?", "!", "'", "*"]
+    } else if bn_direct {
+        if state.kbd_bn_page == 0 {
+            ["প", "ফ", "ব", "ভ", "ম", "র", "ল"]
+        } else {
+            ["য়", "ং", "ঃ", "ঁ", "ৎ", "ৃ", "ৈ"]
+        }
+    } else {
+        ["z", "x", "c", "v", "b", "n", "m"]
+    };
+    let kw2 = 35u16;
+    let gap2 = 4i16;
+    let x0_r2 = 46i16;
+    for (i, ch) in row2.iter().enumerate() {
+        let x = x0_r2 + (i as i16) * (kw2 as i16 + gap2);
+        draw_char_key(p, x, row2_y, kw2, ch);
+    }
+    let bksp_x = 321i16;
+    let bksp_w = 57u16;
+    rr(p, bksp_x, row2_y, bksp_w, row_h, 10, th.tile);
+    rrb(p, bksp_x, row2_y, bksp_w, row_h, 10, th.border);
+    icon(
+        p,
+        "backspace",
+        (bksp_x + bksp_w as i16 / 2) as f32,
+        (row2_y + row_h as i16 / 2) as f32,
+        18.0,
+        th.text,
+    );
+    p.register_button(bksp_x, row2_y, bksp_w, row_h, "kbd:bksp");
+
+    // Row 3: symbols, optional Bengali page/mode switch, IME cycle, Space, Enter, Hide
+    let ime_active = state.sim_ime_lang > 0;
+    let sym_fill = if state.kbd_symbols {
+        th.accent
+    } else {
+        th.tile
+    };
+    let sym_fg = if state.kbd_symbols {
+        th.on_accent
+    } else {
+        th.text
+    };
+    let ime_fill = if ime_active { th.accent } else { th.tile };
+    let ime_fg = if ime_active { th.on_accent } else { th.text };
+
+    let (sym_x, sym_w, ime_x, ime_w, sp_x, sp_w, ent_x, ent_w, hide_x, hide_w) =
+        if state.sim_ime_lang == 1 {
+            (10i16, 44u16, 106i16, 52u16, 162i16, 114u16, 280i16, 54u16, 338i16, 42u16)
+        } else {
+            (11i16, 52u16, 69i16, 54u16, 129i16, 136u16, 271i16, 60u16, 337i16, 42u16)
+        };
+
+    let sym_label = if state.sim_ime_lang == 1 {
+        if state.kbd_symbols { "বর্ণ" } else { "১২৩" }
+    } else if state.kbd_symbols {
+        "ABC"
+    } else {
+        "123"
+    };
+    rr(p, sym_x, row3_y, sym_w, row_h, 10, sym_fill);
+    if !state.kbd_symbols {
+        rrb(p, sym_x, row3_y, sym_w, row_h, 10, th.border);
+    }
+    text_center(
+        p,
+        sym_x + sym_w as i16 / 2,
+        row3_y + 13,
+        12.5,
+        sym_label,
+        sym_fg,
+        true,
+    );
+    p.register_button(sym_x, row3_y, sym_w, row_h, "kbd:sym");
+
+    if state.sim_ime_lang == 1 {
+        let pg_x = 58i16;
+        let pg_w = 44u16;
+        let pg_phonetic = state.kbd_bn_page == 2;
+        let pg_fill = if pg_phonetic { th.accent } else { th.tile };
+        let pg_fg = if pg_phonetic { th.on_accent } else { th.text };
+        let pg_label = match state.kbd_bn_page {
+            0 => "২/২",
+            1 => "abc",
+            _ => "১/২",
+        };
+        rr(p, pg_x, row3_y, pg_w, row_h, 10, pg_fill);
+        if !pg_phonetic {
+            rrb(p, pg_x, row3_y, pg_w, row_h, 10, th.border);
+        }
+        text_center(
+            p,
+            pg_x + pg_w as i16 / 2,
+            row3_y + 13,
+            12.0,
+            pg_label,
+            pg_fg,
+            true,
+        );
+        p.register_button(pg_x, row3_y, pg_w, row_h, "kbd:bnpage");
+    }
+
+    rr(p, ime_x, row3_y, ime_w, row_h, 10, ime_fill);
+    if !ime_active {
+        rrb(p, ime_x, row3_y, ime_w, row_h, 10, th.border);
+    }
+    text_center(
+        p,
+        ime_x + ime_w as i16 / 2,
+        row3_y + 13,
+        12.0,
+        state.ime_lang_label(),
+        ime_fg,
+        true,
+    );
+    p.register_button(ime_x, row3_y, ime_w, row_h, "ime:cycle");
+
+    rr(p, sp_x, row3_y, sp_w, row_h, 10, th.tile);
+    rrb(p, sp_x, row3_y, sp_w, row_h, 10, th.border);
+    let sp_label = if ime_active { "ফাঁকা" } else { "Space" };
+    text_center(
+        p,
+        sp_x + sp_w as i16 / 2,
+        row3_y + 13,
+        12.5,
+        sp_label,
+        th.med,
+        false,
+    );
+    p.register_button(sp_x, row3_y, sp_w, row_h, "kbd:space");
+
+    rr(p, ent_x, row3_y, ent_w, row_h, 10, th.accent);
+    text_center(
+        p,
+        ent_x + ent_w as i16 / 2,
+        row3_y + 13,
+        12.5,
+        "যান",
+        th.on_accent,
+        true,
+    );
+    p.register_button(ent_x, row3_y, ent_w, row_h, "kbd:enter");
+
+    rr(p, hide_x, row3_y, hide_w, row_h, 10, th.tile);
+    rrb(p, hide_x, row3_y, hide_w, row_h, 10, th.border);
+    icon(
+        p,
+        "chevron_d",
+        (hide_x + hide_w as i16 / 2) as f32,
+        (row3_y + row_h as i16 / 2) as f32,
+        16.0,
+        th.text,
+    );
+    p.register_button(hide_x, row3_y, hide_w, row_h, "kbd:hide");
+
+    // Register panel background AFTER keys so inter-key taps stay absorbed.
+    p.register_button(0, panel_y, SW as u16, panel_h, "noop");
 }
 
 // ─── HarmonyOS-style Particle Dispersion ────────────────────────────────────

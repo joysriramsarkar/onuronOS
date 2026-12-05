@@ -29,7 +29,62 @@ pub const MSG_STOP_CONTAINER: u16 = 0x0B02;
 pub const MSG_CONTAINER_STATUS: u16 = 0x0B03;
 pub const MSG_START_ACTIVITY: u16 = 0x0B04;
 
+/// Diagnostic entry point used by `build/android/container-launch-test.py`:
+/// launch one container against an explicit base directory, wait for its init
+/// to exit, print what was observed, and quit. This is not part of the daemon
+/// path and never touches the IPC socket.
+fn launch_once(args: &[String]) -> i32 {
+    let Some(base) = args
+        .iter()
+        .position(|arg| arg == "--launch-once")
+        .and_then(|index| args.get(index + 1))
+    else {
+        eprintln!("[nilandroidd] --launch-once needs a base directory");
+        return 2;
+    };
+    let base = std::path::PathBuf::from(base);
+    let layout = ContainerLayout {
+        rootfs: base.join("rootfs"),
+        data_dir: base.join("data"),
+        system_dir: base.join("system"),
+        vendor_dir: base.join("vendor"),
+        runtime_dir: base.join("run"),
+        state_file: base.join("state.json"),
+    };
+    let mut manager = ContainerManager::new(layout, ContainerProfile::default());
+
+    match manager.start() {
+        Ok(pid) => println!("LAUNCH: started={pid}"),
+        Err(reason) => {
+            println!("LAUNCH: start_failed={reason}");
+            return 1;
+        }
+    }
+
+    // Give the stub init time to run and exit, then reap it. `refresh` is the
+    // same code the daemon's reaper thread uses, so the state cannot drift.
+    for _ in 0..300 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        manager.refresh();
+        if !manager.state().is_running() {
+            break;
+        }
+    }
+    println!(
+        "LAUNCH: state={} detail={}",
+        manager.state().label(),
+        manager.state().detail()
+    );
+    println!("LAUNCH: status_line={}", manager.status_line());
+    0
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--launch-once") {
+        std::process::exit(launch_once(&args));
+    }
+
     println!("\x1b[1;36m[nilandroidd]\x1b[0m Android Container Bridge & LifeCycle Manager Initializing...");
 
     let profile = ContainerProfile::default();

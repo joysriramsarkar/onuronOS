@@ -24,21 +24,111 @@ application definitions.
 - ✅ **Import Statements** — Parses `import` declarations
 - ✅ **State Management** — Get/set state variables with reactive updates
 - ✅ **Scene Rendering** — Renders UI trees to XML strings
-- ✅ **Event Dispatch** — Dispatches events to state setters
+- ✅ **Event Handlers** — `on <event> { ... }` blocks; the old hardcoded
+  `btn_launch` / `btn` / `set_*` patterns are gone
+- ✅ **Expressions** — integers, strings, booleans, state variables, `+ - * / %`,
+  `== != < <= > >=`, `&& || !`, parentheses, and `len/int/str/upper/lower/now`
+- ✅ **Control Flow** — `if` / `else` and `while` (bounded by the statement budget)
+- ✅ **User Functions** — `func name(a, b) { ... }` with parameters, local
+  parameters and `return <expr>`
+- ✅ **Native capability declarations** — Parses `@Native`, carries them in the
+  bytecode, and calls them only when the host both registered a binding and
+  granted the required capability (ADR-0014)
+- ✅ **Honest dispatch errors** — a handler that starts and fails (unknown
+  variable, divide by zero, denied capability, statement budget) returns
+  `false` and explains itself in `NilVM::last_error`
+
+## Native host operations (`@Native`)
+
+NilLang has **no ambient I/O**. An app declares what it needs from the host and
+the host decides whether it exists and is allowed:
+
+```nil
+app NilSend {
+    @State room: string = "!room:matrix.org"
+    @State text: string = "hello"
+    @State status: string = "ready"
+
+    @Native send = "matrix.send" (room, text) -> status
+}
+```
+
+- `send` — local name used when invoking.
+- `"matrix.send"` — host operation name; also the key the host registers a
+  binding under, and the name mapped to a capability (`network`).
+- `(room, text)` — **state variable names**, passed by value in order.
+- `-> status` — optional state variable that receives the result or the failure
+  reason (`CapabilityDenied`, `NoNativeBinding`, `DestinationDenied`, …).
+
+Host side:
+
+```rust
+let mut vm = nillang::load_package(&bytecode)?;
+vm.grant_capability("network");
+let mut registry = nillang::NativeRegistry::new();
+registry.register("matrix.send", |args| { /* … */ Ok("event:$1".into()) });
+vm.natives = registry;
+vm.invoke_native("send")?;
+```
+
+Without a granted capability → `CapabilityDenied`. Without a registered binding
+→ `NoNativeBinding` (never a fabricated success).
+
+## Event handlers
+
+```nil
+app Counter {
+    @State count: string = "0"
+    @State label: string = ""
+
+    on btn_increment {
+        count = int(count) + 1
+        if int(count) >= 10 {
+            label = "many"
+        } else {
+            label = "few"
+        }
+    }
+}
+```
+
+The handler name is the control id the UI dispatches (`Button("Increment")`
+without an explicit `id` becomes `btn_increment`). A statement is one of:
+
+- `state = <expr>`
+- `native <declared-name>` (runs a `@Native` operation)
+- `if <expr> { … } else { … }`
+- `while <expr> { … }` (bounded by `MAX_HANDLER_STEPS`, 16384)
+- `return <expr>` (only meaningful inside a function)
+
+Functions live beside handlers:
+
+```nil
+func add(a, b) {
+    return int(a) + int(b)
+}
+
+on btn_sum {
+    total = add(total, "5")
+}
+```
+
+Parameters are local to the call; assigning another name writes app state.
+Calls nest at most `MAX_CALL_DEPTH` (32) deep — a runaway recursion is a
+reported error, not a stack overflow. There is no `break`/`continue` yet.
 
 ## What's Stubbed
 
-- ❌ **Event Dispatch** — Hardcoded patterns for `btn_launch`, `btn`, and `set_*` events
-- ❌ **Scene Rendering** — XML string output only; no real rendering pipeline
-- ❌ **Multi-App Support** — Only the first app in a package is executed
-- ❌ **Expression Evaluation** — No arithmetic, string, or boolean expression evaluation
-- ❌ **Control Flow** — No `if`, `while`, `for`, or `match` execution
-- ❌ **Function Calls** — No user-defined function execution
-- ❌ **Error Handling** — No `Result`, `Option`, or error propagation
-- ❌ **Standard Library** — No built-in functions
-- ❌ **Traits** — No trait parsing or implementation
-- ❌ **Enums** — No enum parsing or pattern matching
-- ❌ **Modules** — No module resolution or linking
+- ❌ **Rendering Pipeline** — the VM produces an XML string / Alap component
+  graph; real painting lives in `nilui` and the shell
+- ❌ **Multi-App Support** — only the first app in a package is executed
+- ❌ **Native Calls In Expressions** — `@Native` runs as a statement; it cannot
+  appear inside an expression or condition
+- ❌ **Error Handling** — no `Result`/`Option` values or propagation; a failed
+  statement aborts the handler and lands in `last_error`
+- ❌ **Traits / Enums / Modules** — not parsed
+- ❌ **`break` / `continue` / local `let`** — only function parameters are local;
+  every other assignment targets a state variable
 
 ## Architecture
 

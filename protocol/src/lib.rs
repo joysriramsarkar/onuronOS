@@ -119,6 +119,15 @@ pub enum MessageType {
     KeyStatusInfo = 0x0602,
     KeyUnlock = 0x0603,
 
+    // Biometric & Passkey Authentication Service (0x0610 - 0x061F)
+    AuthGetStatus = 0x0610,
+    AuthStatusInfo = 0x0611,
+    AuthPasskeyRegister = 0x0612,
+    AuthPasskeyList = 0x0613,
+    AuthPasskeySign = 0x0614,
+    AuthPasskeyVerify = 0x0615,
+    AuthPasskeyResult = 0x0616,
+
     // Audio Service (0x0700 - 0x07FF)
     AudioGetStatus = 0x0701,
     AudioStatusInfo = 0x0702,
@@ -192,6 +201,13 @@ impl From<u16> for MessageType {
             0x0601 => MessageType::KeyGetStatus,
             0x0602 => MessageType::KeyStatusInfo,
             0x0603 => MessageType::KeyUnlock,
+            0x0610 => MessageType::AuthGetStatus,
+            0x0611 => MessageType::AuthStatusInfo,
+            0x0612 => MessageType::AuthPasskeyRegister,
+            0x0613 => MessageType::AuthPasskeyList,
+            0x0614 => MessageType::AuthPasskeySign,
+            0x0615 => MessageType::AuthPasskeyVerify,
+            0x0616 => MessageType::AuthPasskeyResult,
             0x0701 => MessageType::AudioGetStatus,
             0x0702 => MessageType::AudioStatusInfo,
             0x0703 => MessageType::AudioSetVolume,
@@ -256,6 +272,13 @@ impl From<MessageType> for u16 {
             MessageType::KeyGetStatus => 0x0601,
             MessageType::KeyStatusInfo => 0x0602,
             MessageType::KeyUnlock => 0x0603,
+            MessageType::AuthGetStatus => 0x0610,
+            MessageType::AuthStatusInfo => 0x0611,
+            MessageType::AuthPasskeyRegister => 0x0612,
+            MessageType::AuthPasskeyList => 0x0613,
+            MessageType::AuthPasskeySign => 0x0614,
+            MessageType::AuthPasskeyVerify => 0x0615,
+            MessageType::AuthPasskeyResult => 0x0616,
             MessageType::AudioGetStatus => 0x0701,
             MessageType::AudioStatusInfo => 0x0702,
             MessageType::AudioSetVolume => 0x0703,
@@ -772,6 +795,89 @@ impl NetworkStatePayload {
     }
 }
 
+// ─── Biometric & Passkey Authentication payloads (0x0610) ──────────────────
+
+/// Authentication daemon status as reported by `authd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthStatusPayload {
+    pub hardware_detected: bool,
+    pub enrolled_fingerprints: u32,
+    pub enrolled_passkeys: u32,
+    pub locked_out: bool,
+    /// True when no hardware biometric sensor is attached or authd is unreachable.
+    pub is_simulated: bool,
+}
+
+impl Default for AuthStatusPayload {
+    fn default() -> Self {
+        Self {
+            hardware_detected: false,
+            enrolled_fingerprints: 0,
+            enrolled_passkeys: 0,
+            locked_out: false,
+            is_simulated: true,
+        }
+    }
+}
+
+impl AuthStatusPayload {
+    /// A placeholder auth status with no live daemon/hardware behind it.
+    pub fn simulated() -> Self {
+        Self::default()
+    }
+}
+
+/// Request payload for `AuthPasskeyRegister` (`0x0612`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthPasskeyRegisterPayload {
+    pub rp_id: String,
+    pub user_handle: String,
+}
+
+/// Request payload for `AuthPasskeySign` (`0x0614`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthPasskeySignPayload {
+    pub rp_id: String,
+    pub challenge: Vec<u8>,
+}
+
+/// Passkey credential summary shared between `authd` and `nilauth`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthPasskeySummaryPayload {
+    pub credential_id: String,
+    pub rp_id: String,
+    pub user_handle: String,
+    pub public_key_hex: String,
+    pub sign_count: u32,
+}
+
+/// Passkey assertion payload for `AuthPasskeyVerify` (`0x0615`) and `AuthPasskeyResult` (`0x0616`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthPasskeyAssertionPayload {
+    pub credential_id: String,
+    pub rp_id: String,
+    pub authenticator_data: Vec<u8>,
+    pub client_data_hash: [u8; 32],
+    pub signature_hex: String,
+    pub sign_count: u32,
+}
+
+/// Unified response payload for passkey operations (`AuthPasskeyResult`, `0x0616`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthPasskeyResultPayload {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<AuthPasskeySummaryPayload>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub summaries: Vec<AuthPasskeySummaryPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assertion: Option<AuthPasskeyAssertionPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Query service status over a connected synchronous stream using canonical framed IPC.
 pub fn query_service_status<S: Read + Write>(
     stream: &mut S,
@@ -1089,5 +1195,76 @@ mod tests {
         assert_eq!(ConnectionType::Ethernet.label(), "Eth");
         assert_eq!(ConnectionType::None.label(), "Offline");
         assert_eq!(ConnectionType::Loopback.label(), "Loopback");
+    }
+
+    #[test]
+    fn auth_message_types_round_trip() {
+        let cases = [
+            (0x0610u16, MessageType::AuthGetStatus),
+            (0x0611u16, MessageType::AuthStatusInfo),
+            (0x0612u16, MessageType::AuthPasskeyRegister),
+            (0x0613u16, MessageType::AuthPasskeyList),
+            (0x0614u16, MessageType::AuthPasskeySign),
+            (0x0615u16, MessageType::AuthPasskeyVerify),
+            (0x0616u16, MessageType::AuthPasskeyResult),
+        ];
+        for (code, variant) in cases {
+            assert_eq!(MessageType::from(code), variant);
+            assert_eq!(u16::from(variant), code);
+        }
+        assert_eq!(MessageType::from(0x0617), MessageType::Custom(0x0617));
+    }
+
+    #[test]
+    fn auth_status_and_passkey_payloads_round_trip_over_frame() {
+        let sim = AuthStatusPayload::simulated();
+        assert!(sim.is_simulated);
+        assert!(!sim.hardware_detected);
+
+        let status = AuthStatusPayload {
+            hardware_detected: false,
+            enrolled_fingerprints: 2,
+            enrolled_passkeys: 1,
+            locked_out: false,
+            is_simulated: true,
+        };
+        let frame = Frame::with_json(MessageType::AuthStatusInfo, 11, &status).unwrap();
+        let mut bytes = Vec::new();
+        frame.write_to(&mut bytes).unwrap();
+        let decoded = Frame::read_from(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(decoded.parse_json::<AuthStatusPayload>().unwrap(), status);
+
+        let summary = AuthPasskeySummaryPayload {
+            credential_id: "abcd".into(),
+            rp_id: "upi.npci.org.in".into(),
+            user_handle: "joy@onuron".into(),
+            public_key_hex: "0011".into(),
+            sign_count: 1,
+        };
+        let result = AuthPasskeyResultPayload {
+            ok: true,
+            summary: Some(summary.clone()),
+            summaries: vec![summary],
+            assertion: Some(AuthPasskeyAssertionPayload {
+                credential_id: "abcd".into(),
+                rp_id: "upi.npci.org.in".into(),
+                authenticator_data: vec![1, 2, 3],
+                client_data_hash: [7u8; 32],
+                signature_hex: "deadbeef".into(),
+                sign_count: 1,
+            }),
+            verified: Some(true),
+            error: None,
+        };
+        let res_frame = Frame::with_json(MessageType::AuthPasskeyResult, 12, &result).unwrap();
+        let mut res_bytes = Vec::new();
+        res_frame.write_to(&mut res_bytes).unwrap();
+        let res_decoded = Frame::read_from(&mut Cursor::new(res_bytes)).unwrap();
+        assert_eq!(
+            res_decoded
+                .parse_json::<AuthPasskeyResultPayload>()
+                .unwrap(),
+            result
+        );
     }
 }
