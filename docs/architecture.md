@@ -61,7 +61,7 @@ The Onuron OS codebase is organized as a unified Cargo workspace:
 - `services/powerd`: Linux `/sys/class/power_supply` reader, wakelock tracker, and power governor.
 - `services/netd`: Network interface monitor, link state, and DNS configuration.
 - `services/nild`: System coordinator daemon.
-- `services/nilkeyd`: Hardware-backed fscrypt v2 encryption key lifecycle daemon.
+- `services/nilkeyd`: PIN-derived fscrypt v2 key lifecycle daemon (file-backed device secret; no TEE), applies policy at unlock.
 - `softbus`: Distributed device discovery daemon (mDNS + QUIC TLS 1.3).
 - `shell`: Display server and mobile UI compositor (`nilshell`).
 - `runtime/nilrt`: Process isolation sandbox with Linux namespaces, seccomp BPF filters, and permission broker.

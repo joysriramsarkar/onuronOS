@@ -2,8 +2,11 @@
 //
 // Key hierarchy
 // -------------
-//   device secret : 32 random bytes stored at a path outside /data, created with
-//                   mode 0o400 when no TPM is available.
+//   device secret : 32 random bytes stored next to the wrapped record at
+//                   /data/nilos/device.secret (mode 0o400) when no TPM is
+//                   available. It survives a reboot, but it is on the same disk
+//                   as the record, so it is not a second factor against disk
+//                   theft — the PIN is.
 //   KEK           : PBKDF2-SHA256(PIN, salt, iterations) mixed with the device
 //                   secret via SHA-256 domain separation.
 //   master key    : 32 random bytes, generated once and stored only *wrapped*
@@ -26,7 +29,33 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub mod fscrypt;
-pub use fscrypt::{apply_fscrypt_policy, FscryptResult};
+pub use fscrypt::{apply_fscrypt_policy, decide_policy, FscryptResult, PolicyAction};
+
+/// Directories whose *new* files are encrypted when the user unlocks.
+///
+/// Deliberately excluded: `/data/system`, `/data/nilos` and `/data/config`
+/// (boot/unlock metadata that must be readable before the PIN exists) and
+/// `/data/app` (installed code, not user data).
+pub const FSCRYPT_TARGET_DIRS: &[&str] = &[
+    "/data/user",
+    "/data/data",
+    "/data/notes",
+    "/data/sms",
+    "/data/contacts",
+    "/data/calls",
+    "/data/media",
+    "/data/dcim",
+    "/data/music",
+    "/data/vpn",
+];
+
+/// The default unlock-time encryption targets.
+pub fn default_fscrypt_dirs() -> Vec<std::path::PathBuf> {
+    FSCRYPT_TARGET_DIRS
+        .iter()
+        .map(std::path::PathBuf::from)
+        .collect()
+}
 
 /// Master/KEK length in bytes.
 pub const KEY_LEN: usize = 32;
@@ -199,7 +228,11 @@ impl From<std::io::Error> for InitError {
 pub fn default_device_secret_path() -> PathBuf {
     #[cfg(unix)]
     {
-        PathBuf::from("/metadata/onuron/device.secret")
+        // Must survive a reboot next to the wrapped record. `/metadata` is a
+        // tmpfs in the current image: a secret created there could not unwrap
+        // the persistent record on the next boot. This is a plain 0400 file
+        // (not a TEE); the PIN is still the credential that gates unwrapping.
+        PathBuf::from("/data/nilos/device.secret")
     }
     #[cfg(not(unix))]
     {
@@ -940,5 +973,33 @@ mod tests {
         let svc_info: nilprotocol::ServiceStatusPayload = svc_resp.parse_json().unwrap();
         assert_eq!(svc_info.service_name, "nilkeyd");
         assert!(svc_info.is_ready);
+    }
+
+    #[test]
+    fn default_device_secret_is_on_persistent_data() {
+        let path = default_device_secret_path();
+        if cfg!(unix) {
+            assert_eq!(path, PathBuf::from("/data/nilos/device.secret"));
+            assert!(
+                path.starts_with("/data"),
+                "the device secret must survive a reboot; /metadata is tmpfs"
+            );
+        }
+    }
+
+    #[test]
+    fn default_fscrypt_targets_are_user_data_not_boot_metadata() {
+        let dirs = default_fscrypt_dirs();
+        let has = |p: &str| dirs.iter().any(|d| d == Path::new(p));
+        assert!(has("/data/user"), "per-user home must be a target");
+        assert!(has("/data/data"), "app-private data must be a target");
+        assert!(has("/data/notes"));
+        assert!(
+            !has("/data/system"),
+            "boot counter/policy must stay readable"
+        );
+        assert!(!has("/data/nilos"), "PIN/key record cannot require the PIN");
+        assert!(!has("/data/config"));
+        assert!(!has("/data/app"), "installed code is not user data");
     }
 }

@@ -85,6 +85,10 @@ pub struct LaunchSpec {
     pub permissions: Vec<String>,
     /// Enable sandbox permission enforcement (read-only root, masked devices).
     pub strict_permissions: bool,
+    /// Optional `RLIMIT_AS` applied to the app in the forked child on Linux;
+    /// the launcher process is not limited. Ignored by the non-Linux
+    /// passthrough.
+    pub memory_limit_bytes: Option<u64>,
 }
 
 /// Launch a command through the sandbox with the given spec.
@@ -99,6 +103,7 @@ pub fn launch(spec: &LaunchSpec, cmd: &str, args: &[String]) -> std::io::Result<
         strict_permissions: spec.strict_permissions,
         hide_sysfs: true,
         selinux_context: None,
+        memory_limit_bytes: spec.memory_limit_bytes,
     };
     spawn_sandboxed(&config, cmd, args)
 }
@@ -294,6 +299,7 @@ mod tests {
             gid: 1000,
             permissions: vec![],
             strict_permissions: false,
+            memory_limit_bytes: None,
         };
         let err = launch_installed(&root, &spec, &[]).unwrap_err();
         assert!(err.contains("no installed executable"), "{err}");

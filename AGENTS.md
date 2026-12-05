@@ -497,6 +497,115 @@ A stopped process can appear in `ps` as state `Z` (zombie) when the container's
 PID 1 does not reap it. Check `/proc/<pid>/stat` state, not `ps` presence, before
 concluding that a process ignored its signal.
 
+### Sandbox: attack it, do not just read it
+
+`runtime/nilrt/src/bin/nilrt-sandbox-attack.rs` + `build/sandbox-attack-test.py`
+(C2, ADR-0018) run five cases from *inside* a real sandbox as root: host PIDs
+hidden, `/sys` empty, private `/tmp` and `/dev/shm`, old root unreachable at
+`/.nilrt-old-root`, uid/gid drop, seccomp filter mode, read-only root, masked
+device, network denial (plus a granted-network positive control), and a
+non-root strict launch that must fail closed. The harness exits 77 when not
+root, so CI runs it under `sudo`; never treat a SKIP as a pass.
+
+It found four bugs that reading the code missed. Three were fail-open; the
+seccomp omission was a false denial that killed strict apps:
+
+- **The old root was never detached.** `pivot_root` was followed by
+  `umount2(<pre-pivot path>)`, which no longer names the mount, and the error
+  was ignored. Any rootfs launch left the host root at `/.nilrt-old-root`.
+  Unmount at the *in-root* path after `chdir("/")`, and abort if it fails.
+- **`/dev/shm` was the host's** in a no-rootfs sandbox: a covert channel and
+  host residue. It is now a private non-executable tmpfs.
+- **The x86_64 seccomp allowlist blocked `arch_prctl(ARCH_SET_FS)`**, so every
+  dynamically linked strict app died at startup with
+  `Fatal glibc error: Cannot allocate TLS block` before `main`. `sigaltstack`
+  was missing too. Adding a syscall to the allowlist is a security decision:
+  audit it, never switch the filter to permissive.
+- Failed `/sys`/device masks and a failed `PR_SET_NO_NEW_PRIVS` used to log and
+  continue. Under `strict_permissions` they now abort the launch.
+
+`spawn_sandboxed` discards the child status; use `spawn_sandboxed_status` when
+a test needs it. The documented `CI=true` / `NILRT_ALLOW_INSECURE_DEV=1` dev
+fallback is unchanged — without either, an unprivileged strict launch must
+refuse rather than run unconfined.
+
+### Soak: sample the guest, not the host
+
+`build/qemu-soak.py` measures the guest, not QEMU's host RSS. It boots the normal
+initramfs with `onuron.soak_secs=<n>`; nilinit then starts
+`/usr/bin/nilsoak`, which sums `VmRSS` and open descriptors over every `/proc`
+process and prints `SOAK t=… rss_kb=… fds=… procs=…` every interval, then powers
+the guest off with `RB_POWER_OFF`. The harness requires `SOAK DONE` and fails on
+unbounded growth.
+
+- `nilsoak` is in `mkinitramfs.SERVICE_BINS`; a new test-only binary that PID 1
+  execs must be added there or it is absent from the image (the harness then
+  fails with either "no 'SOAK DONE'" or "only N samples").
+- CI runs a 45 s smoke on every push/PR to `main` (this repo's CI triggers on
+  `main`; a `test` branch only runs it after merge). `.github/workflows/soak.yml` runs 4 h
+  weekly/dispatch because GitHub-hosted jobs are capped at 6 h. The 24 h run is
+  `python3 build/qemu-soak.py --duration 86400 --interval 60` on a self-hosted
+  runner and has **not** been observed; do not describe the project as
+  soak-proven until it has.
+- Short-run bounds are deliberately loose (procs +2, FDs 1.5×+64, RSS 1.5×+16
+  MiB). They catch unbounded growth, not a slow leak; only the long run does.
+
+### App lifecycle: do not background the current spawn path
+
+`spawn_sandboxed`/`lifecycle::launch` block until the app exits.
+`LaunchSpec::memory_limit_bytes` becomes `RLIMIT_AS` in the forked child (the
+launcher is not limited); `runtime/nilrt/tests/memory_limit.rs` proves a denied
+1 GiB reservation under 256 MiB. The state dir must be under `/var/tmp`, not
+`/tmp`, because the sandbox mounts a private tmpfs on `/tmp`.
+
+An experimental `launch_background`/`SandboxedChild` was removed before commit:
+the spawn path calls `unshare(CLONE_NEW*)` in the *caller* and mounts in the
+shared mount namespace. A supervisor using it would lose its own
+`/proc`/`/tmp`/`/sys`, and tests that read app state under `/tmp` only passed
+because those mounts leaked back. Background/resume needs an intermediate
+helper process that unshares and reports the app pid; do not re-add a
+handle-returning API until that exists.
+
+### fscrypt v2: unlock-time, not boot-time
+
+The user-data key is derived from the PIN, so it cannot be applied at boot, and
+`nilkeyd` deliberately refuses to emit the unwrapped key over its socket. The
+old `nilinit` `GET_KEY` path was dead four times over (no PIN, daemon answered
+with a fingerprint, socket not bound yet, and it targeted the `/data` root
+after files existed). It is deleted. `nilinit` now only logs that user-data
+dirs stay locked; `nilshell` runs `nilkeyd fscrypt` after OOBE PIN creation and
+after every successful lockscreen PIN check.
+
+Two facts worth not re-deriving:
+
+- **`FS_IOC_SET_ENCRYPTION_POLICY` is encoded with the 12-byte v1 policy
+  size**, even when a v2 policy is passed. Encoding it with
+  `sizeof(fscrypt_policy_v2)` (24) returns `ENOTTY`, which reads as "filesystem
+  does not support fscrypt" and hides a caller bug.
+- **`EEXIST` is not success.** Read the directory policy first with
+  `FS_IOC_GET_ENCRYPTION_POLICY_EX`: the same key identifier is an idempotent
+  success, a different identifier or a v1 policy must fail. Without that check
+  a wrong master key gets reported as "encrypted" while the data is unreadable.
+
+`build/fscrypt-probe.py` boots the pinned kernel with a real ext4
+`-O encrypt` virtio disk and drives the actual `nilkeyd` musl binary though
+init → apply → write → unmount/remount → wrong PIN refused → correct PIN
+unlocks → idempotent re-apply → different key refused. A second two-boot phase
+uses the default `/data/nilos` paths and the default target-dir list, and proves
+the same PIN unlocks the file after a real reboot. That phase is load-bearing: the device secret used to live
+under `/metadata`, which is a tmpfs in the image, so every boot regenerated it
+and the persistent record could never be unwrapped. It is now
+`/data/nilos/device.secret` (0400). The probe exits 77 when the kernel lacks
+`CONFIG_FS_ENCRYPTION` (the WSL kernel does; the pinned Alpine kernel does
+not). Alpine's ext4/virtio_blk support is modular, so the probe initramfs loads
+the modloop modules before `/dev/vda` exists. `mkdisk.py` now formats with
+`-O encrypt` (the flag only enables the capability; no policy is set until
+unlock).
+
+Limits are in ADR-0019: new files only (existing plaintext needs a factory
+reset/migration), no TEE, the master key file lives in `/run` until reboot,
+and not every legacy `/data` path is a target yet.
+
 ### Test-harness note: never count process-wide descriptors
 
 `rejected_messages_do_not_leak_descriptors` checks for a leak by inode, not by

@@ -260,15 +260,31 @@ device safely.
 - **Risks:** Some escapes require kernel features that cannot be disabled
   (e.g. `ptrace` of a sibling). Document these as accepted risks with
   mitigations rather than pretending they are fixed.
-- **Status:** Reviewed and hardened. `sandbox.rs` now performs all privileged
-  setup in the forked child's `pre_exec`: a fresh `procfs` is mounted after
-  `CLONE_NEWPID` (so the app cannot read host `/proc`), `/tmp` becomes a private
-  tmpfs, and `/sys` is replaced with an empty read-only tmpfs by default.
-  CWD-after-chroot and supplementary-group leakage remain fixed. The mount plan
-  is pure and unit-tested (`plan_sandbox_mounts`, 4 tests). **Accepted risks,
-  documented in the module header:** same-UID `ptrace` without a user namespace
-  or LSM (mitigated by per-app UIDs / SELinux), device-node access without a
-  devices cgroup (mitigated by the E2 masking plan), and kernel namespace bugs.
+- **Status:** Implemented and **adversarially verified** (ADR-0018).
+  `sandbox.rs` performs all privileged setup in the forked child's `pre_exec`:
+  a fresh `procfs` after `CLONE_NEWPID`, a private `/tmp`, a hidden read-only
+  `/sys`, and a private non-executable `/dev/shm`. The mount plan is pure and
+  unit-tested (`plan_sandbox_mounts`, 6 tests). The new attack harness
+  (`runtime/nilrt/src/bin/nilrt-sandbox-attack.rs` +
+  `build/sandbox-attack-test.py`, run as root in CI; exit 77 without root)
+  probes from inside a real sandbox: host PIDs invisible, `/sys` empty, no
+  `/tmp` or `/dev/shm` host residue, old root unreachable at
+  `/.nilrt-old-root`, uid/gid drop, NoNewPrivs, seccomp filter mode, read-only
+  root, masked denied device, no host network without the permission, and a
+  positive network-permission control. It found four real defects on first run:
+  the old root was never detached (stale pre-pivot path + ignored `umount2`
+  error, so the host root stayed reachable), `/dev/shm` was the host's, the
+  x86_64 seccomp allowlist lacked `arch_prctl(ARCH_SET_FS)` (every dynamically
+  linked strict app died with glibc "Cannot allocate TLS block"), and failed
+  `/sys`/device masks or `PR_SET_NO_NEW_PRIVS` were not fatal. The first two and
+  the masks were fail-open; the seccomp omission was a false denial. All four
+  are fixed (three fail-closed, one allowlist addition); each was confirmed by
+  temporarily restoring the defect and watching the harness fail. **Accepted risks, documented in the
+  module header:** same-UID `ptrace` without a user namespace or LSM (mitigated
+  by per-app UIDs / SELinux), device-node access without a devices cgroup
+  (mitigated by the E2 masking plan), and kernel namespace bugs. The documented
+  `CI=true` / `NILRT_ALLOW_INSECURE_DEV=1` dev fallback is unchanged; the
+  harness proves that, without it, an unprivileged strict launch fails closed.
 
 ### C3. Verified boot and signed updates
 
@@ -308,14 +324,34 @@ device safely.
   - Changing the PIN rewraps the key without re-encrypting everything.
 - **Risks:** Losing the device secret makes data unrecoverable. Document the
   recovery procedure explicitly.
-- **Status:** Implemented in `services/nilkeyd/src/lib.rs` + `fscrypt.rs`
-  (20 tests). It derives the fscrypt v2 policy key from the PIN hash and a
-  per-device secret, builds the kernel `fscrypt` UAPI structures
-  (`key_specifier`, `add_key_arg`, `policy_v2`) verified against the kernel
-  headers, and drives `FS_IOC_ADD_ENCRYPTION_KEY` / `FS_IOC_SET_ENCRYPTION_POLICY`.
-  A wrong PIN cannot produce the key; changing the PIN rewraps without
-  re-encrypting. **Not yet done:** wiring the key handoff into `nilinit` and a
-  real QEMU `/data` mount, plus documenting the recovery path end to end.
+- **Status:** Implemented end to end and **verified in QEMU** (ADR-0019).
+  `nilkeyd` derives the fscrypt v2 key material from the PIN-unwrapped master
+  key and the device secret, builds the kernel UAPI structures, and applies a
+  v2 policy to the user-data directories. The handoff is deliberately at **PIN
+  unlock**, not boot: the key is PIN-derived, `/data` mounts with user dirs
+  locked, and `nilshell` runs `nilkeyd fscrypt` after OOBE PIN creation or a
+  successful lockscreen verification. The dead boot-time request in
+  `nilinit/src/fscrypt.rs` (wrong protocol, no PIN, socket not yet bound) was
+  removed; nilinit now states plainly that encryption is deferred.
+  `FS_IOC_GET_ENCRYPTION_POLICY_EX` makes re-application idempotent and
+  key-aware: the same identifier succeeds, a different key or a v1 policy fails
+  instead of reporting false success. `build/fscrypt-probe.py` boots the pinned
+  kernel with a real ext4 `-O encrypt` virtio disk and drives the actual
+  `nilkeyd` binary through init → apply → write → unmount/remount → wrong-PIN
+  refusal → correct-PIN unlock → idempotent re-apply → different-key refusal;
+  a second two-boot phase uses the default `/data/nilos` paths and proves the
+  same PIN unlocks the file after a real reboot. That phase caught the default
+  device secret living on `/metadata` (tmpfs), which regenerated every boot and
+  made the persistent record undecryptable; it now lives at
+  `/data/nilos/device.secret` (0400). It exits 77 if the kernel/filesystem
+  lacks fscrypt. The ioctl encoding trap (`SET_ENCRYPTION_POLICY` uses the
+  12-byte v1 encoding even for a v2 policy) was found by this harness.
+  **Limits, documented in ADR-0019:** new files
+  only (existing plaintext needs a factory reset/migration); the master key is
+  unwrapped to `/run/nilos/master.key` (0600 tmpfs) and removed on reboot, but
+  lock-time eviction is not implemented; the device secret is a plain 0400
+  file, not a TEE; not every legacy `/data` path is migrated; no physical device has run
+  it.
 
 ---
 
@@ -384,8 +420,17 @@ device safely.
   a signed package via `nilpkg`, launches it through the sandbox, writes state,
   relaunches and observes persistence, then uninstalls and asserts the app dir
   and data are gone. A second test asserts an aborted launch and a failed
-  install leave no staging residue. **Not yet done:** background/resume
-  semantics and the reduced-memory-pressure case.
+  install leave no staging residue. `LaunchSpec::memory_limit_bytes` applies
+  `RLIMIT_AS` in the child; `runtime/nilrt/tests/memory_limit.rs` proves a 1 GiB
+  reservation under a 256 MiB limit is reported as denied rather than killing
+  the launcher. **Background/resume is not done.** The C2 review found that the
+  current spawn path calls `unshare(CLONE_NEW*)` in the *caller* and performs
+  mounts in the shared namespace, so a long-lived supervisor using it would
+  lose its own `/proc`/`/tmp`/`/sys` (ADR-0018 already forbids reusing the
+  caller). The experimental `launch_background`/`SandboxedChild` code and its
+  tests were removed rather than shipped; the fix is an intermediate
+  helper-process spawn (the helper unshares and reports the app pid, the
+  supervisor stays clean) plus shell/recents wiring.
 
 ### E2. Permission enforcement
 
@@ -452,8 +497,12 @@ device safely.
   and gzip with `mtime=0`/no embedded filename, and the synthetic disk image is
   byte-stable. `build/check-reproducible.py` builds both twice and compares
   SHA-256; `build/test_reproducible.py` unit-tests the helpers. CI runs the gate
-  after packaging. **Still nondeterministic:** the network-fetched kernel (URL
-  not digest-pinned) and a real `mke2fs` image (random UUID/hash seed/time).
+  after packaging. **Kernel digest pinning is now in place:** both
+  `targets/qemu-x86_64/target.toml` and `targets/qemu-aarch64/target.toml` carry
+  a `sha256`, and `mkinitramfs.ensure_kernel` verifies both a cached kernel and
+  a fresh download against it (refusing a mismatch). **Still
+  nondeterministic:** a real `mke2fs` image (random UUID/hash seed/time) and
+  toolchain variation, as documented in `docs/reproducibility.md`.
 
 ### F2. Signed updates with rollback
 
@@ -475,8 +524,13 @@ device safely.
   atomic rename. `recover_pending` repairs an interrupted apply, and `rollback`
   restores the prior slot and is itself reversible. 7 tests cover valid apply,
   tamper, untrusted publisher, replay guard, crash recovery, and rollback.
-  **Not done:** downloading the update over HTTPS inside `nilupd` itself (the
-  CLI takes a verified directory) and the multi-file payload case.
+  `services/nilupd/src/fetch.rs` additionally implements retrieval inside
+  `nilupd` (`nilupd fetch`): HTTPS with TLS validation, bounded downloads,
+  SHA-256/size + Ed25519 + publisher trust verification, and staging-residue
+  cleanup. Its tests reject plain HTTP, fetch and apply over a loopback TLS
+  fixture, and reject tampered, truncated, and untrusted updates. **Not done:**
+  a multi-file update payload, and a power-cut test at *every* boundary (the
+  crash-after-staging and boot-control retry-exhaustion cases are covered).
 
 ### F3. Endurance and soak testing
 
@@ -488,11 +542,19 @@ device safely.
   - A 24-hour QEMU soak run shows stable memory and process count.
   - A leak-detection test runs the supervision loop for 10,000 iterations.
 - **Risks:** Soak tests are slow. Run them on a schedule, not on every push.
-- **Status:** Partial. `nilinit/src/supervisor.rs` now has a bounded soak test
-  that drives the supervision bookkeeping for 10,000 iterations and asserts no
-  live children accumulate and the restart-attempt count stays bounded (runs in
-  well under a second). **Not done:** the 24-hour QEMU soak run measuring RSS,
-  FD, and process counts over time.
+- **Status:** Harness implemented; a long run is still unobserved.
+  `nilinit/src/supervisor.rs` has a bounded 10,000-iteration bookkeeping soak,
+  and the QEMU path is now real: `nilinit/src/bin/nilsoak.rs` is started only
+  when the kernel command line has `onuron.soak_secs=<n>`. It samples
+  system-wide RSS, open descriptors and process count from `/proc`, prints
+  `SOAK t=… rss_kb=… fds=… procs=…`, then powers the guest off.
+  `build/qemu-soak.py` boots the normal initramfs, parses every sample, requires
+  `SOAK DONE`, and fails on unbounded growth; CI runs a 45 s smoke on every
+  push. `.github/workflows/soak.yml` runs a 4 h soak weekly and on dispatch
+  (the GitHub-hosted runner limit is 6 h). **Not done:** the 24 h run itself —
+  use `python3 build/qemu-soak.py --duration 86400 --interval 60` on a
+  self-hosted runner. The short smoke uses loose bounds; only the long run is
+  a real leak detector.
 
 ---
 
@@ -539,7 +601,8 @@ Onuron OS is complete when all of the following hold:
 7. Every simulated capability is labelled, and the README maturity table is
    generated from verifiable checks.
 8. A signed update can be applied and rolled back, and a 24-hour soak run
-   shows no leaks.
+   shows no leaks. (Harness and a 4-hour scheduled run exist; the 24-hour run
+   itself has not been observed yet.)
 
 Until all eight hold, this project is a prototype, and its documentation
 should say so.
@@ -562,9 +625,13 @@ host. In priority order:
    normal boot, and the corrupt-disk warning on live QEMU boots.
 3. Run the IPC policy (`etc/nilos/ipc-policy.toml`) on a live boot and fix any
    denials; then actively attack the sandbox and close real findings (C1, C2).
-   The live-boot denial scan now gates CI via the recovery harness; the
-   sandbox attack work remains open.
-4. Exercise `nilupd` apply/rollback across a simulated power cut on Linux, and
-   add the 24-hour QEMU soak run (F2, F3).
+   The live-boot denial scan now gates CI via the recovery harness, and the
+   sandbox attack harness is green in CI (`build/sandbox-attack-test.py`,
+   root namespaces). Remaining C2 work is hardening beyond fail-closed mounts:
+   a user namespace or SELinux domain for `ptrace`, and a devices cgroup.
+4. Extend `nilupd` to a multi-file payload and a full step-by-step power-cut
+   matrix (HTTPS fetch, crash-after-staging, boot-control retries are covered).
+   The soak harness is in place (`build/qemu-soak.py`, short CI smoke + a
+   weekly 4 h run); the 24 h self-hosted run remains to be observed (F2, F3).
 5. Build and boot the aarch64 `-M virt` reference target, then start the
    hardware matrix in `docs/reference-board.md` (D1).

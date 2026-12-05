@@ -160,8 +160,11 @@ automated Linux/QEMU boot smoke test and persistent data harness now passing gre
 - **Sandbox review (C2):** privileged setup moved into the child `pre_exec`;
   fresh `procfs`, private tmpfs `/tmp`, hidden read-only `/sys`; CWD and
   supplementary groups fixed. Accepted risks documented in the module header.
-- **Encryption at rest (C4):** `nilkeyd` derives an fscrypt v2 policy key from
-  the PIN hash + device secret and drives the kernel UAPI ioctls (20 tests).
+- **Encryption at rest (C4):** `nilkeyd` applies an fscrypt v2 policy at PIN
+  unlock (boot has no PIN), verified in QEMU on a real ext4 `-O encrypt` disk
+  by `build/fscrypt-probe.py`: init, apply, lock/unlock, wrong-PIN refusal,
+  idempotent re-apply, and different-key refusal. New files only; existing
+  plaintext needs a factory reset (ADR-0019).
 - **Verified updates (C3/F2):** `nilupd` verifies a signed image against a
   trusted key before applying it to the inactive A/B slot, with journaled
   crash recovery and reversible rollback (7 tests). Not a measured boot.
@@ -213,5 +216,6 @@ automated Linux/QEMU boot smoke test and persistent data harness now passing gre
 4. **Applications:** background/resume semantics, memory-pressure behaviour,
    and distinguishing simulated telephony/Android from real integration.
 5. **Release engineering:** pin the kernel by digest and make real `mke2fs`
-   images deterministic; a 24-hour QEMU soak run; documented supported devices
+   images deterministic; a 24-hour QEMU soak run (`build/qemu-soak.py` harness
+   plus a weekly 4 h gate; the 24 h run is still unobserved); documented supported devices
    and accessibility checks.

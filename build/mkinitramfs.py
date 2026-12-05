@@ -409,6 +409,7 @@ def prepare_rootfs(arch="x86_64", rootfs_dir=None, allow_host_fallback=False):
         "settings", "oobe", "hello", "launcher", "nilimed", "nilttsd",
         "logd", "clipd", "btd", "vpnd", "thermald", "alarmd",
         "userd", "crashd", "nilandroidd", "nilinstall", "nilup", "nilperf",
+        "nilsoak", "nilrt-sandbox-helper",
         "nilc", "nilrt-launch", "nilrt", "nilrecovery",
         "a11y", "backup", "bluetooth", "browser", "calculator", "camera",
         "display", "files", "language", "messages", "music", "notes",

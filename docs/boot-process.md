@@ -41,14 +41,15 @@ Onuron OS utilizes standard GPT / UFS partition layouts with A/B slot redundancy
 | `vendor_a` / `vendor_b` | ext4 / EROFS | `/vendor` | Device-specific HAL blobs and firmware |
 | `cache` | ext4 | `/cache` | Temporary OTA download buffer |
 | `recovery` | ext4 | `/recovery` | Standalone disaster recovery environment |
-| `metadata` | ext4 | `/metadata` | Encryption key metadata & rollback counters |
-| `userdata` | ext4 (fscrypt v2) | `/data` | User application data, encrypted per-user |
+| `metadata` | ext4 | `/metadata` | Rollback/boot counters (the device secret now lives at `/data/nilos/device.secret`) |
+| `userdata` | ext4 (`encrypt` feature) | `/data` | User data; selected dirs encrypted at PIN unlock, not at boot |
 
 ### Subdirectories under `/data`:
-- `/data/user/<uid>/` — Sandboxed isolated home directories per application UID
-- `/data/app/` — Atomic `.nilax` package installations
-- `/data/system/` — System settings, PIN hashes, state database
-- `/data/media/` — Photos, music, downloads, external storage mounts
+- `/data/user/` — Documented per-user home (an encryption target; per-UID migration is still pending)
+- `/data/data/<app_id>/` — App-private data (an encryption target)
+- `/data/app/` — Atomic `.nilax` package installations (not encrypted: code, not user data)
+- `/data/system/` — Boot counters and state metadata (readable before unlock)
+- `/data/media/`, `/data/notes/`, `/data/sms/`, `/data/contacts/`, `/data/calls/`, `/data/dcim/`, `/data/music/`, `/data/vpn/` — User data (encryption targets)
 - `/data/config/` — System configuration flags (e.g. `oobe_done`)
 
 ---

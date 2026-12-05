@@ -55,7 +55,7 @@ The NilOS codebase is organized as a unified Cargo workspace:
 
 - `nilinit`: PID 1 supervisor, virtual filesystem initialization, SELinux policy loader.
 - `services/nild`: Core system daemon for power governance, hardware status, and radio coordination.
-- `services/nilkeyd`: Hardware-backed fscrypt v2 encryption key lifecycle daemon.
+- `services/nilkeyd`: PIN-derived fscrypt v2 key lifecycle daemon (file-backed device secret; no TEE), applies policy at unlock.
 - `softbus`: Distributed device discovery daemon (mDNS + QUIC TLS).
 - `shell`: wlroots-based 120Hz Wayland display server (`nilshell`).
 - `runtime/nilrt`: Process isolation sandbox with Linux namespaces, seccomp BPF filters, and permission broker.

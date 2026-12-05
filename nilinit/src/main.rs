@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod activate;
-mod fscrypt;
+
 mod recovery;
 mod supervisor;
 use activate::SocketActivationManager;
@@ -415,50 +415,18 @@ fn load_selinux() {
     }
 }
 
-fn load_fscrypt_key() {
-    // Read the fscrypt policy from /data/system/fscrypt/policy
-    let policy_path = "/data/system/fscrypt/policy";
-    let policy = match fs::read_to_string(policy_path) {
-        Ok(p) => p,
-        Err(e) => {
-            log_info(&format!(
-                "fscrypt policy not found at {}: {} (directory encryption inactive)",
-                policy_path, e
-            ));
-            return;
-        }
-    };
-
-    let descriptor = match fscrypt::KeyDescriptor::parse(&policy) {
-        Ok(d) => d,
-        Err(e) => {
-            log_warn(&format!("fscrypt policy parse failed: {}", e));
-            return;
-        }
-    };
-
-    // Connect to nilkeyd and request the key blob
-    let sock_path = "/run/nilos/keyd.sock";
-    if !std::path::Path::new(sock_path).exists() {
-        log_info("nilkeyd socket not yet active; early fscrypt key loading deferred to service supervisor");
-        return;
-    }
-
-    let key = match fscrypt::request_key(sock_path, &descriptor.descriptor) {
-        Ok(k) => k,
-        Err(e) => {
-            log_warn(&format!("fscrypt key request failed: {}", e));
-            return;
-        }
-    };
-
-    // Apply the key to /data
-    if let Err(e) = fscrypt::apply_key(&key, &descriptor.descriptor, policy.as_bytes()) {
-        log_warn(&format!("fscrypt key apply failed: {}", e));
-        log_warn("fscrypt key was not applied; /data remains unencrypted");
-    } else {
-        log_ok("fscrypt v2 policy successfully applied to /data via kernel ioctl");
-    }
+/// fscrypt v2 is intentionally *not* applied here.
+///
+/// The user-data key is derived from the PIN, which does not exist at boot, and
+/// nilkeyd deliberately refuses to emit the unwrapped key over its socket. The
+/// key handoff happens at the unlock event instead (`nilshell` runs
+/// `nilkeyd fscrypt --pin …`), so claiming encryption before then would be
+/// false. Boot metadata (`/data/system`, `/data/nilos`) stays readable so the
+/// unlock path can run at all.
+fn note_fscrypt_deferred() {
+    log_info(
+        "fscrypt: encrypted user data stays locked until PIN unlock (nilkeyd applies the policy)",
+    );
 }
 
 fn setup_cgroups() {
@@ -642,6 +610,45 @@ fn check_persistence_test(supervisor: &mut Supervisor) {
     }
 }
 
+/// `onuron.soak_secs=<n>` (and optional `onuron.soak_interval=<n>`) is a QEMU
+/// test hook, not a product mode. It starts the guest sampler after boot so
+/// the host harness can watch system RSS/FD/process counts over time.
+fn start_soak_if_requested() {
+    let Ok(cmdline) = fs::read_to_string("/proc/cmdline") else {
+        return;
+    };
+    let mut secs: Option<u64> = None;
+    let mut interval: u64 = 5;
+    for token in cmdline.split_ascii_whitespace() {
+        if let Some(rest) = token.strip_prefix("onuron.soak_secs=") {
+            secs = rest.parse().ok();
+        } else if let Some(rest) = token.strip_prefix("onuron.soak_interval=") {
+            if let Ok(value) = rest.parse::<u64>() {
+                interval = value.clamp(1, 3_600);
+            }
+        }
+    }
+    let Some(secs) = secs.filter(|s| *s > 0) else {
+        return;
+    };
+    match Command::new("/usr/bin/nilsoak")
+        .arg(secs.to_string())
+        .arg(interval.to_string())
+        .spawn()
+    {
+        Ok(mut child) => {
+            log_info(&format!(
+                "Soak sampler started for {secs}s (interval {interval}s)"
+            ));
+            // Reap it so PID 1 does not leave a zombie if poweroff is refused.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => log_warn(&format!("soak sampler could not start: {e}")),
+    }
+}
+
 fn main() {
     // Lock down the process umask before anything is created: all daemon IPC
     // sockets are born world-writable by default, which lets an unprivileged
@@ -667,7 +674,7 @@ fn main() {
     setup_cgroups();
     mount_data_partition();
     load_selinux();
-    load_fscrypt_key();
+    note_fscrypt_deferred();
 
     // Recovery decision: an explicit kernel flag or too many consecutive
     // failed boots drops the device into `nilrecovery` instead of the UI.
@@ -853,6 +860,9 @@ fn main() {
 
     // Check if booted with persistence test flag
     check_persistence_test(&mut supervisor);
+
+    // Optional soak sampler (QEMU test hook); powers off when its run ends.
+    start_soak_if_requested();
 
     // Supervision Loop
     loop {

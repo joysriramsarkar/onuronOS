@@ -153,9 +153,16 @@ pub fn plan_restrictions(policy: &AppPolicy) -> RestrictionPlan {
     if !policy.has_permission("audio") {
         device_masks.push("/dev/snd/*".to_string());
         device_masks.push("/dev/dsp*".to_string());
+        device_masks.push("/dev/audio*".to_string());
     }
     if !policy.has_permission("location") {
         device_masks.push("/dev/gps*".to_string());
+    }
+    if !policy.has_permission("bluetooth") {
+        // `device_permission` already classifies these; without a mask a
+        // strict app could still open the radio nodes.
+        device_masks.push("/dev/rfkill".to_string());
+        device_masks.push("/dev/bluetooth*".to_string());
     }
 
     let mut writable_paths = Vec::new();
@@ -332,8 +339,22 @@ mod tests {
             locked.device_masks.iter().any(|m| m == "/dev/video*"),
             "camera-less app must have video devices masked"
         );
+        assert!(
+            locked.device_masks.iter().any(|m| m == "/dev/audio*"),
+            "audio-less app must mask the OSS audio nodes"
+        );
+        assert!(
+            locked.device_masks.iter().any(|m| m == "/dev/rfkill"),
+            "bluetooth-less app must mask the radio kill switch"
+        );
 
-        let full = plan_restrictions(&policy(&["storage.write", "camera", "audio", "location"]));
+        let full = plan_restrictions(&policy(&[
+            "storage.write",
+            "camera",
+            "audio",
+            "location",
+            "bluetooth",
+        ]));
         assert!(!full.read_only_root);
         assert!(full.writable_paths.is_empty());
         assert!(full.device_masks.is_empty());

@@ -125,6 +125,7 @@ fn test_end_to_end_native_app_pipeline() {
         gid: 10042,
         permissions: vec!["network".to_string()],
         strict_permissions: true,
+        memory_limit_bytes: None,
     };
 
     // Point NILC_PATH to the cargo-built nilc binary

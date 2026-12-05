@@ -168,7 +168,12 @@ def build_real_image(path, size_mb: int = DISK_SIZE_MB, populate_dir=None):
         f.seek(size_mb * 1024 * 1024 - 1)
         f.write(b'\x00')
 
-    command = [mkfs, "-q", "-F", "-t", "ext4", "-L", "nilos-data"]
+    # `encrypt` only enables the capability; files stay plaintext until a
+    # policy is set (nilkeyd does that at PIN unlock, ADR-0019). Kernels without
+    # CONFIG_FS_ENCRYPTION can still mount the filesystem, they just reject the
+    # fscrypt ioctls. This is verified for the project's ext4/Linux LTS targets;
+    # a fallback `mkfs.ext2` in mke2fs_path() may not accept -O encrypt.
+    command = [mkfs, "-q", "-F", "-t", "ext4", "-O", "encrypt", "-L", "nilos-data"]
     if populate_dir:
         command += ["-d", populate_dir]
     command.append(path)

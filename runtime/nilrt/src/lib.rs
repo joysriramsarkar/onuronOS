@@ -15,6 +15,8 @@ pub use intent::{
 };
 pub use permbroker::PermissionBroker;
 pub use permissions::{check_app_permissions, AppPolicy, PermissionDecision};
-pub use sandbox::{plan_sandbox_mounts, spawn_sandboxed, SandboxConfig};
+pub use sandbox::{
+    plan_sandbox_mounts, spawn_sandboxed, spawn_sandboxed_status, SandboxConfig,
+};
 pub use seccomp::apply_app_seccomp;
 pub use selinux::{get_selinux_mode, is_selinux_enforcing, setexeccon, SelinuxMode};

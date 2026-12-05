@@ -202,6 +202,73 @@ struct AppState {
     brightness: u8,
 }
 
+/// Read the SMS store plus legacy per-thread `.txt` files.
+fn load_sms_threads() -> Vec<(String, String, String)> {
+    let mut sms_threads: Vec<(String, String, String)> = fs::read_to_string(SMS_THREADS_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if let Ok(entries) = fs::read_dir(SMS_DIR) {
+        for entry in entries.flatten() {
+            if entry.path().extension().and_then(|e| e.to_str()) == Some("txt") {
+                if let Ok(content) = fs::read_to_string(entry.path()) {
+                    let lines: Vec<&str> = content.lines().collect();
+                    if lines.len() >= 3 {
+                        let item = (
+                            lines[0].to_string(),
+                            lines[1].to_string(),
+                            lines[2].to_string(),
+                        );
+                        if !sms_threads.contains(&item) {
+                            sms_threads.push(item);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sms_threads
+}
+
+/// Read contacts, including the legacy one-file-per-contact format.
+fn load_contacts() -> Vec<(String, String)> {
+    let mut contacts: Vec<(String, String)> = fs::read_to_string(CONTACTS_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if let Ok(entries) = fs::read_dir(CONTACTS_DIR) {
+        for entry in entries.flatten() {
+            if entry.path().file_name().and_then(|f| f.to_str()) == Some("contacts.json") {
+                continue;
+            }
+            if let Ok(content) = fs::read_to_string(entry.path()) {
+                let parts: Vec<&str> = content.splitn(2, '\n').collect();
+                if parts.len() == 2 {
+                    let c = (parts[0].trim().into(), parts[1].trim().into());
+                    if !contacts.contains(&c) {
+                        contacts.push(c);
+                    }
+                }
+            }
+        }
+    }
+    contacts
+}
+
+fn load_call_log() -> Vec<(String, String, String)> {
+    fs::read_to_string(CALLS_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn load_calc_history() -> Vec<(String, String)> {
+    fs::read_to_string(CALC_HISTORY_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
 impl AppState {
     fn load() -> Self {
         let user_name = fs::read_to_string(USER_CONF)
@@ -217,63 +284,10 @@ impl AppState {
         let notes_path = std::path::PathBuf::from(NOTES_FILE);
         let notes = notes::load_notes(&notes_path);
 
-        let mut sms_threads: Vec<(String, String, String)> = fs::read_to_string(SMS_THREADS_FILE)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-
-        // Also import legacy .txt SMS files from disk if present
-        if let Ok(entries) = fs::read_dir(SMS_DIR) {
-            for entry in entries.flatten() {
-                if entry.path().extension().and_then(|e| e.to_str()) == Some("txt") {
-                    if let Ok(content) = fs::read_to_string(entry.path()) {
-                        let lines: Vec<&str> = content.lines().collect();
-                        if lines.len() >= 3 {
-                            let item = (
-                                lines[0].to_string(),
-                                lines[1].to_string(),
-                                lines[2].to_string(),
-                            );
-                            if !sms_threads.contains(&item) {
-                                sms_threads.push(item);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut contacts: Vec<(String, String)> = fs::read_to_string(CONTACTS_FILE)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-
-        if let Ok(entries) = fs::read_dir(CONTACTS_DIR) {
-            for entry in entries.flatten() {
-                if entry.path().file_name().and_then(|f| f.to_str()) == Some("contacts.json") {
-                    continue;
-                }
-                if let Ok(content) = fs::read_to_string(entry.path()) {
-                    let parts: Vec<&str> = content.splitn(2, '\n').collect();
-                    if parts.len() == 2 {
-                        let c = (parts[0].trim().into(), parts[1].trim().into());
-                        if !contacts.contains(&c) {
-                            contacts.push(c);
-                        }
-                    }
-                }
-            }
-        }
-
-        let call_log: Vec<(String, String, String)> = fs::read_to_string(CALLS_FILE)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-
-        let calc_history: Vec<(String, String)> = fs::read_to_string(CALC_HISTORY_FILE)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let sms_threads = load_sms_threads();
+        let contacts = load_contacts();
+        let call_log = load_call_log();
+        let calc_history = load_calc_history();
 
         let music_tracks = Self::discover_music_tracks();
         let power_profile = fs::read_to_string("/data/nilos/power_profile")
@@ -322,6 +336,20 @@ impl AppState {
             high_refresh_rate: true,
             brightness: 80,
         }
+    }
+
+    /// Re-read the fscrypt-protected user data after unlock.
+    ///
+    /// `load()` runs before the lock screen, when those directories are still
+    /// locked and read as empty. Without this reload, the first save from Home
+    /// would overwrite the encrypted files with that empty state.
+    fn reload_user_data(&mut self) {
+        self.notes = notes::load_notes(&self.notes_path);
+        self.sms_threads = load_sms_threads();
+        self.contacts = load_contacts();
+        self.call_log = load_call_log();
+        self.calc_history = load_calc_history();
+        self.music_tracks = Self::discover_music_tracks();
     }
 
     fn discover_music_tracks() -> Vec<(String, String, String)> {
@@ -1328,6 +1356,98 @@ fn unwrap_keyd_on_unlock(pin: &str) {
             .arg("unwrap")
             .env("ONURON_PIN", pin)
             .status();
+    }
+}
+
+/// Errors that mean "there is nothing encrypted to unlock" rather than "the
+/// key exists but this boot cannot open it". The latter must keep the lock
+/// screen, or a later save would overwrite the still-encrypted files.
+fn fscrypt_failure_is_not_applicable(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("unsupported")
+        || lower.contains("not supported")
+        || lower.contains("not encrypted")
+        || lower.contains("not empty")
+        || lower.contains("cannot create")
+        || lower.contains("enotty")
+        || lower.contains("eopnotsupp")
+}
+
+/// Outcome of trying to unlock the fscrypt-protected user data.
+enum FscryptUnlock {
+    /// The policy is in place and the data dirs are readable.
+    Ready(String),
+    /// No encryption is in play (no record, non-Linux, unsupported filesystem,
+    /// or existing plaintext that cannot be retroactively encrypted).
+    NotNeeded(String),
+    /// The key record exists but this boot could not unlock it. Proceeding
+    /// would load empty state and a later save would overwrite the encrypted
+    /// files, so the shell stays on the lock screen.
+    Locked(String),
+}
+
+impl FscryptUnlock {
+    fn message(&self) -> &str {
+        match self {
+            FscryptUnlock::Ready(m) | FscryptUnlock::NotNeeded(m) | FscryptUnlock::Locked(m) => m,
+        }
+    }
+}
+
+/// Apply the PIN-derived fscrypt v2 policy to the user-data directories after a
+/// successful unlock. The key never leaves nilkeyd/the kernel; this only asks
+/// the daemon to act and reports one line for the UI.
+fn apply_fscrypt_on_unlock(pin: &str) -> FscryptUnlock {
+    // fscrypt is a Linux kernel feature; do not spawn the CLI on a dev host.
+    if !cfg!(target_os = "linux") {
+        return FscryptUnlock::NotNeeded(String::new());
+    }
+    // A legacy PIN record without an encryption key record has nothing to
+    // apply; do not print a failure on every unlock.
+    if !Path::new(KEYD_RECORD_PATH).exists() {
+        return FscryptUnlock::NotNeeded(String::new());
+    }
+    let Some(bin) = nilkeyd_available() else {
+        return FscryptUnlock::Locked(
+            "fscrypt v2: nilkeyd is missing; refusing to open encrypted user data".to_string(),
+        );
+    };
+    let output = match std::process::Command::new(&bin)
+        .arg("fscrypt")
+        .env("ONURON_PIN", pin)
+        .output()
+    {
+        Ok(output) => output,
+        Err(e) => {
+            return FscryptUnlock::Locked(format!(
+                "fscrypt v2: could not run nilkeyd ({e}); refusing to open encrypted user data"
+            ))
+        }
+    };
+    if output.status.success() {
+        return FscryptUnlock::Ready(
+            "fscrypt v2: user data unlocked (new files in the protected dirs are encrypted; \
+             existing plaintext stays plaintext)"
+                .to_string(),
+        );
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr
+        .lines()
+        .find(|line| line.trim_start().starts_with("fscrypt:"))
+        .or_else(|| stderr.lines().next())
+        .unwrap_or("policy not applied")
+        .trim()
+        .to_string();
+    if fscrypt_failure_is_not_applicable(&detail) {
+        FscryptUnlock::NotNeeded(format!(
+            "fscrypt v2: {detail}; those directories are not encrypted"
+        ))
+    } else {
+        FscryptUnlock::Locked(format!(
+            "fscrypt v2: {detail}; refusing to open user data (a save would overwrite it)"
+        ))
     }
 }
 
@@ -2344,6 +2464,11 @@ fn main() {
                             state.pending_pin.clear();
                             state.save_pin();
                             init_and_unwrap_keyd(&cmd);
+                            let unlock = apply_fscrypt_on_unlock(&cmd);
+                            if !unlock.message().is_empty() {
+                                sink.println(&format!("  {}", unlock.message()));
+                            }
+                            state.reload_user_data();
                             state.mark_oobe_done();
                             screen = Screen::OobeDone;
                         }
@@ -2374,17 +2499,38 @@ fn main() {
             Screen::Lockscreen => match pin::check_pin(&state.pin, &cmd) {
                 pin::CheckResult::Verified => {
                     unwrap_keyd_on_unlock(&cmd);
-                    lock_error = false;
-                    screen = Screen::Home;
+                    let unlock = apply_fscrypt_on_unlock(&cmd);
+                    if !unlock.message().is_empty() {
+                        sink.println(&format!("  {}", unlock.message()));
+                    }
+                    if matches!(unlock, FscryptUnlock::Locked(_)) {
+                        // Keep the lock screen: the initial load saw locked
+                        // directories as empty, and entering Home would let a
+                        // save overwrite the still-encrypted files.
+                        lock_error = true;
+                    } else {
+                        state.reload_user_data();
+                        lock_error = false;
+                        screen = Screen::Home;
+                    }
                 }
                 pin::CheckResult::VerifiedNeedsMigration => {
                     unwrap_keyd_on_unlock(&cmd);
-                    if let Ok(record) = pin::create_record(&cmd) {
-                        state.pin = record;
-                        state.save_pin();
+                    let unlock = apply_fscrypt_on_unlock(&cmd);
+                    if !unlock.message().is_empty() {
+                        sink.println(&format!("  {}", unlock.message()));
                     }
-                    lock_error = false;
-                    screen = Screen::Home;
+                    if matches!(unlock, FscryptUnlock::Locked(_)) {
+                        lock_error = true;
+                    } else {
+                        if let Ok(record) = pin::create_record(&cmd) {
+                            state.pin = record;
+                            state.save_pin();
+                        }
+                        state.reload_user_data();
+                        lock_error = false;
+                        screen = Screen::Home;
+                    }
                 }
                 pin::CheckResult::Rejected => {
                     lock_error = true;
@@ -3545,6 +3691,25 @@ mod tests {
             .terminal_history
             .iter()
             .any(|h| h.contains("exit status") || h.contains("No such file")));
+    }
+
+    #[test]
+    fn fscrypt_failure_classification_never_unlocks_a_wrong_key() {
+        assert!(fscrypt_failure_is_not_applicable(
+            "FS_IOC_ADD_ENCRYPTION_KEY unsupported: fscrypt not enabled"
+        ));
+        assert!(fscrypt_failure_is_not_applicable(
+            "FS_IOC_SET_ENCRYPTION_POLICY failed: directory is not empty"
+        ));
+        assert!(!fscrypt_failure_is_not_applicable(
+            "unwrap failed: authentication failed (wrong PIN or tampered record)"
+        ));
+        assert!(!fscrypt_failure_is_not_applicable(
+            "device secret does not match key record"
+        ));
+        assert!(!fscrypt_failure_is_not_applicable(
+            "/data/user is encrypted with a different key"
+        ));
     }
 
     #[test]
