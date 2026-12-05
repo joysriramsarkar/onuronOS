@@ -423,14 +423,17 @@ device safely.
   install leave no staging residue. `LaunchSpec::memory_limit_bytes` applies
   `RLIMIT_AS` in the child; `runtime/nilrt/tests/memory_limit.rs` proves a 1 GiB
   reservation under a 256 MiB limit is reported as denied rather than killing
-  the launcher. **Background/resume is not done.** The C2 review found that the
-  current spawn path calls `unshare(CLONE_NEW*)` in the *caller* and performs
-  mounts in the shared namespace, so a long-lived supervisor using it would
-  lose its own `/proc`/`/tmp`/`/sys` (ADR-0018 already forbids reusing the
-  caller). The experimental `launch_background`/`SandboxedChild` code and its
-  tests were removed rather than shipped; the fix is an intermediate
-  helper-process spawn (the helper unshares and reports the app pid, the
-  supervisor stays clean) plus shell/recents wiring.
+  the launcher. Background/resume is implemented through a dedicated
+  `nilrt-sandbox-helper` process (ADR-0020): `lifecycle::launch_background`
+  returns a `SandboxedChild`; the helper does the unshare/mount and reports the
+  app pid over a pipe, so the supervisor's `/proc`/`/tmp`/`/sys` stay intact.
+  `suspend`/`resume` send `SIGSTOP`/`SIGCONT` to the app's process group, and
+  `kill`/`wait`/`Drop` reap the helper. `runtime/nilrt/tests/background.rs`
+  proves the heartbeat stops while suspended, resumes, survives the kill, and
+  that the parent still has its own `/proc`. It passes in the real namespace
+  path (root) and the documented CI fallback. **Not yet done:** wiring
+  background apps into the shell/recents UI, and a cgroup OOM-pressure test
+  (the memory proof uses `RLIMIT_AS`).
 
 ### E2. Permission enforcement
 

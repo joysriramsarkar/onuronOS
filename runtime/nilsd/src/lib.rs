@@ -125,9 +125,15 @@ pub fn notify_ready(service_name: &str, sock_path: Option<&str>) -> std::io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// `ONURON_READY_DIR` is process-global; these two tests must not overlap
+    /// or one can remove the other's directory mid-call.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_notify_ready_creates_valid_marker_file() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let temp_dir =
             std::env::temp_dir().join(format!("onuron_test_ready_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -166,6 +172,7 @@ mod tests {
 
     #[test]
     fn test_notify_ready_propagates_write_error() {
+        let _guard = ENV_LOCK.lock().unwrap();
         // Create a regular file and use a subpath of it as ONURON_READY_DIR so create_dir_all fails
         let blocker_file =
             std::env::temp_dir().join(format!("onuron_blocker_{}", std::process::id()));

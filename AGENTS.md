@@ -550,7 +550,7 @@ unbounded growth.
 - Short-run bounds are deliberately loose (procs +2, FDs 1.5×+64, RSS 1.5×+16
   MiB). They catch unbounded growth, not a slow leak; only the long run does.
 
-### App lifecycle: do not background the current spawn path
+### App lifecycle: background goes through a helper process
 
 `spawn_sandboxed`/`lifecycle::launch` block until the app exits.
 `LaunchSpec::memory_limit_bytes` becomes `RLIMIT_AS` in the forked child (the
@@ -558,13 +558,17 @@ launcher is not limited); `runtime/nilrt/tests/memory_limit.rs` proves a denied
 1 GiB reservation under 256 MiB. The state dir must be under `/var/tmp`, not
 `/tmp`, because the sandbox mounts a private tmpfs on `/tmp`.
 
-An experimental `launch_background`/`SandboxedChild` was removed before commit:
-the spawn path calls `unshare(CLONE_NEW*)` in the *caller* and mounts in the
-shared mount namespace. A supervisor using it would lose its own
-`/proc`/`/tmp`/`/sys`, and tests that read app state under `/tmp` only passed
-because those mounts leaked back. Background/resume needs an intermediate
-helper process that unshares and reports the app pid; do not re-add a
-handle-returning API until that exists.
+`lifecycle::launch_background` returns a `SandboxedChild`, but it does **not**
+call the in-process spawner: `nilrt-sandbox-helper` unshares/mounts and reports
+the app pid over a pipe; the supervisor's `/proc`/`/tmp`/`/sys` stay intact.
+The helper is a shipped binary (`mkinitramfs.SERVICE_BINS`), discovered from
+`/usr/bin` or `NILRT_SANDBOX_HELPER`. `suspend`/`resume` send
+`SIGSTOP`/`SIGCONT` to the app's process group; `kill`/`wait`/`Drop` reap the
+helper. Do not move the unshare/mount back into the caller: ADR-0020 and the
+`background.rs` parent-`/proc` assertion exist because that broke a supervisor.
+
+`nilrt-sandbox-helper` is started once per background app; its stdout/stderr are
+inherited by the app, and the report fd is CLOEXEC so the app cannot write it.
 
 ### fscrypt v2: unlock-time, not boot-time
 

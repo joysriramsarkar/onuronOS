@@ -7,7 +7,7 @@
 // The launch path is split from process execution so it can be integration
 // tested on the Windows dev host, where the native payloads cannot run.
 
-use crate::sandbox::{spawn_sandboxed, SandboxConfig};
+use crate::sandbox::{spawn_sandboxed, spawn_sandboxed_child, SandboxConfig, SandboxedChild};
 
 /// Root of installed application directories (normally `/data/app`).
 pub fn app_dir(app_root: &std::path::Path, app_id: &str) -> std::path::PathBuf {
@@ -106,6 +106,28 @@ pub fn launch(spec: &LaunchSpec, cmd: &str, args: &[String]) -> std::io::Result<
         memory_limit_bytes: spec.memory_limit_bytes,
     };
     spawn_sandboxed(&config, cmd, args)
+}
+
+/// Like [`launch`], but returns a handle without waiting. The helper process
+/// performs the namespace/mount setup, so the caller's namespaces stay intact.
+pub fn launch_background(
+    spec: &LaunchSpec,
+    cmd: &str,
+    args: &[String],
+) -> std::io::Result<SandboxedChild> {
+    let config = SandboxConfig {
+        app_id: spec.app_id.clone(),
+        uid: spec.uid,
+        gid: spec.gid,
+        rootfs: spec.rootfs.clone(),
+        data_dir: spec.data_dir.clone(),
+        permissions: spec.permissions.clone(),
+        strict_permissions: spec.strict_permissions,
+        hide_sysfs: true,
+        selinux_context: None,
+        memory_limit_bytes: spec.memory_limit_bytes,
+    };
+    spawn_sandboxed_child(&config, cmd, args)
 }
 
 /// Resolve the installed executable for an app, refusing path-like IDs.

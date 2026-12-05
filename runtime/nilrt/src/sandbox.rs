@@ -25,6 +25,7 @@
 // when it is not run as root with namespace support, so it is a CI gate, not a
 // claim.
 
+use serde::{Deserialize, Serialize};
 use std::process::Command;
 
 /// Mount behaviour flags for a planned mount.
@@ -62,7 +63,7 @@ fn secure_fs(read_only: bool, no_exec: bool) -> MountFlags {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SandboxConfig {
     pub app_id: String,
     pub uid: u32,
@@ -183,12 +184,290 @@ pub fn spawn_sandboxed(config: &SandboxConfig, cmd: &str, args: &[String]) -> st
 }
 
 /// Like [`spawn_sandboxed`], but returns the sandboxed process's exit status.
-#[cfg(target_os = "linux")]
 pub fn spawn_sandboxed_status(
     config: &SandboxConfig,
     cmd: &str,
     args: &[String],
 ) -> std::io::Result<std::process::ExitStatus> {
+    spawn_sandboxed_and_report(config, cmd, args, |_| Ok(()))
+}
+
+/// A sandboxed app started through the helper process. The supervisor's own
+/// namespaces are untouched; `suspend`/`resume`/`kill` signal the app's
+/// process group.
+pub struct SandboxedChild {
+    helper: std::process::Child,
+    app_pid: u32,
+    waited: bool,
+}
+
+impl SandboxedChild {
+    fn new(helper: std::process::Child, app_pid: u32) -> Self {
+        Self {
+            helper,
+            app_pid,
+            waited: false,
+        }
+    }
+
+    pub fn id(&self) -> u32 {
+        self.app_pid
+    }
+
+    #[cfg(unix)]
+    fn signal_group(&self, signal: nix::sys::signal::Signal) -> std::io::Result<()> {
+        use nix::sys::signal::kill;
+        use nix::unistd::Pid;
+        if self.waited {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the sandboxed app has already been reaped",
+            ));
+        }
+        match kill(Pid::from_raw(-(self.app_pid as i32)), signal) {
+            Ok(()) => Ok(()),
+            Err(nix::errno::Errno::ESRCH) => kill(Pid::from_raw(self.app_pid as i32), signal)
+                .map_err(|e| std::io::Error::from_raw_os_error(e as i32)),
+            Err(e) => Err(std::io::Error::from_raw_os_error(e as i32)),
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn suspend(&self) -> std::io::Result<()> {
+        self.signal_group(nix::sys::signal::Signal::SIGSTOP)
+    }
+
+    #[cfg(unix)]
+    pub fn resume(&self) -> std::io::Result<()> {
+        self.signal_group(nix::sys::signal::Signal::SIGCONT)
+    }
+
+    #[cfg(not(unix))]
+    pub fn suspend(&self) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "process-group suspension is Unix-only",
+        ))
+    }
+
+    #[cfg(not(unix))]
+    pub fn resume(&self) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "process-group suspension is Unix-only",
+        ))
+    }
+
+    pub fn kill(&mut self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            self.signal_group(nix::sys::signal::Signal::SIGKILL)
+        }
+        #[cfg(not(unix))]
+        {
+            self.helper.kill()
+        }
+    }
+
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let status = self.helper.try_wait()?;
+        if status.is_some() {
+            self.waited = true;
+        }
+        Ok(status)
+    }
+
+    pub fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.helper.wait()?;
+        self.waited = true;
+        Ok(status)
+    }
+}
+
+impl Drop for SandboxedChild {
+    fn drop(&mut self) {
+        if self.waited {
+            return;
+        }
+        // Only signal while the helper is still running; otherwise the pid
+        // could have been reused.
+        if self.helper.try_wait().ok().flatten().is_none() {
+            let _ = self.kill();
+        }
+        let _ = self.helper.wait();
+        self.waited = true;
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct HelperRequest {
+    config: SandboxConfig,
+    cmd: String,
+    args: Vec<String>,
+}
+
+fn helper_path() -> std::io::Result<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("NILRT_SANDBOX_HELPER") {
+        let path = std::path::PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("NILRT_SANDBOX_HELPER is not a file: {}", path.display()),
+        ));
+    }
+    let mut candidates = vec![std::path::PathBuf::from("/usr/bin/nilrt-sandbox-helper")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("nilrt-sandbox-helper"));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("nilrt-sandbox-helper"));
+            }
+        }
+    }
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "nilrt-sandbox-helper not found; install it or set NILRT_SANDBOX_HELPER",
+    ))
+}
+
+/// Spawn a sandboxed app in a dedicated helper process. The caller's
+/// namespaces are not mutated, so this is safe for a long-lived supervisor.
+#[cfg(target_os = "linux")]
+pub fn spawn_sandboxed_child(
+    config: &SandboxConfig,
+    cmd: &str,
+    args: &[String],
+) -> std::io::Result<SandboxedChild> {
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::time::Duration;
+
+    let helper = helper_path()?;
+    // /var/tmp is not overmounted inside the sandbox; /tmp is.
+    let base = std::path::PathBuf::from("/var/tmp");
+    let stem = format!(
+        "nilrt-helper-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let dir = base.join(stem);
+    std::fs::create_dir_all(&dir)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let request_path = dir.join("request.json");
+    let request = HelperRequest {
+        config: config.clone(),
+        cmd: cmd.to_string(),
+        args: args.to_vec(),
+    };
+    let request_bytes = serde_json::to_vec(&request)
+        .map_err(|e| std::io::Error::other(format!("cannot encode helper request: {e}")))?;
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&request_path)?;
+        file.write_all(&request_bytes)?;
+    }
+
+    // The app pid is reported over a pipe, not a path: the helper may
+    // pivot_root into the app rootfs, where /var/tmp need not exist.
+    let mut pipe_fds = [0i32; 2];
+    if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(std::io::Error::last_os_error());
+    }
+    let read_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+    let write_raw = write_fd.as_raw_fd();
+
+    let mut command = Command::new(&helper);
+    command
+        .arg("--request")
+        .arg(&request_path)
+        .arg("--report-fd")
+        .arg("3")
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(write_raw, 3) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let flags = libc::fcntl(3, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut helper = command.spawn().map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("[nilrt:sandbox] cannot start nilrt-sandbox-helper: {e}"),
+        )
+    })?;
+    drop(write_fd);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let file = unsafe { std::fs::File::from_raw_fd(read_fd.into_raw_fd()) };
+        let mut line = String::new();
+        let _ = BufReader::new(file).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let line = match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(line) => line,
+        Err(_) => {
+            let _ = helper.kill();
+            let _ = helper.wait();
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(std::io::Error::other(
+                "nilrt-sandbox-helper did not report an app pid within 10s",
+            ));
+        }
+    };
+    let Some(app_pid) = line.trim().parse::<u32>().ok() else {
+        let _ = helper.kill();
+        let _ = helper.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(std::io::Error::other(format!(
+            "nilrt-sandbox-helper failed before reporting an app pid: {line:?}"
+        )));
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(SandboxedChild::new(helper, app_pid))
+}
+
+/// Spawn without waiting and call `on_spawn(app_pid)` before reaping. This
+/// mutates the calling process's namespaces, so only the dedicated
+/// `nilrt-sandbox-helper` process may call it; long-lived supervisors go
+/// through [`spawn_sandboxed_child`].
+#[doc(hidden)]
+#[cfg(target_os = "linux")]
+pub fn spawn_sandboxed_and_report<F>(
+    config: &SandboxConfig,
+    cmd: &str,
+    args: &[String],
+    on_spawn: F,
+) -> std::io::Result<std::process::ExitStatus>
+where
+    F: FnOnce(u32) -> std::io::Result<()>,
+{
     use nix::sched::{unshare, CloneFlags};
     use nix::sys::prctl;
     use std::os::unix::process::CommandExt;
@@ -248,7 +527,7 @@ pub fn spawn_sandboxed_status(
             eprintln!(
                 "[nilrt:sandbox] WARNING: unshare() not permitted ({e}); unprivileged test container detected. Falling back to direct launch."
             );
-            return spawn_unprivileged(config, cmd, args);
+            return spawn_unprivileged_and_report(config, cmd, args, on_spawn);
         }
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -274,7 +553,7 @@ pub fn spawn_sandboxed_status(
             eprintln!(
                 "[nilrt:sandbox] WARNING: mount --make-rprivate not permitted ({e}); unprivileged test container detected. Falling back to direct launch."
             );
-            return spawn_unprivileged(config, cmd, args);
+            return spawn_unprivileged_and_report(config, cmd, args, on_spawn);
         }
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -351,6 +630,19 @@ pub fn spawn_sandboxed_status(
         )
     })?;
     let cgroup_dir = attach_child_cgroup(&config.app_id, child.id());
+    if let Err(e) = on_spawn(child.id()) {
+        #[cfg(unix)]
+        {
+            use nix::sys::signal::{kill, Signal};
+            use nix::unistd::Pid;
+            let _ = kill(Pid::from_raw(-(child.id() as i32)), Signal::SIGKILL);
+        }
+        let _ = child.wait();
+        if let Some(cg) = cgroup_dir {
+            let _ = crate::cgroup::cleanup_app_cgroup(&cg);
+        }
+        return Err(e);
+    }
     let status = child.wait()?;
     // The app is its own process group; kill any daemonized descendants so a
     // one-shot launch cannot leave processes behind after the leader exits.
@@ -394,11 +686,15 @@ fn attach_child_cgroup(app_id: &str, pid: u32) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_unprivileged(
+fn spawn_unprivileged_and_report<F>(
     config: &SandboxConfig,
     cmd: &str,
     args: &[String],
-) -> std::io::Result<std::process::ExitStatus> {
+    on_spawn: F,
+) -> std::io::Result<std::process::ExitStatus>
+where
+    F: FnOnce(u32) -> std::io::Result<()>,
+{
     use std::os::unix::process::CommandExt;
 
     println!(
@@ -430,6 +726,19 @@ fn spawn_unprivileged(
         )
     })?;
     let cgroup_dir = attach_child_cgroup(&config.app_id, child.id());
+    if let Err(e) = on_spawn(child.id()) {
+        #[cfg(unix)]
+        {
+            use nix::sys::signal::{kill, Signal};
+            use nix::unistd::Pid;
+            let _ = kill(Pid::from_raw(-(child.id() as i32)), Signal::SIGKILL);
+        }
+        let _ = child.wait();
+        if let Some(cg) = cgroup_dir {
+            let _ = crate::cgroup::cleanup_app_cgroup(&cg);
+        }
+        return Err(e);
+    }
     let status = child.wait()?;
     #[cfg(unix)]
     {
@@ -747,11 +1056,28 @@ fn nix_err(e: nix::errno::Errno) -> std::io::Error {
 /// Graceful passthrough for the Windows/macOS dev host. No isolation is
 /// applied; this exists so the launcher compiles and runs for development.
 #[cfg(not(target_os = "linux"))]
-pub fn spawn_sandboxed_status(
+pub fn spawn_sandboxed_child(
+    _config: &SandboxConfig,
+    _cmd: &str,
+    _args: &[String],
+) -> std::io::Result<SandboxedChild> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "background sandboxed apps are Linux-only",
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+#[doc(hidden)]
+pub fn spawn_sandboxed_and_report<F>(
     config: &SandboxConfig,
     cmd: &str,
     args: &[String],
-) -> std::io::Result<std::process::ExitStatus> {
+    on_spawn: F,
+) -> std::io::Result<std::process::ExitStatus>
+where
+    F: FnOnce(u32) -> std::io::Result<()>,
+{
     println!(
         "[nilrt:sandbox] non-Linux host: passthrough launch of {} (app {}, no isolation)",
         cmd, config.app_id
@@ -764,7 +1090,17 @@ pub fn spawn_sandboxed_status(
     if let Ok(val) = std::env::var("NILRT_LIFECYCLE_VALUE") {
         child.env("NILRT_LIFECYCLE_VALUE", val);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        child.process_group(0);
+    }
     let mut child = child.spawn()?;
+    if let Err(e) = on_spawn(child.id()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
     let status = child.wait()?;
     println!("[nilrt:sandbox] {} exited with {status}", config.app_id);
     Ok(status)
