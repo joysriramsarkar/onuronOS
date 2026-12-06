@@ -6,8 +6,8 @@ use std::process::ExitCode;
 
 use nilpkg::get_key_dir;
 use nilupd::{
-    apply_update, boot_status, fetch_update, get_install_root, mark_boot_successful,
-    record_boot_attempt, rollback, status, verify_image, FetchUpdateOptions,
+    apply_any, apply_payload, boot_status, fetch_update, get_install_root, mark_boot_successful,
+    record_boot_attempt, rollback, status, verify_any, verify_payload, FetchUpdateOptions,
 };
 
 fn print_help() {
@@ -15,8 +15,10 @@ fn print_help() {
     println!("     Onuron OS A/B System Update (nilupd)                ");
     println!("=========================================================");
     println!("Usage:");
-    println!("  nilupd verify <update-dir>   — Verify image digest, Ed25519 signature and publisher trust");
+    println!("  nilupd verify <update-dir>   — Verify a signed update (image or multi-file payload)");
     println!("  nilupd apply <update-dir>    — Verify and atomically apply to the inactive slot");
+    println!("  nilupd verify-payload <dir>  — Verify a multi-file payload manifest and every file digest");
+    println!("  nilupd apply-payload <dir>   — Stage, verify and atomically apply a multi-file payload");
     println!("  nilupd fetch <manifest-url> [--image <url>] [--apply] [--allow-insecure]");
     println!("                               — Fetch signed OTA update over HTTPS, verify, and optionally apply");
     println!("  nilupd rollback              — Flip back to the previously active slot");
@@ -47,16 +49,25 @@ fn main() -> ExitCode {
                 eprintln!("Usage: nilupd verify <update-dir>");
                 return ExitCode::FAILURE;
             };
-            match verify_image(Path::new(dir), &get_key_dir()) {
-                Ok(manifest) => {
+            match verify_any(Path::new(dir), &get_key_dir()).and_then(|update| {
+                let digest = update.digest()?;
+                Ok((update, digest))
+            }) {
+                Ok((update, digest)) => {
                     println!(
-                        "[nilupd] Verified '{}' v{} targeting slot {} (image {}…)",
-                        manifest.name,
-                        manifest.version,
-                        manifest.target_slot,
-                        &manifest.image_sha256[..16.min(manifest.image_sha256.len())]
+                        "[nilupd] Verified {} update '{}' v{} targeting slot {} ({} {}…)",
+                        update.format().as_str(),
+                        update.name(),
+                        update.version(),
+                        update.target_slot(),
+                        if update.format().as_str() == "payload" {
+                            "tree"
+                        } else {
+                            "image"
+                        },
+                        &digest[..16.min(digest.len())]
                     );
-                    println!("[nilupd] Note: update-image trust only; measured boot / TPM is not implemented.");
+                    println!("[nilupd] Note: update trust only; measured boot / TPM is not implemented.");
                     ExitCode::SUCCESS
                 }
                 Err(e) => failure("Verification", e),
@@ -67,9 +78,45 @@ fn main() -> ExitCode {
                 eprintln!("Usage: nilupd apply <update-dir>");
                 return ExitCode::FAILURE;
             };
-            match apply_update(Path::new(dir), &get_install_root(), &get_key_dir()) {
-                Ok(()) => ExitCode::SUCCESS,
+            match apply_any(Path::new(dir), &get_install_root(), &get_key_dir()) {
+                Ok(format) => {
+                    println!(
+                        "[nilupd] Applied {} update to the inactive slot",
+                        format.as_str()
+                    );
+                    ExitCode::SUCCESS
+                }
                 Err(e) => failure("Update", e),
+            }
+        }
+        "verify-payload" => {
+            let Some(dir) = args.get(2) else {
+                eprintln!("Usage: nilupd verify-payload <payload-dir>");
+                return ExitCode::FAILURE;
+            };
+            match verify_payload(Path::new(dir), &get_key_dir()) {
+                Ok(manifest) => {
+                    println!(
+                        "[nilupd] Verified payload '{}' v{} targeting slot {} ({} files)",
+                        manifest.name,
+                        manifest.version,
+                        manifest.target_slot,
+                        manifest.files.len()
+                    );
+                    println!("[nilupd] Note: update trust only; measured boot / TPM is not implemented.");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => failure("Payload verification", e),
+            }
+        }
+        "apply-payload" => {
+            let Some(dir) = args.get(2) else {
+                eprintln!("Usage: nilupd apply-payload <payload-dir>");
+                return ExitCode::FAILURE;
+            };
+            match apply_payload(Path::new(dir), &get_install_root(), &get_key_dir()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => failure("Payload update", e),
             }
         }
         "fetch" => {
@@ -122,14 +169,14 @@ fn main() -> ExitCode {
                         fetched.staging_dir.display()
                     );
                     if do_apply {
-                        let res = apply_update(
+                        let res = apply_any(
                             &fetched.staging_dir,
                             &get_install_root(),
                             &get_key_dir(),
                         );
                         let _ = std::fs::remove_dir_all(&fetched.staging_dir);
                         match res {
-                            Ok(()) => ExitCode::SUCCESS,
+                            Ok(_) => ExitCode::SUCCESS,
                             Err(e) => failure("Apply fetched update", e),
                         }
                     } else {
@@ -146,7 +193,15 @@ fn main() -> ExitCode {
         "status" => match status(&get_install_root()) {
             Ok(s) => {
                 println!("[nilupd] Active slot: {}", s.active_slot);
-                println!("[nilupd] Running image SHA-256: {}", s.running_image_sha256);
+                println!(
+                    "[nilupd] Running {} digest: {}",
+                    if s.running_format.is_empty() {
+                        "image"
+                    } else {
+                        &s.running_format
+                    },
+                    s.running_image_sha256
+                );
                 println!(
                     "[nilupd] Pending update journal: {}",
                     if s.pending { "yes" } else { "no" }
