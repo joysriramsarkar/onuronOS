@@ -17,16 +17,24 @@ Two build modes are supported:
 
 Use ``auto`` (the default) to prefer the real image when the full e2fsprogs
 toolchain (``mke2fs`` + ``debugfs``) is present, and otherwise fall back to the
-synthetic image. A *real* image is not yet byte-reproducible (mkfs embeds a
-random hash seed and timestamps); see docs/reproducibility.md.
+synthetic image.
+
+Both modes are byte-reproducible for the same e2fsprogs build: the real image
+pins the filesystem UUID, the directory hash seed, ``SOURCE_DATE_EPOCH`` /
+``E2FSPROGS_FAKE_TIME``, and stages ``populate_dir`` in sorted order with
+normalized mtimes/ownership. See docs/reproducibility.md for what that does and
+does not guarantee (a different e2fsprogs version may still differ).
 """
 
 import argparse
+import hashlib
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 
 TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -56,6 +64,29 @@ EXT2_FEATURE_COMPAT_EXT_ATTR = 0x0008
 EXT2_FEATURE_INCOMPAT_FILETYPE = 0x0002
 EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER = 0x0001
 
+# Fixed image metadata. These are build-time constants only: runtime never reads
+# or depends on the filesystem UUID/hash seed, it only needs a valid ext4 image.
+# 1700000000 matches mkinitramfs.FIXED_MTIME so both artifacts share one epoch.
+FIXED_MTIME = 1700000000
+FIXED_FS_UUID = "11111111-2222-3333-4444-555555555555"
+FIXED_HASH_SEED = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+FIXED_UID = 0
+FIXED_GID = 0
+
+
+def reproducible_env(base=None):
+    """Return a child environment that pins mkfs timestamps.
+
+    ``mke2fs`` honours ``E2FSPROGS_FAKE_TIME`` for every on-disk timestamp it
+    writes; ``SOURCE_DATE_EPOCH`` is the conventional knob other e2fsprogs tools
+    read. Both are set so no wall-clock value reaches the image.
+    """
+    env = dict(os.environ if base is None else base)
+    stamp = str(FIXED_MTIME)
+    env["SOURCE_DATE_EPOCH"] = stamp
+    env["E2FSPROGS_FAKE_TIME"] = stamp
+    return env
+
 
 def mke2fs_path():
     """Return the path to a mkfs.ext-family tool, or None."""
@@ -69,6 +100,112 @@ def mke2fs_path():
 def debugfs_path():
     """Return the path to debugfs, or None."""
     return shutil.which("debugfs")
+
+
+_HASH_SEED_SUPPORT = {}
+
+
+def hash_seed_supported(mkfs=None):
+    """Return True when this ``mke2fs`` accepts ``-E hash_seed=``.
+
+    The option appeared in e2fsprogs 1.43. A build host with an older mkfs must
+    still be able to create a mountable image, just not a byte-reproducible one.
+    """
+    mkfs = mkfs or mke2fs_path()
+    if not mkfs:
+        return False
+    if mkfs in _HASH_SEED_SUPPORT:
+        return _HASH_SEED_SUPPORT[mkfs]
+    ok = False
+    with tempfile.TemporaryDirectory(prefix="onuron-mkfs-probe-") as tmp:
+        probe = os.path.join(tmp, "probe.img")
+        with open(probe, "wb") as f:
+            f.truncate(4 * 1024 * 1024)
+        proc = subprocess.run(
+            [mkfs, "-q", "-F", "-t", "ext4", "-b", "4096",
+             "-E", f"hash_seed={FIXED_HASH_SEED}", probe],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=reproducible_env(),
+        )
+        ok = proc.returncode == 0
+    _HASH_SEED_SUPPORT[mkfs] = ok
+    return ok
+
+
+def normalize_metadata(path, mtime=FIXED_MTIME, uid=FIXED_UID, gid=FIXED_GID,
+                       follow_symlinks=True):
+    """Pin mtime and ownership of one staged entry.
+
+    ``mke2fs -d`` copies the source ownership, so the staged tree is owned by a
+    fixed uid/gid when the build runs privileged. An unprivileged build cannot
+    chown to 0; it keeps the invoking user's uid/gid, which is stable for that
+    host but varies between users (documented in docs/reproducibility.md).
+    """
+    try:
+        os.utime(path, (mtime, mtime), follow_symlinks=follow_symlinks)
+    except (NotImplementedError, OSError):
+        # lutimes is unavailable on some platforms; the file mtime still comes
+        # from E2FSPROGS_FAKE_TIME when mke2fs copies it.
+        if follow_symlinks:
+            raise
+    try:
+        os.chown(path, uid, gid, follow_symlinks=follow_symlinks)
+    except PermissionError:
+        pass  # unprivileged build: keep the caller's uid/gid
+    except (AttributeError, NotImplementedError):
+        pass
+
+
+def stage_tree(src, dst, mtime=FIXED_MTIME, uid=FIXED_UID, gid=FIXED_GID):
+    """Copy ``src`` to ``dst`` with sorted creation order and fixed metadata.
+
+    ``mke2fs -d`` walks its input directory with readdir(3); inode allocation
+    and directory-entry order follow that order, so the *host* filesystem's
+    readdir order would leak into the image. Creating the staged entries in
+    sorted order (and normalizing mtime/ownership) makes the input a pure
+    function of the source tree's contents. The source tree itself is never
+    modified.
+    """
+    os.makedirs(dst, exist_ok=True)
+    staged_dirs = []
+    for dirpath, dirnames, filenames in os.walk(src):
+        # Deterministic descent: sort in place so os.walk yields children in
+        # sorted order, and create every entry of this directory in sorted
+        # order too.
+        dirnames.sort()
+        filenames.sort()
+        rel = os.path.relpath(dirpath, src)
+        target_dir = dst if rel == os.curdir else os.path.join(dst, rel)
+        os.makedirs(target_dir, exist_ok=True)
+        staged_dirs.append(target_dir)
+        real_dirs = []
+        for name in sorted(dirnames + filenames):
+            source = os.path.join(dirpath, name)
+            target = os.path.join(target_dir, name)
+            if os.path.islink(source):
+                os.symlink(os.readlink(source), target)
+                normalize_metadata(target, mtime, uid, gid, follow_symlinks=False)
+            elif os.path.isdir(source):
+                os.makedirs(target, exist_ok=True)
+                real_dirs.append(name)
+            elif os.path.isfile(source):
+                shutil.copyfile(source, target)
+                os.chmod(target, stat.S_IMODE(os.lstat(source).st_mode))
+                normalize_metadata(target, mtime, uid, gid)
+            else:
+                raise RuntimeError(
+                    f"populate_dir contains an unsupported entry: {source}")
+        dirnames[:] = real_dirs
+    # Normalize directories last (deepest first) so creating children does not
+    # leave them with a newer mtime.
+    for target_dir in reversed(staged_dirs):
+        source_dir = os.path.join(src, os.path.relpath(target_dir, dst))
+        if target_dir == dst:
+            source_dir = src
+        os.chmod(target_dir, stat.S_IMODE(os.lstat(source_dir).st_mode))
+        normalize_metadata(target_dir, mtime, uid, gid)
+    return dst
 
 
 def write_ext2_superblock(data: bytearray, offset: int = 1024, size_mb: int = DISK_SIZE_MB):
@@ -153,16 +290,32 @@ def build_synthetic_image(path, size_mb: int = DISK_SIZE_MB):
 
 
 def build_real_image(path, size_mb: int = DISK_SIZE_MB, populate_dir=None):
-    """Build a real, mountable ext2/3/4 image using mke2fs.
+    """Build a real, mountable, byte-reproducible ext2/3/4 image using mke2fs.
 
     Raises RuntimeError when mke2fs is unavailable. ``populate_dir`` (if given)
-    is copied onto the filesystem with ``mke2fs -d``.
+    is staged (sorted order, fixed mtime/ownership) and copied onto the
+    filesystem with ``mke2fs -d``; the source directory is not modified.
+
+    Determinism pins: filesystem UUID, directory hash seed, block size, and the
+    ``SOURCE_DATE_EPOCH``/``E2FSPROGS_FAKE_TIME`` timestamps. Same commit + same
+    e2fsprogs build -> same bytes. A different e2fsprogs version may still
+    produce different bytes (see docs/reproducibility.md).
     """
     mkfs = mke2fs_path()
     if not mkfs:
         raise RuntimeError("mke2fs is not available; cannot build a real filesystem")
 
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+
+    extended = []
+    if hash_seed_supported(mkfs):
+        extended.append(f"hash_seed={FIXED_HASH_SEED}")
+        # The root directory's owner is not taken from the staging tree.
+        extended.append(f"root_owner={FIXED_UID}:{FIXED_GID}")
+    else:
+        print("[WARN] mke2fs does not accept -E hash_seed; this image will NOT "
+              "be byte-reproducible (upgrade e2fsprogs for a deterministic build).")
+
     # Create the backing sparse file at the exact requested size.
     with open(path, "wb") as f:
         f.seek(size_mb * 1024 * 1024 - 1)
@@ -173,12 +326,47 @@ def build_real_image(path, size_mb: int = DISK_SIZE_MB, populate_dir=None):
     # CONFIG_FS_ENCRYPTION can still mount the filesystem, they just reject the
     # fscrypt ioctls. This is verified for the project's ext4/Linux LTS targets;
     # a fallback `mkfs.ext2` in mke2fs_path() may not accept -O encrypt.
-    command = [mkfs, "-q", "-F", "-t", "ext4", "-O", "encrypt", "-L", "nilos-data"]
-    if populate_dir:
-        command += ["-d", populate_dir]
-    command.append(path)
-    subprocess.run(command, check=True)
+    command = [mkfs, "-q", "-F", "-t", "ext4", "-b", str(BLOCK_SIZE),
+               "-O", "encrypt", "-L", "nilos-data",
+               "-U", FIXED_FS_UUID]
+    if extended:
+        command += ["-E", ",".join(extended)]
+
+    staging_tmp = None
+    try:
+        if populate_dir:
+            # Stage into a scratch tree so (a) the caller's directory is never
+            # mutated and (b) entries are created in sorted order, which is the
+            # order mke2fs -d sees through readdir(3).
+            staging_tmp = tempfile.mkdtemp(prefix="onuron-mkdisk-")
+            staged_root = os.path.join(staging_tmp, "root")
+            stage_tree(populate_dir, staged_root)
+            command += ["-d", staged_root]
+        command.append(path)
+        subprocess.run(command, check=True, env=reproducible_env())
+    finally:
+        if staging_tmp is not None:
+            shutil.rmtree(staging_tmp, ignore_errors=True)
     return path
+
+
+def check_real_image_reproducible(populate_dir, size_mb: int = 16):
+    """Build the real image twice from ``populate_dir`` and compare SHA-256.
+
+    Returns ``(ok, first_hash, second_hash)``. Callers are expected to have
+    checked that ``mke2fs`` and ``debugfs`` exist first.
+    """
+    with tempfile.TemporaryDirectory(prefix="onuron-real-repro-") as tmp:
+        digests = []
+        for name in ("first.img", "second.img"):
+            image = os.path.join(tmp, name)
+            build_real_image(image, size_mb=size_mb, populate_dir=populate_dir)
+            digest = hashlib.sha256()
+            with open(image, "rb") as f:
+                for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            digests.append(digest.hexdigest())
+    return (digests[0] == digests[1], digests[0], digests[1])
 
 
 def check_existing_image_validity(path: str, expected_size_mb: int = DISK_SIZE_MB) -> bool:
