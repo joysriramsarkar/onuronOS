@@ -9,6 +9,11 @@
 //   unmount + remount   (kernel keyring is dropped)
 //   wrong PIN must fail and leave the file locked
 //   correct PIN must make it readable; a second apply is idempotent
+//   nilkeyd fscrypt lock while a file is open -> reported "still resident",
+//                         exit 1, data stays readable
+//   nilkeyd fscrypt lock -> key evicted; open() of the file must now fail
+//   lock again           -> idempotent "already locked" success
+//   correct PIN again    -> key re-derived, file readable again
 //
 // PROBE: READY -> exit 0, PROBE: SKIP -> 77 (kernel/filesystem lacks fscrypt),
 // anything else -> 1. The harness parses the serial console, not the panic code.
@@ -165,6 +170,38 @@ static int run_nilkeyd(const char *sub, const char *pin, const char *dir) {
     return run_nilkeyd_at(sub, pin, dir, RECORD, SECRET);
 }
 
+/// `nilkeyd fscrypt lock [--dir <dir>]`: no PIN, evicts the key of each target.
+static int run_nilkeyd_lock(const char *dir) {
+    char *argv[8];
+    int n = 0;
+    argv[n++] = (char *)NILKEYD;
+    argv[n++] = (char *)"fscrypt";
+    argv[n++] = (char *)"lock";
+    if (dir) {
+        argv[n++] = (char *)"--dir";
+        argv[n++] = (char *)dir;
+    }
+    argv[n] = NULL;
+    int rc = run(argv);
+    say("PROBE: nilkeyd fscrypt lock%s%s -> exit %d\n", dir ? " " : "",
+        dir ? dir : "", rc);
+    return rc;
+}
+
+/// `nilkeyd fscrypt lock` with the default user-data target list, as nilshell
+/// calls it on an explicit lock (no --dir, no PIN).
+static int run_nilkeyd_defaults_lock(void) {
+    char *argv[4];
+    int n = 0;
+    argv[n++] = (char *)NILKEYD;
+    argv[n++] = (char *)"fscrypt";
+    argv[n++] = (char *)"lock";
+    argv[n] = NULL;
+    int rc = run(argv);
+    say("PROBE: nilkeyd fscrypt lock (defaults) -> exit %d\n", rc);
+    return rc;
+}
+
 /// Run with nilkeyd's default record/secret paths (on /data), as nilshell does
 /// at unlock. This is the path that must survive a reboot.
 static int run_nilkeyd_defaults(const char *sub, const char *pin, const char *dir) {
@@ -255,7 +292,36 @@ static void reboot_verify_phase(void) {
         say("PROBE: FAIL wrong plaintext after reboot unlock\n");
         finish(1);
     }
-    say("PROBE: READY fscrypt reboot-verify phase (PIN + persistent secret)\n");
+
+    // The production lock path: no PIN, default user-data target list. Then the
+    // same PIN must re-derive the key and read the file again.
+    if (run_nilkeyd_defaults_lock() != 0) {
+        say("PROBE: FAIL default-path lock after reboot\n");
+        finish(1);
+    }
+    f = open("/data/user/reboot.txt", O_RDONLY);
+    if (f >= 0) {
+        say("PROBE: FAIL reboot file readable after default-path lock\n");
+        finish(1);
+    }
+    say("PROBE: LOCKED (key evicted) after default-path lock\n");
+    if (run_nilkeyd_defaults("fscrypt", "1234", NULL) != 0) {
+        say("PROBE: FAIL unlock after default-path lock\n");
+        finish(1);
+    }
+    f = open("/data/user/reboot.txt", O_RDONLY);
+    if (f < 0) {
+        say("PROBE: FAIL reboot file unreadable after re-unlock: %s\n", strerror(errno));
+        finish(1);
+    }
+    memset(buf, 0, sizeof(buf));
+    n = read(f, buf, sizeof(buf) - 1);
+    close(f);
+    if (n != 13 || memcmp(buf, "reboot-secret", 13) != 0) {
+        say("PROBE: FAIL wrong plaintext after re-unlock\n");
+        finish(1);
+    }
+    say("PROBE: READY fscrypt reboot-verify phase (PIN + persistent secret, lock + unlock)\n");
     finish(0);
 }
 
@@ -385,12 +451,88 @@ int main(void) {
     }
     say("PROBE: UNLOCKED and read the encrypted file\n");
 
+    // ── Explicit lock while a file is still open: must NOT claim locked ──────
+    int held = open("/data/user/probe.txt", O_RDONLY | O_CLOEXEC);
+    if (held < 0) {
+        say("PROBE: FAIL reopen for busy lock test: %s\n", strerror(errno));
+        finish(1);
+    }
+    if (run_nilkeyd_lock("/data/user") == 0) {
+        say("PROBE: FAIL lock claimed success while a file was still open\n");
+        finish(1);
+    }
+    // The kernel kept the key because the file is open, so the data must still
+    // be readable through that handle (and the tool must say so).
+    char heldbuf[8] = {0};
+    if (pread(held, heldbuf, 6, 0) != 6 || memcmp(heldbuf, "secret", 6) != 0) {
+        say("PROBE: FAIL data was already unreadable during the busy lock\n");
+        finish(1);
+    }
+    say("PROBE: lock while a file is open reports the key is still resident\n");
+    close(held);
+
+    // ── Explicit lock with nothing open: the key must be evicted ─────────────
+    if (run_nilkeyd_lock("/data/user") != 0) {
+        say("PROBE: FAIL nilkeyd fscrypt lock did not evict the key\n");
+        finish(1);
+    }
+    f = open("/data/user/probe.txt", O_RDONLY);
+    int lock_errno = errno;
+    if (f >= 0) {
+        say("PROBE: FAIL file still readable after lock\n");
+        finish(1);
+    }
+    // Without the key the kernel cannot even decode the encrypted filename, so
+    // the lookup fails; on ext4 that is ENOENT (the directory reads as empty),
+    // while some filesystems/kernels report ENOKEY or EACCES. Any of the three
+    // proves the data is unreadable; an actual open() success does not.
+    if (lock_errno != ENOENT && lock_errno != ENOKEY && lock_errno != EACCES) {
+        say("PROBE: FAIL unexpected errno after lock: %s (want ENOENT/ENOKEY/EACCES)\n",
+            strerror(lock_errno));
+        finish(1);
+    }
+    say("PROBE: LOCKED (key evicted); read denied (%s)\n", strerror(lock_errno));
+
+    // Locking again is idempotent: success with no change, not an error.
+    if (run_nilkeyd_lock("/data/user") != 0) {
+        say("PROBE: FAIL locking an already-locked directory was an error\n");
+        finish(1);
+    }
+    say("PROBE: lock is idempotent (already locked, no change)\n");
+
+    // A wrong PIN after eviction is still refused (no key re-added).
+    if (run_nilkeyd("fscrypt", "9999", "/data/user") == 0) {
+        say("PROBE: FAIL nilkeyd accepted a wrong PIN after eviction\n");
+        finish(1);
+    }
+    say("PROBE: wrong PIN refused after eviction\n");
+
+    // The correct PIN must re-derive the key from the PIN + persistent device
+    // secret and make the file readable again.
+    if (run_nilkeyd("fscrypt", "1234", "/data/user") != 0) {
+        say("PROBE: FAIL nilkeyd fscrypt could not unlock after eviction\n");
+        finish(1);
+    }
+    f = open("/data/user/probe.txt", O_RDONLY);
+    if (f < 0) {
+        say("PROBE: FAIL file unreadable after re-unlock: %s\n", strerror(errno));
+        finish(1);
+    }
+    memset(buf, 0, sizeof(buf));
+    n = read(f, buf, sizeof(buf) - 1);
+    close(f);
+    if (n != 6 || memcmp(buf, "secret", 6) != 0) {
+        say("PROBE: FAIL unexpected plaintext after eviction unlock\n");
+        finish(1);
+    }
+    say("PROBE: UNLOCKED after eviction and read the file\n");
+
     // Idempotent re-apply while already unlocked (GET_POLICY + same key).
     if (run_nilkeyd("fscrypt", "1234", "/data/user") != 0) {
         say("PROBE: FAIL second apply while unlocked was not idempotent\n");
         finish(1);
     }
-    say("PROBE: READY fscrypt v2 + nilkeyd init/apply/lock/unlock verified\n");
+    say("PROBE: READY fscrypt v2 eviction/idempotence/unlock verified\n");
     finish(0);
     return 0;
 }
