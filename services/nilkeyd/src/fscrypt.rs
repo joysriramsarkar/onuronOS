@@ -12,8 +12,9 @@
 // image is exercised by the Linux gate, not on a Windows dev host.
 //
 // Note: setting an fscrypt policy encrypts *newly created* files in the
-// directory; it does not retroactively encrypt existing files. Apply it before
-// /data is populated.
+// directory; it does not retroactively encrypt existing files, and the kernel
+// rejects a policy on a non-empty directory (ENOTEMPTY). Apply it before the
+// target is populated (at OOBE/unlock on a fresh device).
 
 use sha2::{Digest, Sha256};
 
@@ -60,6 +61,35 @@ impl FscryptResult {
             detail: detail.into(),
             key_identifier_hex: Some(hex(&id)),
         }
+    }
+}
+
+/// What applying a policy should do given the directory's current policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyAction {
+    /// No policy yet: add the key and set our v2 policy.
+    Set,
+    /// Already encrypted with the very same master key: idempotent success.
+    AlreadyApplied,
+    /// Encrypted with a different key: do not pretend the data is readable.
+    Conflict,
+    /// A v1/unknown policy: fscrypt v2 is required, do not silently "succeed".
+    LegacyUnsupported,
+}
+
+/// Decide what to do with an existing policy. `None` means the directory is not
+/// encrypted (`FS_IOC_GET_ENCRYPTION_POLICY_EX` returned `ENODATA`).
+///
+/// This is pure so the conflict/legacy decisions are testable off Linux.
+pub fn decide_policy(
+    existing: Option<(u8, [u8; FSCRYPT_KEY_IDENTIFIER_SIZE])>,
+    wanted: &[u8; FSCRYPT_KEY_IDENTIFIER_SIZE],
+) -> PolicyAction {
+    match existing {
+        None => PolicyAction::Set,
+        Some((FSCRYPT_POLICY_V2, id)) if &id == wanted => PolicyAction::AlreadyApplied,
+        Some((FSCRYPT_POLICY_V2, _)) => PolicyAction::Conflict,
+        Some(_) => PolicyAction::LegacyUnsupported,
     }
 }
 
@@ -130,6 +160,9 @@ mod linux {
         23,
         std::mem::size_of::<FscryptAddKeyArg>(),
     );
+    /// `FS_IOC_GET_ENCRYPTION_POLICY_EX` is encoded against the 9-byte
+    /// `{ __u64 policy_size; union { ... } }` header, not the 32-byte struct.
+    pub const FS_IOC_GET_ENCRYPTION_POLICY_EX: libc::c_ulong = ioc(IOC_READ | IOC_WRITE, 22, 9);
 
     /// Matches `struct fscrypt_key_specifier` (40 bytes: type, reserved,
     /// 32-byte union).
@@ -167,9 +200,42 @@ mod linux {
         pub master_key_identifier: [u8; super::FSCRYPT_KEY_IDENTIFIER_SIZE],
     }
 
+    /// Matches `struct fscrypt_get_policy_ex_arg`: policy_size + the largest
+    /// policy union member (v2, 24 bytes).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct FscryptGetPolicyExArg {
+        pub policy_size: u64,
+        pub policy: [u8; 24],
+    }
+
     const _: () = assert!(std::mem::size_of::<FscryptKeySpecifier>() == 40);
     const _: () = assert!(std::mem::size_of::<FscryptAddKeyArg>() == 80);
     const _: () = assert!(std::mem::size_of::<FscryptPolicyV2>() == 24);
+    const _: () = assert!(std::mem::size_of::<FscryptGetPolicyExArg>() == 32);
+
+    /// Read the directory's current policy. `Ok(None)` means "not encrypted"
+    /// (the kernel returns `ENODATA`). The version is at union offset 0 and the
+    /// v2 identifier at union offset 8 (`fscrypt_policy_v2` layout).
+    fn get_policy(
+        fd: std::os::unix::io::RawFd,
+    ) -> std::io::Result<Option<(u8, [u8; super::FSCRYPT_KEY_IDENTIFIER_SIZE])>> {
+        let mut arg = FscryptGetPolicyExArg {
+            policy_size: std::mem::size_of::<FscryptPolicyV2>() as u64,
+            policy: [0u8; 24],
+        };
+        let ret = unsafe { libc::ioctl(fd, FS_IOC_GET_ENCRYPTION_POLICY_EX as _, &mut arg) };
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENODATA) {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        let mut id = [0u8; super::FSCRYPT_KEY_IDENTIFIER_SIZE];
+        id.copy_from_slice(&arg.policy[8..8 + super::FSCRYPT_KEY_IDENTIFIER_SIZE]);
+        Ok(Some((arg.policy[0], id)))
+    }
 
     fn unsupported(op: &str, err: std::io::Error) -> FscryptResult {
         let reason = match err.raw_os_error() {
@@ -186,6 +252,10 @@ mod linux {
                 )
             }
             Some(libc::EINVAL) => format!("{} unsupported: invalid fscrypt configuration", op),
+            Some(libc::ENOTEMPTY) => format!(
+                "{} failed: directory is not empty; existing plaintext cannot be retroactively encrypted",
+                op
+            ),
             Some(libc::EPERM) => format!("{} unsupported: requires root/CAP_SYS_ADMIN", op),
             _ => format!("{} failed: {}", op, err),
         };
@@ -234,6 +304,35 @@ mod linux {
         let mut identifier = [0u8; super::FSCRYPT_KEY_IDENTIFIER_SIZE];
         identifier.copy_from_slice(&buf[8..8 + super::FSCRYPT_KEY_IDENTIFIER_SIZE]);
 
+        // Idempotence is not enough: an EEXIST must be distinguishable from
+        // "already encrypted with *this* key". A different key means the data
+        // is unreadable, and reporting success would be a lie.
+        let existing = match get_policy(fd) {
+            Ok(v) => v,
+            Err(e) => return unsupported("FS_IOC_GET_ENCRYPTION_POLICY_EX", e),
+        };
+        match super::decide_policy(existing, &identifier) {
+            super::PolicyAction::AlreadyApplied => {
+                return FscryptResult::applied(
+                    format!("{} already uses this fscrypt v2 key", dir.display()),
+                    identifier,
+                )
+            }
+            super::PolicyAction::Conflict => {
+                return FscryptResult::unsupported(format!(
+                    "{} is encrypted with a different key; refusing to report success",
+                    dir.display()
+                ))
+            }
+            super::PolicyAction::LegacyUnsupported => {
+                return FscryptResult::unsupported(format!(
+                    "{} uses a v1/unknown encryption policy; fscrypt v2 is required",
+                    dir.display()
+                ))
+            }
+            super::PolicyAction::Set => {}
+        }
+
         let policy = FscryptPolicyV2 {
             version: super::FSCRYPT_POLICY_V2,
             contents_encryption_mode: super::FSCRYPT_MODE_AES_256_XTS,
@@ -248,11 +347,21 @@ mod linux {
         if ret < 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EEXIST) {
-                // The directory already carries a policy.
-                return FscryptResult::applied(
-                    format!("fscrypt policy already present on {}", dir.display()),
-                    identifier,
-                );
+                // A concurrent writer won the race: verify what landed instead
+                // of assuming it used our key.
+                return match get_policy(fd) {
+                    Ok(existing) => match super::decide_policy(existing, &identifier) {
+                        super::PolicyAction::AlreadyApplied => FscryptResult::applied(
+                            format!("{} already uses this fscrypt v2 key", dir.display()),
+                            identifier,
+                        ),
+                        _ => FscryptResult::unsupported(format!(
+                            "{} acquired a policy that does not match this key",
+                            dir.display()
+                        )),
+                    },
+                    Err(e) => unsupported("FS_IOC_GET_ENCRYPTION_POLICY_EX", e),
+                };
             }
             return unsupported("FS_IOC_SET_ENCRYPTION_POLICY", err);
         }
@@ -296,13 +405,40 @@ mod tests {
         assert!(result.detail.contains("Linux-only"), "{}", result.detail);
     }
 
+    #[test]
+    fn deciding_on_an_existing_policy_never_confuses_keys() {
+        let wanted = [0x11u8; FSCRYPT_KEY_IDENTIFIER_SIZE];
+        assert_eq!(decide_policy(None, &wanted), PolicyAction::Set);
+
+        let same = [0x11u8; FSCRYPT_KEY_IDENTIFIER_SIZE];
+        assert_eq!(
+            decide_policy(Some((FSCRYPT_POLICY_V2, same)), &wanted),
+            PolicyAction::AlreadyApplied
+        );
+
+        let different = [0x22u8; FSCRYPT_KEY_IDENTIFIER_SIZE];
+        assert_eq!(
+            decide_policy(Some((FSCRYPT_POLICY_V2, different)), &wanted),
+            PolicyAction::Conflict
+        );
+
+        // Real fscrypt_policy_v1::version is 0, not 1.
+        assert_eq!(
+            decide_policy(Some((0, [0u8; FSCRYPT_KEY_IDENTIFIER_SIZE])), &wanted),
+            PolicyAction::LegacyUnsupported
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn kernel_struct_sizes_match() {
         assert_eq!(std::mem::size_of::<linux::FscryptKeySpecifier>(), 40);
         assert_eq!(std::mem::size_of::<linux::FscryptAddKeyArg>(), 80);
         assert_eq!(std::mem::size_of::<linux::FscryptPolicyV2>(), 24);
+        assert_eq!(std::mem::size_of::<linux::FscryptGetPolicyExArg>(), 32);
         assert_eq!(linux::FS_IOC_SET_ENCRYPTION_POLICY, 0x800C_6613);
         assert_eq!(linux::FS_IOC_ADD_ENCRYPTION_KEY, 0xC050_6617);
+        // _IOWR('f', 22, __u8[9]) — size 9, not 32.
+        assert_eq!(linux::FS_IOC_GET_ENCRYPTION_POLICY_EX, 0xC009_6616);
     }
 }

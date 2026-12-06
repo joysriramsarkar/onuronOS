@@ -1291,7 +1291,6 @@ dependencies = [
 name = "nilinit"
 version = "0.1.0"
 dependencies = [
- "hex",
  "libc",
  "nilprotocol",
  "nilsd",

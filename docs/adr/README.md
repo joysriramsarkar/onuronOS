@@ -59,6 +59,13 @@ How will the decision be tested or falsified?
 | [ADR-0011](./0011-shell-visual-language-2.md) | Shell visual language 2.0 (“নীল-শাঁখা”) | Accepted | 2026-11-14 |
 | [ADR-0012](./0012-four-themes-recents-tap.md) | Four Themes & Recents Tap Semantics | Accepted | 2026-11-25 |
 | [ADR-0013](./0013-openharmony-inspired-shell-and-services.md) | OpenHarmony-inspired Shell UX, Distributed Continuity, and Indian/Global OS Standards | Accepted | 2026-12-02 |
+| [ADR-0014](./0014-nil-native-capabilities.md) | NilLang Native Capabilities (`@Native`) and the First Host Binding | Accepted | 2026-12-05 |
+| [ADR-0015](./0015-nilsend-packaging-and-session.md) | NilSend Packaging, Matrix Session, and Non-Blocking Terminal Work | Accepted | 2026-12-05 |
+| [ADR-0016](./0016-nillang-handlers-and-expressions.md) | NilLang Statements, Expressions and Event Handlers | Accepted | 2026-12-05 |
+| [ADR-0017](./0017-android-container-vs-vm.md) | Android Compatibility — Container-First, VM Only as a Fallback | Accepted | 2026-12-05 |
+| [ADR-0018](./0018-sandbox-fail-closed-and-attack-harness.md) | Sandbox Fail-Closed Policy and the Adversarial Harness | Accepted | 2026-12-05 |
+| [ADR-0019](./0019-fscrypt-unlock-time.md) | fscrypt v2 Applies at PIN Unlock, Not at Boot | Accepted | 2026-12-05 |
+| [ADR-0020](./0020-background-apps-helper-process.md) | Background Apps Spawn Through a Helper Process | Accepted | 2026-12-05 |
 
 Do not use ADRs to silently override the canonical architecture. A decision that
 changes a fixed architectural choice requires explicit maintainer approval.

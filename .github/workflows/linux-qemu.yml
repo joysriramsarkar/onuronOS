@@ -23,6 +23,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools qemu-system-x86 python3 e2fsprogs squashfs-tools
       - name: Workspace tests
         run: cargo test --workspace --all-targets
+      - name: Sandbox escape-resistance harness (root namespaces)
+        # Runs the C2 attack cases against a real sandbox. A SKIP (77) would
+        # silently weaken the gate, so the runner must actually execute them.
+        run: |
+          cargo build -p nilrt --bin nilrt-sandbox-attack
+          sudo env "PATH=$PATH" python3 build/sandbox-attack-test.py
       - name: Build & harness unit tests
         run: python3 -m unittest discover -s build -p "test_*.py"
       - name: Workspace lint
@@ -41,6 +47,15 @@ jobs:
       - name: QEMU end-to-end reboot persistence test
         timeout-minutes: 3
         run: python3 build/qemu-persistence-test.py
+      - name: QEMU fscrypt v2 + nilkeyd unlock test
+        # Real ext4 -O encrypt disk; drives the actual nilkeyd CLI through
+        # init -> apply -> lock -> wrong PIN -> unlock -> idempotent re-apply.
+        timeout-minutes: 8
+        run: python3 build/fscrypt-probe.py
+      - name: QEMU soak smoke (RSS/FD/process stability)
+        # Short gate for the F3 harness; the scheduled workflow runs it for 4h.
+        timeout-minutes: 6
+        run: python3 build/qemu-soak.py --duration 45 --interval 5
       # The recovery decision logic is arch-neutral userspace; it is wired into
       # the x86_64 leg to keep the aarch64 job's runtime bounded.
       - name: QEMU recovery-path test (flag, boot counter, factory reset, corrupt disk)

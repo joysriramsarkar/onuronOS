@@ -13,9 +13,9 @@ To keep architectural claims transparent and verifiable, every security subsyste
 |---|---|---|---|
 | **Package Signing (`nilpkg`)** | **Implemented** (Automated tests) | Ed25519 signature + SHA-256 payload digest + safe tar/zip extraction (`pkg/nilpkg/src/extract.rs`). Verified by 45+ unit/integration tests. | Hardware token / HSM signing not yet wired. |
 | **Permission Broker (`nilrt`)** | **Implemented** (Automated tests) | Per-app capability grants with atomic persistence, TTL auto-revocation, and path/device glob checks (`runtime/nilrt/src/permbroker.rs`). | Interactive UI prompt in `nilshell` is console/simulator-based. |
-| **Linux Namespaces (`nilrt`)** | **Implemented** (Linux/QEMU) | `CLONE_NEWPID`, `CLONE_NEWNS`, `CLONE_NEWNET`, `CLONE_NEWIPC` isolation (`runtime/nilrt/src/sandbox.rs`). | Host-side Windows simulator (`nilsim`) uses per-app WebView2 user-data directories instead of Linux namespaces. |
+| **Linux Namespaces (`nilrt`)** | **Implemented** (Linux/QEMU) | `CLONE_NEWPID`, `CLONE_NEWNS`, `CLONE_NEWNET`, `CLONE_NEWIPC`, `CLONE_NEWUTS` isolation (`runtime/nilrt/src/sandbox.rs`). The adversarial harness `build/sandbox-attack-test.py` (root; 5 cases) proves a fresh `/proc`, hidden `/sys`, private `/tmp` and `/dev/shm`, a detached old root, uid/gid drop, network denial without the permission, and strict fail-closed setup. | Host-side Windows simulator (`nilsim`) uses per-app WebView2 user-data directories instead of Linux namespaces. No physical device has run the namespace path. |
 | **SELinux Policy (`security/selinux`)** | **Functional Prototype** | CIL policy modules (`00-base.cil`..`90-neverallow.cil`) audited in CI (`build/test_selinux_audit.py`) and runtime mode probe in `nilrt`. | Full enforcing mode across all hardware device nodes is a release-hardening milestone. |
-| **Storage Encryption (`nilkeyd`)** | **Functional Prototype** | Software key-wrapping (AES-256-GCM / Argon2 / SHA-256) + Linux `fscrypt v2` kernel ioctl bindings (`services/nilkeyd/src/fscrypt.rs`, `nilinit/src/fscrypt.rs`). | Active fscrypt directory encryption requires an fscrypt-enabled ext4 partition; on non-fscrypt/tmpfs storage, protection is key-wrapping only. Hardware TEE derivation is planned. |
+| **Storage Encryption (`nilkeyd`)** | **Functional Prototype** (QEMU-verified) | PIN + device-secret wrapped master key (AES-256-GCM / Argon2) and a Linux `fscrypt v2` policy applied by `nilkeyd` at PIN unlock (`FS_IOC_ADD_ENCRYPTION_KEY`, `FS_IOC_GET/SET_ENCRYPTION_POLICY`) to the user-data dirs. `build/fscrypt-probe.py` boots a real ext4 `-O encrypt` disk and drives the real CLI through init → apply → lock → wrong PIN → unlock → idempotent re-apply → different-key refusal. | Applies to newly created files only; a device with existing plaintext needs a factory reset/migration. The device secret is a file (`0400`), not a TEE. Not every legacy `/data` path is migrated to the encrypted targets. No physical device has run it. |
 | **Verified Boot (`vbmeta` / A-B)** | **Experimental** | `mkvbmeta.py`, preflight checks, and `nilupd` signed A/B slot transactions (`services/nilupd`). | Bootloader root-of-trust fuse locking on physical reference hardware is not yet enabled. |
 
 ---
@@ -45,16 +45,18 @@ security/selinux/
 Every native and third-party application runs inside an isolated sandbox managed by the `nilrt` runtime:
 
 1. **Linux Namespaces**:
-   - `CLONE_NEWPID`: Process cannot see other processes on the host.
-   - `CLONE_NEWNS`: Private mount namespace with only required directories exposed.
-   - `CLONE_NEWNET`: Network access restricted unless explicitly granted by permission broker.
-   - `CLONE_NEWIPC`: Isolated inter-process communication queues.
+   - `CLONE_NEWPID`: Process cannot see other processes on the host, and is PID 1 in its namespace.
+   - `CLONE_NEWNS`: Private mount namespace. A fresh `/proc` is mounted after the PID namespace, `/sys` is hidden behind an empty read-only tmpfs (or a read-only sysfs), and `/tmp` plus `/dev/shm` are private, non-executable tmpfs mounts.
+   - `CLONE_NEWNET`: Network access restricted unless explicitly granted by the permission broker.
+   - `CLONE_NEWIPC` / `CLONE_NEWUTS`: Isolated IPC queues and hostname.
+   - With an app rootfs, `pivot_root` establishes a new root and the old root is detached at `/.nilrt-old-root`; a failed detach aborts the launch instead of leaving the host root reachable.
 2. **Seccomp-BPF Filters**:
-   - Blacklists dangerous system calls (`ptrace`, `kexec_load`, `bpf`, `reboot`).
-   - Limits file descriptor manipulations and raw socket creations (~110 syscall allowlist).
+   - An allowlist (~114 syscalls on x86_64), not a blacklist; unknown syscalls return `EPERM`. `arch_prctl` (glibc TLS setup) is required for a dynamically linked app to start; `sigaltstack` keeps the stack-overflow guard working. The filter also checks `seccomp_data.arch` first and kills a process that tries a compat/non-native ABI (e.g. `int 0x80`), so 32-bit syscall-number collisions cannot bypass the allowlist.
 3. **Permission Broker (`permbroker`)**:
    - Capabilities (`camera`, `microphone`, `location`, `contacts`, `phone`, `sms`, `bluetooth`, `network`, `storage`, `notifications`) must be brokered over UNIX socket requests to `nilrt`.
    - Permissions support `DENIED`, `GRANTED`, and `GRANTED_WHILE_IN_USE` with 7-day auto-revocation.
+   - Strict enforcement fails closed: a failed `/sys` mask, denied-device mask, or `PR_SET_NO_NEW_PRIVS` aborts the launch rather than running with the restriction missing.
+4. **Adversarial verification**: `runtime/nilrt/src/bin/nilrt-sandbox-attack.rs` attacks the sandbox from inside, and `build/sandbox-attack-test.py` runs it as root (CI gate; exits 77 when root namespaces are unavailable). See ADR-0018 for the findings this harness made real.
 
 ---
 
@@ -71,11 +73,12 @@ All `.nilax` packages must be cryptographically signed by an enrolled developer 
 
 Data at rest is secured via a defense-in-depth model combining credential-bound key wrapping and native Linux `fscrypt v2`:
 - **Active Data Protection**: Device master keys are wrapped with AEAD (AES-256-GCM / Argon2 / SHA-256) bound to the device secret fingerprint and user PIN. Unwrapping requires the valid credential and matches device credentials.
-- **Kernel Directory Encryption (`fscrypt v2`)**: `nilkeyd` and `nilinit` provide direct Linux kernel ioctl bindings (`FS_IOC_ADD_ENCRYPTION_KEY` and `FS_IOC_SET_ENCRYPTION_POLICY`) for AES-256-XTS (contents) and AES-256-CTS (filenames). When booted on an ext4 filesystem formatted with encryption flags, native directory encryption is active. On ephemeral tmpfs or filesystems without kernel fscrypt support, protection defaults to user-space key wrapping without claiming false kernel encryption.
-- Keys are managed at runtime by `nilkeyd`:
-  - Enrolled and unsealed on initial unlock.
-  - Automatically evicted from memory on device lock or timeout.
-  - Per-app directory separation ensures isolated application storage boundaries.
+- **Kernel Directory Encryption (`fscrypt v2`)**: `nilkeyd` drives the kernel ioctls (`FS_IOC_ADD_ENCRYPTION_KEY`, `FS_IOC_GET_ENCRYPTION_POLICY_EX`, `FS_IOC_SET_ENCRYPTION_POLICY`) for AES-256-XTS contents and AES-256-CTS filenames.
+  - **Unlock-time, not boot-time.** The key is PIN-derived, so boot cannot apply it. `/data` mounts with user-data dirs locked; `nilinit` logs that fact and claims no encryption. On OOBE PIN creation and on every successful lockscreen verification, `nilshell` runs `nilkeyd fscrypt`; the daemon unwraps the master key and applies the policy. The raw key never crosses the daemon socket.
+  - **Idempotent and key-aware.** Before setting a policy, nilkeyd reads the directory's policy. The same key identifier is a success (a reboot re-adds the key); a different identifier is a failure, never a false success; v1/unknown policies are rejected. `EEXIST` is re-verified, not assumed.
+  - **Targets**: `/data/user`, `/data/data`, `/data/notes`, `/data/sms`, `/data/contacts`, `/data/calls`, `/data/media`, `/data/dcim`, `/data/music`, `/data/vpn`. Boot metadata (`/data/system`, `/data/nilos`, `/data/config`) and installed code (`/data/app`) are deliberately excluded.
+  - **Verified** by `build/fscrypt-probe.py` in QEMU: the pinned kernel mounts a real ext4 `-O encrypt` disk and the real `nilkeyd` binary must complete init → apply → lock → wrong-PIN refusal → unlock → idempotent re-apply → different-key refusal. A second two-boot phase uses the default `/data/nilos` record and `/data/nilos/device.secret` (0400): boot 2 must still be locked and the same PIN must unlock it. That phase caught the device secret being stored on `/metadata` (tmpfs), which made the record undecryptable after a reboot. A kernel/filesystem without `CONFIG_FS_ENCRYPTION` exits 77 (SKIP), never a pass.
+- **Limits**: fscrypt encrypts files created after the policy is set; existing plaintext directories cannot be retrofitted without a factory reset or a migration tool. The master key is unwrapped to `/run/nilos/master.key` (`0600`, tmpfs) and removed on reboot; explicit lock-time eviction, TEE-backed device secrets, and full per-UID home migration are not implemented yet. The device secret is a plain `0400` file next to the record, not a hardware-backed key.
 
 ---
 

@@ -5,13 +5,13 @@
 ## বর্তমান অবস্থা
 - nilinit PID1 (mount/cgroup/SELinux/services.toml/supervision/recovery) + 30 সার্ভিস (policy-lib + `ONUR` IPC) + QEMU headless smoke (`boot completed` + healthy) + ext4 persistence (2-boot) — সব unit-tested, QEMU-স্তরে বিশ্বাসযোগ্য।
 - HAL পাতলা (C-ABI) + `runtime/nilhal` + FakeHAL; shell dual (Rust OOBE/PIN + legacy C); `nilui-gpu` DRM dumb-buffer।
-- ফাঁক: recovery/no-silent-tmpfs, live-boot IPC audit/sandbox-attack, nilkeyd→nilinit fscrypt wiring, ref-board NOT VALIDATED, nilupd HTTPS/power-cut, 24h soak, Android-compat placeholder।
+- ফাঁক: sandbox-এর পরের ধাপ (user-ns/SELinux diye ptrace, devices cgroup), fscrypt-এর lock-time key eviction/TEE/legacy-dir migration, ref-board NOT VALIDATED, nilupd HTTPS/power-cut, 24h soak, Android-compat placeholder।
 
 ## পরের 6 (docs/improvement-plan ক্রমে)
 1. `linux-qemu.yml` clean-runner-এ সবুজ (musl + `cargo test` + `qemu-smoke.py`) + failing-test gate।
 2. Recovery QEMU-তে: `onuron.recovery=1`, 3-fail counter, corrupt-disk warning (silent tmpfs নয়)।
-3. Live-boot IPC audit + sandbox attack (CWD/proc/sys/ptrace/device leak বন্ধ, legitimate denial ফিক্স)।
-4. nilkeyd→nilinit fscrypt (real `/data` + PIN-rewrap + recovery doc)।
+3. Live-boot IPC audit (সবুজ) + sandbox attack harness (সবুজ); বাকি: ptrace-এর জন্য user-ns/SELinux ও devices cgroup।
+4. ✅ fscrypt v2 unlock-time handoff (`nilkeyd fscrypt` after PIN), real ext4 `-O encrypt`-এ QEMU-verified (ADR-0019); বাকি lock-time eviction, TEE, legacy plaintext migration।
 5. `qemu-aarch64 -M virt` বুট + `docs/reference-board.md` HW matrix শুরু।
 6. Release hardening: nilupd HTTPS + power-cut test, kernel digest-pin, 24h soak (RSS/FD/proc), `mke2fs` determinism।
 
@@ -24,4 +24,9 @@
 - [x] 22 Oct: হেডলেস যাচাই — `nilsim --export-ui <dir>` (সব স্ক্রিন, দুই থিম) ও `nilsim --selftest` (১১টি চেক: রাউটিং, টগল, স্লাইডার, পিন, নোট persist, ব্যাকআপ, আপডেট, prefs)। `cargo test -p nilsim` → ৩টি টেস্ট পাস।
 - [x] 22 Oct: সেটিংস persist (`/etc/prefs.json`), অ্যাপ ড্রয়ার (ক্যামেরা/মিউজিক), এজ-জেসচার ও কীবোর্ড শর্টকাট (F1–F7, Esc=ব্যাক, Ctrl+Q=প্রস্থান)।
 - [ ] `cargo test` (দ্রুত) + ফলাফল রেকর্ড; QEMU শুধু পরিবেশ থাকলে।
+- [x] 5 Dec: `build/` পুনরুদ্ধার + `build/android/` হ্যারনেস পুনর্নির্মাণ ও বাস্তবে যাচাই — binderfs probe READY (0) / pinned Alpine SKIP (77), container launch ও nilinit-supervised boot দুটোই PASS; `cargo test --workspace` 651 passed, `nilsim --selftest` 37/37, clippy 0 warning।
+- [x] 5 Dec: F3 soak harness — `nilsoak` (guest `/proc` RSS/FD/proc samples) + `build/qemu-soak.py`; CI-তে ৪৫s smoke, `.github/workflows/soak.yml`-এ সাপ্তাহিক ৪h (hosted runner-এর ৬h সীমা); ২৪h self-hosted run এখনও চালানো হয়নি।
+- [x] 5 Dec: E1 memory limit ও background — `LaunchSpec::memory_limit_bytes` → child `RLIMIT_AS`; `lifecycle::launch_background` এখন `nilrt-sandbox-helper` process দিয়ে unshare/mount করে app pid pipe-এ রিপোর্ট করে, তাই supervisor-এর `/proc`/`/tmp` অপরিবর্তিত থাকে; `SandboxedChild` suspend/resume/kill/wait; real-namespace ও CI-fallback দুই পথেই টেস্ট পাস (ADR-0020)।
+- [x] 5 Dec: C4 fscrypt unlock wiring — boot-এ PIN নেই, তাই `nilinit` আর ভুয়া key request করে না; OOBE/লক-স্ক্রিন PIN-এর পরে `nilkeyd fscrypt` user-data ডিরেক্টরিতে v2 policy বসায়, `GET_POLICY_EX` দিয়ে same-key idempotent ও different-key refusal নিশ্চিত করে। `build/fscrypt-probe.py` pinned kernel + real ext4 `-O encrypt`-এ আসল `nilkeyd` চালিয়ে init→apply→lock→wrong-PIN→unlock→idempotent→different-key যাচাই করে (PASS), আর দুই-বুট phase-এ default path দিয়ে reboot-এর পরেও unlock প্রমাণ করে; এতে ধরা পড়ে device secret `/metadata` (tmpfs)-এ থাকায় প্রতি বুটে বদলে যেত — এখন `/data/nilos/device.secret` (0400)। `mkdisk.py` এখন `-O encrypt` দেয়। ADR-0019।
+- [x] 5 Dec: C2 sandbox attack harness (`nilrt-sandbox-attack` + `build/sandbox-attack-test.py`, root-এ চলে, নাহলে 77) — বাস্তব চারটি বাগ ধরা পড়ে ও ঠিক হয়: পুরোনো root কখনও detach হচ্ছিল না (`/.nilrt-old-root` দিয়ে host root খোলা থাকত), `/dev/shm` host-এর সঙ্গে share হত, seccomp-এ `arch_prctl` না থাকায় strict app-ই চালু হত না, আর `/sys`/device mask ব্যর্থ হলে fail-open ছিল। প্রতিটি fix fail-before/pass-after যাচাই করা; CI gate + ADR-0018।
 - [x] 13 Oct: `nilsim/` আর্কাইভ প্রস্তাব **বাতিল (ADR)** — Rust desktop sim বনাম Go app-runtime emulator ভিন্ন স্তর; দেখুন `onuron_project/specs/simulation.md`।

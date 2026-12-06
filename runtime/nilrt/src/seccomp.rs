@@ -21,6 +21,18 @@ mod linux {
     const BPF_RET: u16 = 0x06;
     const BPF_K: u16 = 0x00;
 
+    // Offset of `arch` in `struct seccomp_data` (the syscall number is at 0).
+    const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
+
+    // seccomp_data.arch values (audit.h). A 64-bit process can issue compat
+    // `int 0x80` syscalls whose 32-bit numbers collide with the x86-64
+    // allowlist (i386 mount=21 collides with x86-64 access=21, etc.). Reject
+    // any other ABI instead of comparing numbers alone.
+    #[cfg(target_arch = "x86_64")]
+    const AUDIT_ARCH_NATIVE: u32 = 0xC000_003E;
+    #[cfg(target_arch = "aarch64")]
+    const AUDIT_ARCH_NATIVE: u32 = 0xC000_00B7;
+
     pub const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
     pub const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM
     pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
@@ -55,6 +67,45 @@ mod linux {
             jf: 0,
             k: SECCOMP_DATA_NR_OFFSET,
         }
+    }
+
+    /// Load `seccomp_data.arch` into the accumulator.
+    const fn load_arch() -> SockFilter {
+        SockFilter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_DATA_ARCH_OFFSET,
+        }
+    }
+
+    /// A three-instruction prefix that kills the process on any ABI other than
+    /// the native one, before the syscall-number allowlist is consulted.
+    const fn arch_guard() -> [SockFilter; 3] {
+        [
+            load_arch(),
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 1, // native ABI: skip the kill and continue
+                jf: 0, // foreign ABI: fall through to the kill
+                k: AUDIT_ARCH_NATIVE,
+            },
+            ret(SECCOMP_RET_KILL_PROCESS),
+        ]
+    }
+
+    /// Build the full BPF program. Pure so the arch guard can be unit-tested.
+    pub fn build_filter() -> Vec<SockFilter> {
+        use nr::ALLOWED_SYSCALLS;
+        let mut filter: Vec<SockFilter> = arch_guard().to_vec();
+        filter.push(load_syscall_nr());
+        for &nr in ALLOWED_SYSCALLS {
+            let pair = allow_if(nr);
+            filter.push(pair[0]);
+            filter.push(pair[1]);
+        }
+        filter.push(ret(SECCOMP_RET_ERRNO_EPERM));
+        filter
     }
 
     /// Build a BPF instruction: if accumulator == nr then allow, else skip.
@@ -152,6 +203,8 @@ mod linux {
         pub const RMDIR: u32 = 84;
         pub const UNLINK: u32 = 87;
         pub const READLINK: u32 = 89;
+        pub const ARCH_PRCTL: u32 = 158;
+        pub const SIGALTSTACK: u32 = 131;
         pub const CHMOD: u32 = 90;
         pub const CHOWN: u32 = 92;
         pub const UMASK: u32 = 95;
@@ -266,6 +319,14 @@ mod linux {
             RMDIR,
             UNLINK,
             READLINK,
+            // glibc's dynamic loader sets up thread-local storage with
+            // arch_prctl(ARCH_SET_FS). Blocking it kills every dynamically
+            // linked app at startup with "Cannot allocate TLS block" (found by
+            // build/sandbox-attack-test.py, not by reading the list).
+            ARCH_PRCTL,
+            // Rust/glibc install a SIGSEGV alternate stack; denying it only
+            // disables the stack-overflow guard, but a real app should keep it.
+            SIGALTSTACK,
             CHMOD,
             CHOWN,
             UMASK,
@@ -378,6 +439,7 @@ mod linux {
         pub const SCHED_YIELD: u32 = 124;
         pub const KILL: u32 = 129;
         pub const TGKILL: u32 = 131;
+        pub const SIGALTSTACK: u32 = 132;
         pub const RT_SIGACTION: u32 = 134;
         pub const RT_SIGPROCMASK: u32 = 135;
         pub const RT_SIGRETURN: u32 = 139;
@@ -480,6 +542,7 @@ mod linux {
             SCHED_YIELD,
             KILL,
             TGKILL,
+            SIGALTSTACK,
             RT_SIGACTION,
             RT_SIGPROCMASK,
             RT_SIGRETURN,
@@ -543,17 +606,8 @@ mod linux {
                 ));
             }
 
-            // ── Build the BPF program ─────────────────────────────────────────
-            let mut filter: Vec<SockFilter> = vec![load_syscall_nr()];
-
-            for &nr in ALLOWED_SYSCALLS {
-                let pair = allow_if(nr);
-                filter.push(pair[0]);
-                filter.push(pair[1]);
-            }
-
-            // Default: deny with EPERM (not kill) so failures are auditable
-            filter.push(ret(SECCOMP_RET_ERRNO_EPERM));
+            // ── Build the BPF program (arch guard + syscall allowlist) ────────
+            let filter = build_filter();
 
             // ── Install the filter via prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER) ──
             let prog = SockFprog {
@@ -615,5 +669,24 @@ pub fn apply_app_seccomp() -> Result<(), String> {
     {
         println!("[nilrt:seccomp] Non-Linux host: seccomp passthrough (dev mode).");
         Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::linux::{build_filter, SECCOMP_RET_KILL_PROCESS};
+
+    #[test]
+    fn filter_rejects_non_native_abi_before_the_allowlist() {
+        let filter = build_filter();
+        // Load seccomp_data.arch (offset 4), compare, kill, then load the nr.
+        assert_eq!(filter[0].k, 4);
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(filter[1].k, 0xC000_003E);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(filter[1].k, 0xC000_00B7);
+        assert_eq!(filter[1].jt, 1, "native ABI must skip the kill");
+        assert_eq!(filter[2].k, SECCOMP_RET_KILL_PROCESS);
+        assert_eq!(filter[3].k, 0, "syscall number offset");
     }
 }

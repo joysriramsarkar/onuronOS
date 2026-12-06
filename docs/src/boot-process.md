@@ -36,7 +36,7 @@ NilOS utilizes standard GPT / UFS partition layouts with A/B slot redundancy to 
 | `boot_a` / `boot_b` | Raw | N/A | Linux LTS kernel + boot DTB |
 | `system_a` / `system_b` | ext4 / EROFS | `/` (read-only) | Immutable base system image & binaries |
 | `vendor_a` / `vendor_b` | ext4 / EROFS | `/vendor` | Device-specific HAL blobs and firmware |
-| `userdata` | ext4 (fscrypt v2) | `/data` | User application data, encrypted per-user |
+| `userdata` | ext4 (`encrypt` feature) | `/data` | User data; selected dirs encrypted at PIN unlock, not at boot |
 | `vbmeta_a` / `vbmeta_b`| Raw | N/A | Cryptographic hash tree signatures |
 
 ---

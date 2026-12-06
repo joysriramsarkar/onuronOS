@@ -13,10 +13,19 @@
 //    impossible; the namespace layer alone does not prevent it.
 //  * Device nodes: `/dev` is shared with the host. Permission-bearing device
 //    nodes are masked by binding `/dev/null` over them (see permissions.rs);
-//    a real devices cgroup is the follow-up.
+//    a real devices cgroup is the follow-up. A failed mask aborts a strict
+//    launch rather than silently leaving the device open.
 //  * This is defence in depth, not a claim of escape-proofing. Kernel bugs in
 //    namespaces/mounts remain exploitable.
+//
+// Adversarial verification: `src/bin/nilrt-sandbox-attack.rs` + the
+// `build/sandbox-attack-test.py` harness attack these properties from inside a
+// real sandbox (fresh /proc, hidden /sys, private /tmp and /dev/shm, detached
+// old root, uid drop, seccomp, device masks, network namespace). It exits 77
+// when it is not run as root with namespace support, so it is a CI gate, not a
+// claim.
 
+use serde::{Deserialize, Serialize};
 use std::process::Command;
 
 /// Mount behaviour flags for a planned mount.
@@ -54,7 +63,7 @@ fn secure_fs(read_only: bool, no_exec: bool) -> MountFlags {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SandboxConfig {
     pub app_id: String,
     pub uid: u32,
@@ -75,6 +84,9 @@ pub struct SandboxConfig {
     pub hide_sysfs: bool,
     /// SELinux security context string to apply before exec (e.g. nilos_app_t)
     pub selinux_context: Option<String>,
+    /// Optional address-space cap applied to the app before exec
+    /// (`RLIMIT_AS`). The launcher itself keeps its own limit.
+    pub memory_limit_bytes: Option<u64>,
 }
 
 impl SandboxConfig {
@@ -95,6 +107,7 @@ impl SandboxConfig {
             strict_permissions: false,
             hide_sysfs: true,
             selinux_context: None,
+            memory_limit_bytes: None,
         }
     }
 }
@@ -112,7 +125,12 @@ impl SandboxConfig {
 ///    Best effort: a rootfs without a writable /tmp must not break launch.
 ///  * `/sys` — the host sysfs is never exposed. `hide_sysfs` (default) mounts
 ///    an empty read-only tmpfs; otherwise a read-only sysfs is mounted. Both
-///    are `nosuid,nodev,noexec` and never writable.
+///    are `nosuid,nodev,noexec` and never writable. Fatal: if the mask cannot
+///    be mounted the app would otherwise read the host sysfs, so fail closed.
+///  * `/dev/shm` — a fresh private tmpfs. Without it, a no-rootfs sandbox with
+///    the host `/dev` shares the host's POSIX shm with every other process,
+///    which is both a covert channel and host residue. Fatal: a failure here
+///    would leave the host shm visible.
 pub fn plan_sandbox_mounts(config: &SandboxConfig) -> Vec<SandboxMount> {
     let (sys_source, sys_fstype) = if config.hide_sysfs {
         ("tmpfs", "tmpfs")
@@ -132,21 +150,324 @@ pub fn plan_sandbox_mounts(config: &SandboxConfig) -> Vec<SandboxMount> {
             target: "/tmp".to_string(),
             source: "tmpfs".to_string(),
             fstype: Some("tmpfs".to_string()),
-            flags: secure_fs(false, false),
-            fatal: false,
+            flags: secure_fs(false, true),
+            // Fatal: an unshare(CLONE_NEWNS) namespace starts as a *copy* of
+            // the host mount table, so a failed /tmp mount leaves the host
+            // /tmp visible. The mount point is created inside the app rootfs
+            // first, so this only fails on a read-only/odd rootfs, where
+            // failing closed is correct.
+            fatal: true,
         },
         SandboxMount {
             target: "/sys".to_string(),
             source: sys_source.to_string(),
             fstype: Some(sys_fstype.to_string()),
             flags: secure_fs(true, true),
-            fatal: false,
+            fatal: true,
+        },
+        SandboxMount {
+            target: "/dev/shm".to_string(),
+            source: "tmpfs".to_string(),
+            fstype: Some("tmpfs".to_string()),
+            // Writable scratch, but never executable.
+            flags: secure_fs(false, true),
+            fatal: true,
         },
     ]
 }
 
-#[cfg(target_os = "linux")]
+/// Launch `cmd` inside the sandbox and return once it exits, discarding its
+/// exit status. Existing callers use this; tests that need the child's status
+/// (e.g. the escape harness) use [`spawn_sandboxed_status`].
 pub fn spawn_sandboxed(config: &SandboxConfig, cmd: &str, args: &[String]) -> std::io::Result<()> {
+    spawn_sandboxed_status(config, cmd, args).map(|_| ())
+}
+
+/// Like [`spawn_sandboxed`], but returns the sandboxed process's exit status.
+pub fn spawn_sandboxed_status(
+    config: &SandboxConfig,
+    cmd: &str,
+    args: &[String],
+) -> std::io::Result<std::process::ExitStatus> {
+    spawn_sandboxed_and_report(config, cmd, args, |_| Ok(()))
+}
+
+/// A sandboxed app started through the helper process. The supervisor's own
+/// namespaces are untouched; `suspend`/`resume`/`kill` signal the app's
+/// process group.
+pub struct SandboxedChild {
+    helper: std::process::Child,
+    app_pid: u32,
+    waited: bool,
+}
+
+impl SandboxedChild {
+    fn new(helper: std::process::Child, app_pid: u32) -> Self {
+        Self {
+            helper,
+            app_pid,
+            waited: false,
+        }
+    }
+
+    pub fn id(&self) -> u32 {
+        self.app_pid
+    }
+
+    #[cfg(unix)]
+    fn signal_group(&self, signal: nix::sys::signal::Signal) -> std::io::Result<()> {
+        use nix::sys::signal::kill;
+        use nix::unistd::Pid;
+        if self.waited {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the sandboxed app has already been reaped",
+            ));
+        }
+        match kill(Pid::from_raw(-(self.app_pid as i32)), signal) {
+            Ok(()) => Ok(()),
+            Err(nix::errno::Errno::ESRCH) => kill(Pid::from_raw(self.app_pid as i32), signal)
+                .map_err(|e| std::io::Error::from_raw_os_error(e as i32)),
+            Err(e) => Err(std::io::Error::from_raw_os_error(e as i32)),
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn suspend(&self) -> std::io::Result<()> {
+        self.signal_group(nix::sys::signal::Signal::SIGSTOP)
+    }
+
+    #[cfg(unix)]
+    pub fn resume(&self) -> std::io::Result<()> {
+        self.signal_group(nix::sys::signal::Signal::SIGCONT)
+    }
+
+    #[cfg(not(unix))]
+    pub fn suspend(&self) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "process-group suspension is Unix-only",
+        ))
+    }
+
+    #[cfg(not(unix))]
+    pub fn resume(&self) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "process-group suspension is Unix-only",
+        ))
+    }
+
+    pub fn kill(&mut self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            self.signal_group(nix::sys::signal::Signal::SIGKILL)
+        }
+        #[cfg(not(unix))]
+        {
+            self.helper.kill()
+        }
+    }
+
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let status = self.helper.try_wait()?;
+        if status.is_some() {
+            self.waited = true;
+        }
+        Ok(status)
+    }
+
+    pub fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.helper.wait()?;
+        self.waited = true;
+        Ok(status)
+    }
+}
+
+impl Drop for SandboxedChild {
+    fn drop(&mut self) {
+        if self.waited {
+            return;
+        }
+        // Only signal while the helper is still running; otherwise the pid
+        // could have been reused.
+        if self.helper.try_wait().ok().flatten().is_none() {
+            let _ = self.kill();
+        }
+        let _ = self.helper.wait();
+        self.waited = true;
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct HelperRequest {
+    config: SandboxConfig,
+    cmd: String,
+    args: Vec<String>,
+}
+
+fn helper_path() -> std::io::Result<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("NILRT_SANDBOX_HELPER") {
+        let path = std::path::PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("NILRT_SANDBOX_HELPER is not a file: {}", path.display()),
+        ));
+    }
+    let mut candidates = vec![std::path::PathBuf::from("/usr/bin/nilrt-sandbox-helper")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("nilrt-sandbox-helper"));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("nilrt-sandbox-helper"));
+            }
+        }
+    }
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "nilrt-sandbox-helper not found; install it or set NILRT_SANDBOX_HELPER",
+    ))
+}
+
+/// Spawn a sandboxed app in a dedicated helper process. The caller's
+/// namespaces are not mutated, so this is safe for a long-lived supervisor.
+#[cfg(target_os = "linux")]
+pub fn spawn_sandboxed_child(
+    config: &SandboxConfig,
+    cmd: &str,
+    args: &[String],
+) -> std::io::Result<SandboxedChild> {
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::time::Duration;
+
+    let helper = helper_path()?;
+    // /var/tmp is not overmounted inside the sandbox; /tmp is.
+    let base = std::path::PathBuf::from("/var/tmp");
+    let stem = format!(
+        "nilrt-helper-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let dir = base.join(stem);
+    std::fs::create_dir_all(&dir)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let request_path = dir.join("request.json");
+    let request = HelperRequest {
+        config: config.clone(),
+        cmd: cmd.to_string(),
+        args: args.to_vec(),
+    };
+    let request_bytes = serde_json::to_vec(&request)
+        .map_err(|e| std::io::Error::other(format!("cannot encode helper request: {e}")))?;
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&request_path)?;
+        file.write_all(&request_bytes)?;
+    }
+
+    // The app pid is reported over a pipe, not a path: the helper may
+    // pivot_root into the app rootfs, where /var/tmp need not exist.
+    let mut pipe_fds = [0i32; 2];
+    if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(std::io::Error::last_os_error());
+    }
+    let read_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+    let write_raw = write_fd.as_raw_fd();
+
+    let mut command = Command::new(&helper);
+    command
+        .arg("--request")
+        .arg(&request_path)
+        .arg("--report-fd")
+        .arg("3")
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(write_raw, 3) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let flags = libc::fcntl(3, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut helper = command.spawn().map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("[nilrt:sandbox] cannot start nilrt-sandbox-helper: {e}"),
+        )
+    })?;
+    drop(write_fd);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let file = unsafe { std::fs::File::from_raw_fd(read_fd.into_raw_fd()) };
+        let mut line = String::new();
+        let _ = BufReader::new(file).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let line = match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(line) => line,
+        Err(_) => {
+            let _ = helper.kill();
+            let _ = helper.wait();
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(std::io::Error::other(
+                "nilrt-sandbox-helper did not report an app pid within 10s",
+            ));
+        }
+    };
+    let Some(app_pid) = line.trim().parse::<u32>().ok() else {
+        let _ = helper.kill();
+        let _ = helper.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(std::io::Error::other(format!(
+            "nilrt-sandbox-helper failed before reporting an app pid: {line:?}"
+        )));
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(SandboxedChild::new(helper, app_pid))
+}
+
+/// Spawn without waiting and call `on_spawn(app_pid)` before reaping. This
+/// mutates the calling process's namespaces, so only the dedicated
+/// `nilrt-sandbox-helper` process may call it; long-lived supervisors go
+/// through [`spawn_sandboxed_child`].
+#[doc(hidden)]
+#[cfg(target_os = "linux")]
+pub fn spawn_sandboxed_and_report<F>(
+    config: &SandboxConfig,
+    cmd: &str,
+    args: &[String],
+    on_spawn: F,
+) -> std::io::Result<std::process::ExitStatus>
+where
+    F: FnOnce(u32) -> std::io::Result<()>,
+{
     use nix::sched::{unshare, CloneFlags};
     use nix::sys::prctl;
     use std::os::unix::process::CommandExt;
@@ -155,6 +476,14 @@ pub fn spawn_sandboxed(config: &SandboxConfig, cmd: &str, args: &[String]) -> st
     // PR_SET_NO_NEW_PRIVS prevents execve() from gaining privileges via
     // setuid/setgid bits or file capabilities inside the sandbox.
     if let Err(e) = prctl::set_no_new_privs() {
+        if config.strict_permissions {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "[nilrt:sandbox] PR_SET_NO_NEW_PRIVS failed: {e}. Refusing a strict launch without it."
+                ),
+            ));
+        }
         eprintln!("[nilrt:sandbox] PR_SET_NO_NEW_PRIVS warning: {e}");
     }
 
@@ -198,7 +527,7 @@ pub fn spawn_sandboxed(config: &SandboxConfig, cmd: &str, args: &[String]) -> st
             eprintln!(
                 "[nilrt:sandbox] WARNING: unshare() not permitted ({e}); unprivileged test container detected. Falling back to direct launch."
             );
-            return spawn_unprivileged(config, cmd, args);
+            return spawn_unprivileged_and_report(config, cmd, args, on_spawn);
         }
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -224,12 +553,32 @@ pub fn spawn_sandboxed(config: &SandboxConfig, cmd: &str, args: &[String]) -> st
             eprintln!(
                 "[nilrt:sandbox] WARNING: mount --make-rprivate not permitted ({e}); unprivileged test container detected. Falling back to direct launch."
             );
-            return spawn_unprivileged(config, cmd, args);
+            return spawn_unprivileged_and_report(config, cmd, args, on_spawn);
         }
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!("[nilrt:sandbox] mount --make-rprivate failed: {e}. Refusing unconfined execution in production mode."),
         ));
+    }
+
+    // A fresh UTS namespace inherits the host's hostname until it is set. Do
+    // not claim hostname isolation while it still reads the real device name.
+    let hostname = b"nilrt-app";
+    let rc = unsafe {
+        libc::sethostname(
+            hostname.as_ptr() as *const libc::c_char,
+            hostname.len() as libc::size_t,
+        )
+    };
+    if rc != 0 {
+        let e = std::io::Error::last_os_error();
+        if config.strict_permissions {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("[nilrt:sandbox] cannot set the sandbox hostname: {e}"),
+            ));
+        }
+        eprintln!("[nilrt:sandbox] hostname isolation warning: {e}");
     }
 
     println!(
@@ -258,6 +607,12 @@ pub fn spawn_sandboxed(config: &SandboxConfig, cmd: &str, args: &[String]) -> st
     if let Ok(val) = std::env::var("NILRT_LIFECYCLE_VALUE") {
         command.env("NILRT_LIFECYCLE_VALUE", val);
     }
+    #[cfg(unix)]
+    {
+        // One sandboxed app == one process group, so suspend/resume/kill reach
+        // every child it spawned without touching the launcher.
+        command.process_group(0);
+    }
 
     let child_config = config.clone();
     // SAFETY: `pre_exec` runs in the forked child between fork and exec. The
@@ -275,12 +630,33 @@ pub fn spawn_sandboxed(config: &SandboxConfig, cmd: &str, args: &[String]) -> st
         )
     })?;
     let cgroup_dir = attach_child_cgroup(&config.app_id, child.id());
+    if let Err(e) = on_spawn(child.id()) {
+        #[cfg(unix)]
+        {
+            use nix::sys::signal::{kill, Signal};
+            use nix::unistd::Pid;
+            let _ = kill(Pid::from_raw(-(child.id() as i32)), Signal::SIGKILL);
+        }
+        let _ = child.wait();
+        if let Some(cg) = cgroup_dir {
+            let _ = crate::cgroup::cleanup_app_cgroup(&cg);
+        }
+        return Err(e);
+    }
     let status = child.wait()?;
+    // The app is its own process group; kill any daemonized descendants so a
+    // one-shot launch cannot leave processes behind after the leader exits.
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{kill, Signal};
+        use nix::unistd::Pid;
+        let _ = kill(Pid::from_raw(-(child.id() as i32)), Signal::SIGKILL);
+    }
     if let Some(cg) = cgroup_dir {
         let _ = crate::cgroup::cleanup_app_cgroup(&cg);
     }
     println!("[nilrt:sandbox] {} exited with {status}", config.app_id);
-    Ok(())
+    Ok(status)
 }
 
 #[cfg(target_os = "linux")]
@@ -310,7 +686,17 @@ fn attach_child_cgroup(app_id: &str, pid: u32) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_unprivileged(config: &SandboxConfig, cmd: &str, args: &[String]) -> std::io::Result<()> {
+fn spawn_unprivileged_and_report<F>(
+    config: &SandboxConfig,
+    cmd: &str,
+    args: &[String],
+    on_spawn: F,
+) -> std::io::Result<std::process::ExitStatus>
+where
+    F: FnOnce(u32) -> std::io::Result<()>,
+{
+    use std::os::unix::process::CommandExt;
+
     println!(
         "[nilrt:sandbox] unprivileged environment: direct launch of {} (app {}, without namespace isolation)",
         cmd, config.app_id
@@ -322,9 +708,16 @@ fn spawn_unprivileged(config: &SandboxConfig, cmd: &str, args: &[String]) -> std
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit())
         .env("NIL_APP_ID", &config.app_id)
-        .env("NIL_DATA_DIR", &config.data_dir);
+        .env("NIL_DATA_DIR", &config.data_dir)
+        // Keep the same process-group and memory-limit contract as the real
+        // sandbox so lifecycle tests exercise the same controls.
+        .process_group(0);
     if let Ok(val) = std::env::var("NILRT_LIFECYCLE_VALUE") {
         command.env("NILRT_LIFECYCLE_VALUE", val);
+    }
+    let child_config = config.clone();
+    unsafe {
+        command.pre_exec(move || apply_rlimits(&child_config));
     }
     let mut child = command.spawn().map_err(|e| {
         std::io::Error::new(
@@ -333,11 +726,45 @@ fn spawn_unprivileged(config: &SandboxConfig, cmd: &str, args: &[String]) -> std
         )
     })?;
     let cgroup_dir = attach_child_cgroup(&config.app_id, child.id());
+    if let Err(e) = on_spawn(child.id()) {
+        #[cfg(unix)]
+        {
+            use nix::sys::signal::{kill, Signal};
+            use nix::unistd::Pid;
+            let _ = kill(Pid::from_raw(-(child.id() as i32)), Signal::SIGKILL);
+        }
+        let _ = child.wait();
+        if let Some(cg) = cgroup_dir {
+            let _ = crate::cgroup::cleanup_app_cgroup(&cg);
+        }
+        return Err(e);
+    }
     let status = child.wait()?;
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{kill, Signal};
+        use nix::unistd::Pid;
+        let _ = kill(Pid::from_raw(-(child.id() as i32)), Signal::SIGKILL);
+    }
     if let Some(cg) = cgroup_dir {
         let _ = crate::cgroup::cleanup_app_cgroup(&cg);
     }
     println!("[nilrt:sandbox] {} exited with {status}", config.app_id);
+    Ok(status)
+}
+
+/// Apply per-app resource limits in the forked child, before exec.
+#[cfg(target_os = "linux")]
+fn apply_rlimits(config: &SandboxConfig) -> std::io::Result<()> {
+    if let Some(bytes) = config.memory_limit_bytes {
+        let limit = libc::rlimit {
+            rlim_cur: bytes as libc::rlim_t,
+            rlim_max: bytes as libc::rlim_t,
+        };
+        if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
     Ok(())
 }
 
@@ -359,6 +786,7 @@ fn run_in_sandbox(config: &SandboxConfig) -> std::io::Result<()> {
     }
 
     drop_privileges(config.gid, config.uid)?;
+    apply_rlimits(config)?;
 
     if let Some(ctx) = &config.selinux_context {
         if let Err(e) = crate::selinux::setexeccon(ctx) {
@@ -395,8 +823,17 @@ fn setup_rootfs(config: &SandboxConfig) -> std::io::Result<()> {
         // pivot_root moves the old root under the new one; the old root is then
         // detached so the host filesystem's /proc, /sys and /dev become
         // unreachable.
-        let old_root = format!("{}/.nilrt-old-root", config.rootfs);
-        let _ = fs::create_dir_all(&old_root);
+        //
+        // Two traps, both found by the attack harness:
+        //  * After pivot_root the old root must be unmounted at its *in-root*
+        //    path `/.nilrt-old-root`; the pre-pivot absolute path no longer
+        //    names it (`umount2` would fail ENOENT and the host root would stay
+        //    reachable at `/.nilrt-old-root`).
+        //  * The cwd must leave the old root first, or the unmount is EBUSY.
+        // A failed detach is fatal: continuing would hand the app the host
+        // root through the undetached mount.
+        let put_old = format!("{}/.nilrt-old-root", config.rootfs);
+        fs::create_dir_all(&put_old)?;
         nix::mount::mount(
             Some(config.rootfs.as_str()),
             config.rootfs.as_str(),
@@ -404,10 +841,17 @@ fn setup_rootfs(config: &SandboxConfig) -> std::io::Result<()> {
             nix::mount::MsFlags::MS_REC | nix::mount::MsFlags::MS_BIND,
             None::<&str>,
         )?;
-        pivot_root(config.rootfs.as_str(), old_root.as_str()).map_err(nix_err)?;
-        // MNT_DETACH: lazily detach the old root; nothing under it is reachable.
-        let _ = nix::mount::umount2(old_root.as_str(), nix::mount::MntFlags::MNT_DETACH);
+        pivot_root(config.rootfs.as_str(), put_old.as_str()).map_err(nix_err)?;
         std::env::set_current_dir("/")?;
+        nix::mount::umount2("/.nilrt-old-root", nix::mount::MntFlags::MNT_DETACH).map_err(|e| {
+            std::io::Error::other(format!(
+                "[nilrt:sandbox] cannot detach the old root at /.nilrt-old-root: {e}. \
+                     Refusing to hand the host root to the app."
+            ))
+        })?;
+        // The mount point was created inside the app rootfs on the host; remove
+        // the now-empty sandbox artifact.
+        let _ = fs::remove_dir("/.nilrt-old-root");
     } else if use_chroot {
         chroot(chroot_path.as_str()).map_err(nix_err)?;
         // Without chdir("/") a process can escape a chroot by walking `..`
@@ -511,15 +955,29 @@ fn apply_permission_restrictions(policy: &crate::permissions::AppPolicy) -> std:
 
     for pattern in &plan.device_masks {
         let Some(dir) = std::path::Path::new(pattern).parent() else {
-            continue;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("[nilrt:sandbox] denied-device pattern {pattern} has no parent"),
+            ));
         };
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            // No such device directory means there is nothing to expose.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "[nilrt:sandbox] cannot enumerate {} to mask denied devices {pattern}: {e}",
+                        dir.display()
+                    ),
+                ))
+            }
         };
         for entry in entries.flatten() {
             if crate::permissions::matches_device_pattern(pattern, &entry.path()) {
-                // Best-effort: if a mask fails the app still may be denied the
-                // node by filesystem permissions, but log the gap.
+                // Fail closed. A mask that fails while the node exists would
+                // leave a device the app has no permission for open to it.
                 if let Err(e) = mount(
                     Some("/dev/null"),
                     entry.path().as_os_str(),
@@ -527,10 +985,14 @@ fn apply_permission_restrictions(policy: &crate::permissions::AppPolicy) -> std:
                     MsFlags::MS_BIND,
                     None::<&str>,
                 ) {
-                    eprintln!(
-                        "[nilrt:sandbox] could not mask device {}: {e}",
-                        entry.path().display()
-                    );
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "[nilrt:sandbox] could not mask denied device {}: {e}. \
+                             Refusing to launch with the device exposed.",
+                            entry.path().display()
+                        ),
+                    ));
                 }
             }
         }
@@ -594,7 +1056,28 @@ fn nix_err(e: nix::errno::Errno) -> std::io::Error {
 /// Graceful passthrough for the Windows/macOS dev host. No isolation is
 /// applied; this exists so the launcher compiles and runs for development.
 #[cfg(not(target_os = "linux"))]
-pub fn spawn_sandboxed(config: &SandboxConfig, cmd: &str, args: &[String]) -> std::io::Result<()> {
+pub fn spawn_sandboxed_child(
+    _config: &SandboxConfig,
+    _cmd: &str,
+    _args: &[String],
+) -> std::io::Result<SandboxedChild> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "background sandboxed apps are Linux-only",
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+#[doc(hidden)]
+pub fn spawn_sandboxed_and_report<F>(
+    config: &SandboxConfig,
+    cmd: &str,
+    args: &[String],
+    on_spawn: F,
+) -> std::io::Result<std::process::ExitStatus>
+where
+    F: FnOnce(u32) -> std::io::Result<()>,
+{
     println!(
         "[nilrt:sandbox] non-Linux host: passthrough launch of {} (app {}, no isolation)",
         cmd, config.app_id
@@ -607,10 +1090,20 @@ pub fn spawn_sandboxed(config: &SandboxConfig, cmd: &str, args: &[String]) -> st
     if let Ok(val) = std::env::var("NILRT_LIFECYCLE_VALUE") {
         child.env("NILRT_LIFECYCLE_VALUE", val);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        child.process_group(0);
+    }
     let mut child = child.spawn()?;
+    if let Err(e) = on_spawn(child.id()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
     let status = child.wait()?;
     println!("[nilrt:sandbox] {} exited with {status}", config.app_id);
-    Ok(())
+    Ok(status)
 }
 
 #[cfg(test)]
@@ -651,9 +1144,10 @@ mod tests {
         let mounts = plan_sandbox_mounts(&config());
         let tmp = find(&mounts, "/tmp");
         assert_eq!(tmp.fstype.as_deref(), Some("tmpfs"));
-        assert!(tmp.flags.no_suid && tmp.flags.no_dev);
+        assert!(tmp.flags.no_suid && tmp.flags.no_dev && tmp.flags.no_exec);
         // /tmp must stay writable, so it is never read-only.
         assert!(!tmp.flags.read_only);
+        assert!(tmp.fatal, "a failed /tmp mask would expose the host /tmp");
     }
 
     #[test]
@@ -676,5 +1170,25 @@ mod tests {
             sys_mount.flags.read_only,
             "host sysfs must never be writable"
         );
+    }
+
+    #[test]
+    fn sysfs_mask_failure_is_fatal() {
+        // A failed /sys mask would leave host hardware topology readable, so
+        // the mount must abort the launch instead of being skipped.
+        let mounts = plan_sandbox_mounts(&config());
+        assert!(find(&mounts, "/sys").fatal);
+    }
+
+    #[test]
+    fn dev_shm_is_a_private_tmpfs() {
+        // Without this, a host /dev in a no-rootfs sandbox shares POSIX shm
+        // with every other process (covert channel + host residue).
+        let mounts = plan_sandbox_mounts(&config());
+        let shm = find(&mounts, "/dev/shm");
+        assert_eq!(shm.fstype.as_deref(), Some("tmpfs"));
+        assert!(!shm.flags.read_only, "/dev/shm must be writable");
+        assert!(shm.flags.no_suid && shm.flags.no_dev && shm.flags.no_exec);
+        assert!(shm.fatal, "a shared /dev/shm must not be used silently");
     }
 }

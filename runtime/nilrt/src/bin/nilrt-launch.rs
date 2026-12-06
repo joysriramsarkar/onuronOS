@@ -302,6 +302,7 @@ fn main() {
         gid: app_uid,
         permissions: granted,
         strict_permissions: strict,
+        memory_limit_bytes: None,
     };
 
     let mut launch_args: Vec<String> = Vec::new();

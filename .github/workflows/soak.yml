@@ -1,0 +1,47 @@
+name: QEMU endurance soak
+
+# F3: long-running RSS/FD/process stability. GitHub-hosted runners have a 6h
+# job limit, so this scheduled run is 4h. The same harness accepts 86400 for a
+# 24h run on a self-hosted runner:
+#   python3 build/qemu-soak.py --duration 86400 --interval 60
+on:
+  schedule:
+    - cron: "0 3 * * 0" # weekly, Sunday 03:00 UTC
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: "Guest soak seconds (hosted max 18000; run 86400 directly on self-hosted)"
+        default: "14400"
+      interval:
+        description: "Sample interval seconds"
+        default: "30"
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y musl-tools qemu-system-x86 python3 e2fsprogs squashfs-tools
+      - name: Build Linux musl binaries
+        run: cargo build --release --workspace --target x86_64-unknown-linux-musl
+      - name: Package initramfs
+        run: python3 build/mkinitramfs.py
+      - name: QEMU soak
+        run: |
+          DURATION="${{ github.event.inputs.duration || '14400' }}"
+          if [ "$DURATION" -gt 18000 ]; then
+            echo "::error::hosted runners are capped at 6h; use <=18000s or run on self-hosted"
+            exit 1
+          fi
+          python3 build/qemu-soak.py \
+            --duration "$DURATION" \
+            --interval "${{ github.event.inputs.interval || '30' }}"

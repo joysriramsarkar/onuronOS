@@ -7,7 +7,7 @@
 //   encrypt  <in> <out> --pin <p>                  encrypt a file with the master key
 //   decrypt  <in> <out> --pin <p>                  decrypt a file with the master key
 //   status                                          report KEY_UNLOCKED / KEY_LOCKED
-//   fscrypt  [--dir /data] --pin <p>               best-effort apply an fscrypt v2 policy
+//   fscrypt  [--dir <user-data-dir>] --pin <p>     apply fscrypt v2 to user-data dirs
 //
 // Default (no subcommand) runs the socket daemon on /run/nilos/keyd.sock.
 
@@ -23,15 +23,14 @@ use std::os::unix::net::UnixListener;
 #[cfg(unix)]
 use nilkeyd::hex_encode;
 use nilkeyd::{
-    apply_fscrypt_policy, decrypt_data, default_device_secret_path, default_master_key_path,
-    default_record_path, device_secret_fingerprint, encrypt_data, init_record, is_unlocked,
-    load_device_secret, load_master_from_file, read_record, rewrap_record, unwrap_master_key,
-    unwrap_to_file, UnwrapError,
+    apply_fscrypt_policy, decrypt_data, default_device_secret_path, default_fscrypt_dirs,
+    default_master_key_path, default_record_path, device_secret_fingerprint, encrypt_data,
+    init_record, is_unlocked, load_device_secret, load_master_from_file, read_record,
+    rewrap_record, unwrap_master_key, unwrap_to_file, UnwrapError,
 };
 
 #[cfg(unix)]
 const SOCKET_PATH: &str = "/run/nilos/keyd.sock";
-const DEFAULT_DATA_DIR: &str = "/data";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -66,6 +65,9 @@ fn usage() {
          --device-secret <path>   device secret (env ONURON_DEVICE_SECRET)\n  \
          --master-key <path>      unwrapped master key (default /run/nilos/master.key)\n  \
          --pin <pin> | --pin-file <file>   PIN (env ONURON_PIN)\n  \
+         --dir <path>             fscrypt target directory (repeatable;\n  \
+                                  default: /data/user, /data/data and other\n  \
+                                  user-data dirs, never /data/system or /data/nilos)\n  \
          --force                  overwrite an existing record (init)\n  \
          --print-key              print the raw master key (unwrap; debugging only)"
     );
@@ -83,7 +85,7 @@ struct Opts {
     record: Option<PathBuf>,
     device_secret: Option<PathBuf>,
     master_key: Option<PathBuf>,
-    dir: Option<PathBuf>,
+    dirs: Vec<PathBuf>,
     positional: Vec<String>,
 }
 
@@ -109,7 +111,11 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--record" => o.record = flag_value(args, &mut i).map(PathBuf::from),
             "--device-secret" => o.device_secret = flag_value(args, &mut i).map(PathBuf::from),
             "--master-key" => o.master_key = flag_value(args, &mut i).map(PathBuf::from),
-            "--dir" => o.dir = flag_value(args, &mut i).map(PathBuf::from),
+            "--dir" => {
+                if let Some(dir) = flag_value(args, &mut i) {
+                    o.dirs.push(PathBuf::from(dir));
+                }
+            }
             "--force" => o.force = true,
             "--print-key" => o.print_key = true,
             other if other.starts_with("--") => {
@@ -440,6 +446,50 @@ fn cmd_status(args: &[String]) -> i32 {
     0
 }
 
+/// Apply the master key's policy to each target, printing one line per target.
+/// Returns the number of targets that could not be encrypted.
+fn apply_fscrypt_dirs(dirs: &[PathBuf], master: &[u8]) -> usize {
+    let mut failures = 0usize;
+    let mut applied = 0usize;
+    for dir in dirs {
+        // A policy must be set before files are created, so create the target
+        // if the user has not used that feature yet. Off Linux there is no
+        // fscrypt, and creating `/data/...` on a dev host would be a stray side
+        // effect, so let apply_fscrypt_policy report the platform instead.
+        if cfg!(target_os = "linux") {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                eprintln!("fscrypt: {}: cannot create: {}", dir.display(), e);
+                failures += 1;
+                continue;
+            }
+        }
+        let result = apply_fscrypt_policy(dir, master);
+        if result.applied {
+            println!("fscrypt: {}", result.detail);
+            applied += 1;
+        } else {
+            eprintln!("fscrypt: {}: {}", dir.display(), result.detail);
+            failures += 1;
+        }
+    }
+    // The settings screen checks this marker instead of guessing. It only
+    // records that a kernel policy was applied to user data; it is not a
+    // secret and is only meaningful after unlock.
+    if applied > 0 && dirs.iter().any(|d| d.starts_with("/data")) {
+        let marker = std::path::Path::new("/data/.fscrypt");
+        if let Ok(mut f) = std::fs::File::create(marker) {
+            use std::io::Write as _;
+            let _ = writeln!(f, "active: {applied} target(s)");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(marker, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    failures
+}
+
 fn cmd_fscrypt(args: &[String]) -> i32 {
     let o = match parse_opts(args) {
         Ok(o) => o,
@@ -462,18 +512,21 @@ fn cmd_fscrypt(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let dir = o
-        .dir
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
-    let result = apply_fscrypt_policy(&dir, &master);
-    if result.applied {
-        println!("fscrypt: {}", result.detail);
+    // Default: every user-data directory. `--dir` (repeatable) overrides it.
+    let dirs = if o.dirs.is_empty() {
+        default_fscrypt_dirs()
+    } else {
+        o.dirs.clone()
+    };
+    let failures = apply_fscrypt_dirs(&dirs, &master);
+    if failures == 0 {
         0
     } else {
         eprintln!(
-            "fscrypt unavailable — data protection is key-wrapping only ({})",
-            result.detail
+            "fscrypt: {} of {} target(s) not encrypted; existing plaintext remains \
+             (a policy only protects files created after it is set)",
+            failures,
+            dirs.len()
         );
         1
     }
@@ -487,11 +540,12 @@ fn run_daemon() -> i32 {
     if is_unlocked(&record, &master) {
         println!("[nilkeyd] key record present and master key unlocked this boot");
         if let Ok(master_bytes) = load_master_from_file(&master) {
-            let result = apply_fscrypt_policy(&PathBuf::from(DEFAULT_DATA_DIR), &master_bytes);
-            if !result.applied {
+            // A daemon restart within an unlocked boot may re-apply; the
+            // GET_POLICY check makes this idempotent and key-aware.
+            let failures = apply_fscrypt_dirs(&default_fscrypt_dirs(), &master_bytes);
+            if failures > 0 {
                 eprintln!(
-                    "[nilkeyd] fscrypt unavailable — data protection is key-wrapping only ({})",
-                    result.detail
+                    "[nilkeyd] {failures} fscrypt target(s) not encrypted; existing plaintext remains"
                 );
             }
         }
