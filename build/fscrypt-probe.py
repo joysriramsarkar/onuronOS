@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""build/fscrypt-probe.py — QEMU gate for fscrypt v2 + nilkeyd unlock.
+"""build/fscrypt-probe.py — QEMU gate for fscrypt v2 + nilkeyd unlock/lock.
 
 Builds `nilkeyd` for x86_64 musl, packs it with `build/fscrypt-probe.c` as PID 1
 in an initramfs, boots the pinned Alpine kernel with a real ext4
 `-O encrypt` virtio disk, and drives the real CLI:
 
   init -> fscrypt -> write -> unmount/remount -> wrong PIN refused ->
-  correct PIN unlocks -> a second apply is idempotent
+  correct PIN unlocks -> lock while a file is open (reported resident) ->
+  lock (key evicted, read denied) -> lock again (idempotent) ->
+  correct PIN unlocks again
 
 Outcomes:
   * PROBE: READY -> exit 0
@@ -14,8 +16,8 @@ Outcomes:
                     --require-ready is passed
   * anything else -> exit 1
 
-This is the verification behind ADR-0019 / C4. It is not part of the product
-image and does not claim a physical-device or TEE-backed key.
+This is the verification behind ADR-0019 / ADR-0023 (C4). It is not part of the
+product image and does not claim a physical-device or TEE-backed key.
 """
 
 from __future__ import annotations
@@ -223,6 +225,24 @@ def main(argv=None):
                 )
                 return 1
 
+            # Lock-time eviction is the point of this gate. Require the guest
+            # to have proven: a busy file keeps the key (honest report), a clean
+            # lock makes the file unreadable, a second lock is idempotent, and
+            # the PIN still unlocks afterwards.
+            for needle in (
+                "LOCKED (key evicted)",
+                "lock while a file is open reports the key is still resident",
+                "lock is idempotent",
+                "UNLOCKED after eviction",
+            ):
+                if needle not in text:
+                    print(
+                        f"[fscrypt-probe] [FAILED] the guest did not report "
+                        f"{needle!r}; key-eviction contract not satisfied",
+                        file=sys.stderr,
+                    )
+                    return 1
+
             # Second, independent disk: create the record/policy with the
             # DEFAULT /data/nilos paths in one boot, then unlock after a real
             # reboot. This is what catches a device secret stored on tmpfs.
@@ -252,8 +272,8 @@ def main(argv=None):
                 return 1
 
             print(
-                "[fscrypt-probe] [PASS] fscrypt v2 init/apply/lock/unlock verified, "
-                "including unlock after a real reboot"
+                "[fscrypt-probe] [PASS] fscrypt v2 init/apply/lock-time eviction/"
+                "unlock verified, including unlock after a real reboot"
             )
             return 0
         if verdict == "SKIP":

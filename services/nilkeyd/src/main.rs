@@ -8,6 +8,8 @@
 //   decrypt  <in> <out> --pin <p>                  decrypt a file with the master key
 //   status                                          report KEY_UNLOCKED / KEY_LOCKED
 //   fscrypt  [--dir <user-data-dir>] --pin <p>     apply fscrypt v2 to user-data dirs
+//   fscrypt lock [--dir <dir>]                     evict the key so a locked device
+//                                                  cannot read its user data
 //
 // Default (no subcommand) runs the socket daemon on /run/nilos/keyd.sock.
 
@@ -23,10 +25,11 @@ use std::os::unix::net::UnixListener;
 #[cfg(unix)]
 use nilkeyd::hex_encode;
 use nilkeyd::{
-    apply_fscrypt_policy, decrypt_data, default_device_secret_path, default_fscrypt_dirs,
-    default_master_key_path, default_record_path, device_secret_fingerprint, encrypt_data,
-    init_record, is_unlocked, load_device_secret, load_master_from_file, read_record,
-    rewrap_record, unwrap_master_key, unwrap_to_file, UnwrapError,
+    apply_fscrypt_policy, count_open_handles_under, decrypt_data, default_device_secret_path,
+    default_fscrypt_dirs, default_master_key_path, default_record_path, device_secret_fingerprint,
+    encrypt_data, init_record, is_unlocked, load_device_secret, load_master_from_file,
+    lock_fscrypt_dir, read_record, rewrap_record, scrub_master_key_file, unwrap_master_key,
+    unwrap_to_file, EvictStatus, UnwrapError,
 };
 
 #[cfg(unix)]
@@ -58,7 +61,7 @@ fn main() {
 
 fn usage() {
     eprintln!(
-        "usage: nilkeyd [init|unwrap|rewrap|encrypt|decrypt|status|fscrypt|daemon]\n\
+        "usage: nilkeyd [init|unwrap|rewrap|encrypt|decrypt|status|fscrypt [lock]|daemon]\n\
          \n\
          global flags:\n  \
          --record <path>          key record (default /data/nilos/enc_key.json)\n  \
@@ -69,7 +72,10 @@ fn usage() {
                                   default: /data/user, /data/data and other\n  \
                                   user-data dirs, never /data/system or /data/nilos)\n  \
          --force                  overwrite an existing record (init)\n  \
-         --print-key              print the raw master key (unwrap; debugging only)"
+         --print-key              print the raw master key (unwrap; debugging only)\n\
+         \n\
+         nilkeyd fscrypt lock evicts the kernel key for each target directory;\n\
+         a key still in use is reported as NOT locked and exits 1."
     );
 }
 
@@ -490,6 +496,100 @@ fn apply_fscrypt_dirs(dirs: &[PathBuf], master: &[u8]) -> usize {
     failures
 }
 
+/// Evict the fscrypt v2 key for each target so a locked device cannot read its
+/// user data. Requires no PIN: the key identifier comes from each directory's
+/// own policy. A key the kernel cannot evict (open files, other keyring users)
+/// is reported as NOT locked and makes the command exit 1.
+fn cmd_fscrypt_lock(o: &Opts) -> i32 {
+    // Default: the same user-data set the unlock path encrypts. `--dir`
+    // (repeatable) narrows or overrides it.
+    let custom_targets = !o.dirs.is_empty();
+    let dirs = if custom_targets {
+        o.dirs.clone()
+    } else {
+        default_fscrypt_dirs()
+    };
+
+    let mut failures = 0usize;
+    let mut evicted = 0usize;
+    let mut already = 0usize;
+    let mut plain = 0usize;
+    for dir in &dirs {
+        let result = lock_fscrypt_dir(dir);
+        match result.status {
+            EvictStatus::Evicted => {
+                println!("fscrypt: {}", result.detail);
+                evicted += 1;
+            }
+            EvictStatus::AlreadyLocked => {
+                println!("fscrypt: {}", result.detail);
+                already += 1;
+            }
+            EvictStatus::NotEncrypted => {
+                println!("fscrypt: {}", result.detail);
+                plain += 1;
+            }
+            EvictStatus::StillResident => {
+                // The kernel reports FILES_BUSY as a flag, not a count. A
+                // best-effort /proc scan can still say how many handles are
+                // visible; label it as such instead of inventing a number.
+                let handles = count_open_handles_under(dir)
+                    .map(|n| {
+                        format!(
+                            "; ~{} open handle(s) under this path (best-effort /proc scan)",
+                            n
+                        )
+                    })
+                    .unwrap_or_default();
+                eprintln!("fscrypt: {}{}", result.detail, handles);
+                failures += 1;
+            }
+            EvictStatus::Failed => {
+                eprintln!("fscrypt: {}", result.detail);
+                failures += 1;
+            }
+        }
+    }
+
+    // The kernel key is the gate; the unwrapped copy in tmpfs is a second one.
+    // Remove it only for a full default-target lock: with a custom `--dir`
+    // subset the other directories' keys may still be resident and `status`
+    // would then lie about the device being locked.
+    if failures == 0 && !custom_targets {
+        let master = master_key_path(o);
+        match scrub_master_key_file(&master) {
+            Ok(true) => println!(
+                "fscrypt: master key removed from {} (re-derived from the PIN on unlock)",
+                master.display()
+            ),
+            Ok(false) => {}
+            Err(e) => eprintln!(
+                "fscrypt: warning: could not remove the unwrapped master key {}: {}",
+                master.display(),
+                e
+            ),
+        }
+    }
+
+    if failures > 0 {
+        eprintln!(
+            "fscrypt: {} of {} target(s) still have a resident key; user data is NOT locked",
+            failures,
+            dirs.len()
+        );
+        return 1;
+    }
+    if custom_targets && master_key_path(o).exists() {
+        println!(
+            "fscrypt: master key left in place (custom target set; use the default list for a full lock)"
+        );
+    }
+    println!(
+        "fscrypt: lock complete ({evicted} evicted, {already} already locked, {plain} not encrypted)"
+    );
+    0
+}
+
 fn cmd_fscrypt(args: &[String]) -> i32 {
     let o = match parse_opts(args) {
         Ok(o) => o,
@@ -498,6 +598,20 @@ fn cmd_fscrypt(args: &[String]) -> i32 {
             return 2;
         }
     };
+    // `nilkeyd fscrypt lock` is the lock-time eviction path; the bare
+    // `fscrypt` action applies the policy at unlock and needs a PIN.
+    match o.positional.first().map(String::as_str) {
+        Some("lock") => return cmd_fscrypt_lock(&o),
+        Some(other) => {
+            eprintln!(
+                "error: unknown fscrypt action '{}' (only 'lock' is a subcommand; \
+                 the default action applies the policy at unlock)",
+                other
+            );
+            return 2;
+        }
+        None => {}
+    }
     let pin = match resolve_pin(&o) {
         Ok(p) => p,
         Err(e) => {
