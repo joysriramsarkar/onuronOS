@@ -149,3 +149,35 @@ restart = "always"
 name = "nilperf"
 exec = "/usr/bin/nilperf"
 restart = "always"
+
+# Formerly unshipped prototype daemons; each now serves a nilprotocol IPC socket
+# (see docs/packaging.md) and is authorized through etc/nilos/ipc-policy.toml.
+[[services]]
+name = "backupd"
+exec = "/usr/bin/backupd"
+restart = "always"
+
+[[services]]
+name = "dnsd"
+exec = "/usr/bin/dnsd"
+restart = "always"
+
+[[services]]
+name = "mediad"
+exec = "/usr/bin/mediad"
+restart = "always"
+
+[[services]]
+name = "nilsr"
+exec = "/usr/bin/nilsr"
+restart = "always"
+
+[[services]]
+name = "nilstore"
+exec = "/usr/bin/nilstore"
+restart = "always"
+
+[[services]]
+name = "niltrace"
+exec = "/usr/bin/niltrace"
+restart = "always"

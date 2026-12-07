@@ -1,9 +1,12 @@
 // services/backupd/src/main.rs — Authenticated Encrypted Backup & Restore Daemon (backupd)
-// NOT SHIPPED: main() is a prototype loop that does not serve its socket;
-// the crate is kept for its tested library logic. See docs/packaging.md.
 // Manages system snapshot creation, package state backup, encrypted .nilbak container
 // packaging with authenticated integrity protection, and restore flows.
+// IPC: nilprotocol frames on /run/nilos/backup.sock (message range 0x0D00).
 
+use nilprotocol::{Frame, MessageType};
+
+const MSG_PING: u16 = 0x0001;
+const MSG_STATUS_REQUEST: u16 = 0x0005;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -13,6 +16,27 @@ use std::time::Duration;
 pub const BACKUP_SOCK_PATH: &str = "/run/nilos/backup.sock";
 pub const BACKUP_STORAGE_DIR: &str = "/data/backup";
 pub const NILBAK_MAGIC: &[u8; 8] = b"NILBAK1\0";
+
+pub const BACKUP_CREATE: u16 = 0x0D01;
+pub const BACKUP_STATUS: u16 = 0x0D02;
+pub const BACKUP_CREATE_RESULT: u16 = 0x0D03;
+pub const BACKUP_STATUS_RESULT: u16 = 0x0D04;
+pub const MAX_BACKUP_PAYLOAD_BYTES: usize = 512 * 1024;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct BackupCreateRequest {
+    #[serde(default)]
+    pub app_ids: Vec<String>,
+    pub data_hex: String,
+    pub key_hex: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct BackupCreateResult {
+    pub path: String,
+    pub manifest: BackupManifest,
+}
+
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct BackupManifest {
@@ -287,7 +311,11 @@ impl Default for BackupService {
 
 impl BackupService {
     pub fn new() -> Self {
-        let storage_dir = PathBuf::from(BACKUP_STORAGE_DIR);
+        Self::with_storage_dir(PathBuf::from(BACKUP_STORAGE_DIR))
+    }
+
+    /// Constructor for tests (and for a caller that chooses a different slot).
+    pub fn with_storage_dir(storage_dir: PathBuf) -> Self {
         Self {
             state: Arc::new(Mutex::new(BackupServiceState {
                 last_backup: None,
@@ -322,12 +350,15 @@ impl BackupService {
 
         let mut nonce = [0u8; 12];
         // Use OS-provided randomness for the per-backup nonce. A fixed nonce
-        // would reuse the keystream and break confidentiality.
-        if let Ok(bytes) = std::fs::read("/dev/urandom") {
-            if bytes.len() >= 12 {
-                nonce.copy_from_slice(&bytes[..12]);
-            }
-        } else {
+        // would reuse the keystream and break confidentiality. Read exactly 12
+        // bytes: `fs::read("/dev/urandom")` never returns (no EOF) and hung the
+        // daemon the first time a backup was created.
+        let mut have_nonce = false;
+        if let Ok(mut urandom) = std::fs::File::open("/dev/urandom") {
+            use std::io::Read as _;
+            have_nonce = urandom.read_exact(&mut nonce).is_ok();
+        }
+        if !have_nonce {
             // Fallback: mix timestamp + pid (not cryptographically strong).
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -364,17 +395,110 @@ impl BackupService {
                 .unwrap_or(0),
         }
     }
+
+    /// Answer one framed IPC request. Pure enough to unit-test without a socket.
+    pub fn handle_frame(&self, frame: &Frame) -> Frame {
+        match frame.message_type {
+            MSG_PING => {
+                Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec())
+            }
+            BACKUP_CREATE => match frame.parse_json::<BackupCreateRequest>() {
+                Ok(req) => {
+                    let data = match decode_hex(&req.data_hex) {
+                        Some(data) if data.len() <= MAX_BACKUP_PAYLOAD_BYTES => data,
+                        Some(_) => {
+                            return nilsd::ipc::error_frame(
+                                frame.request_id,
+                                format!("backup payload exceeds {MAX_BACKUP_PAYLOAD_BYTES} bytes"),
+                            )
+                        }
+                        None => {
+                            return nilsd::ipc::error_frame(
+                                frame.request_id,
+                                "data_hex is not valid hex",
+                            )
+                        }
+                    };
+                    let key_bytes = match decode_hex(&req.key_hex) {
+                        Some(bytes) if bytes.len() == 32 => bytes,
+                        _ => {
+                            return nilsd::ipc::error_frame(
+                                frame.request_id,
+                                "key_hex must be 32 bytes (64 hex chars)",
+                            )
+                        }
+                    };
+                    let mut key = [0u8; 32];
+                    key.copy_from_slice(&key_bytes);
+                    match self.create_backup(req.app_ids, &data, &key) {
+                        Ok(path) => {
+                            let manifest = self
+                                .state
+                                .lock()
+                                .unwrap()
+                                .last_backup
+                                .clone()
+                                .expect("create_backup stores the manifest");
+                            nilsd::ipc::json_frame(
+                                BACKUP_CREATE_RESULT,
+                                frame.request_id,
+                                &BackupCreateResult {
+                                    path: path.to_string_lossy().to_string(),
+                                    manifest,
+                                },
+                            )
+                        }
+                        Err(e) => nilsd::ipc::error_frame(frame.request_id, e),
+                    }
+                }
+                Err(e) => {
+                    nilsd::ipc::error_frame(frame.request_id, format!("invalid create payload: {e}"))
+                }
+            },
+            BACKUP_STATUS | MSG_STATUS_REQUEST => nilsd::ipc::json_frame(
+                BACKUP_STATUS_RESULT,
+                frame.request_id,
+                &self.get_status(),
+            ),
+            other => nilsd::ipc::error_frame(
+                frame.request_id,
+                format!("unknown backupd message type {other:#06x}"),
+            ),
+        }
+    }
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let bytes = text.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
 }
 
 fn main() {
     println!("[backupd] Authenticated Encrypted Backup & Restore Daemon starting...");
-    let service = BackupService::new();
+    let service = Arc::new(BackupService::new());
 
     let status = service.get_status();
     println!(
         "[backupd] Initial Status: total_backups={}",
         status.total_backups_count
     );
+
+    #[cfg(unix)]
+    {
+        let svc = Arc::clone(&service);
+        std::thread::spawn(move || {
+            nilsd::ipc::serve("backupd", BACKUP_SOCK_PATH, move |frame| svc.handle_frame(frame))
+        });
+    }
 
     loop {
         std::thread::sleep(Duration::from_secs(60));
@@ -449,5 +573,49 @@ mod tests {
 
         let result = unpack_nilbak(&archive, &key);
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod ipc_tests {
+    use super::*;
+
+    #[test]
+    fn create_backup_over_frames_writes_a_container() {
+        let tmp = std::env::temp_dir().join(format!("backupd_ipc_{}", std::process::id()));
+        let svc = BackupService::with_storage_dir(tmp.clone());
+
+        let req = BackupCreateRequest {
+            app_ids: vec!["org.onuron.notes".to_string()],
+            data_hex: "68656c6c6f".to_string(),
+            key_hex: "00".repeat(32),
+        };
+        let resp = svc.handle_frame(&Frame::with_json(BACKUP_CREATE, 1, &req).unwrap());
+        assert_eq!(resp.message_type, BACKUP_CREATE_RESULT);
+        let result: BackupCreateResult = resp.parse_json().unwrap();
+        assert!(std::path::Path::new(&result.path).is_file());
+        assert_eq!(result.manifest.payload_size_bytes, 5);
+
+        let status: BackupStatus = svc
+            .handle_frame(&Frame::new(BACKUP_STATUS, 2, Vec::new()))
+            .parse_json()
+            .unwrap();
+        assert_eq!(status.total_backups_count, 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_short_key_is_rejected() {
+        let tmp = std::env::temp_dir().join(format!("backupd_ipc_bad_{}", std::process::id()));
+        let svc = BackupService::with_storage_dir(tmp.clone());
+        let req = BackupCreateRequest {
+            app_ids: Vec::new(),
+            data_hex: "00".to_string(),
+            key_hex: "0011".to_string(),
+        };
+        let resp = svc.handle_frame(&Frame::with_json(BACKUP_CREATE, 3, &req).unwrap());
+        assert_eq!(resp.message_type, u16::from(MessageType::ErrorResponse));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

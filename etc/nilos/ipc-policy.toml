@@ -34,3 +34,30 @@ allowed_uids = [0, 1000]
 
 [services.android-agent]
 allowed_uids = [0]
+
+# Daemons that serve the UI and app layer. uid 0 covers supervised system
+# callers; uid 1000 is the Onuron UI/shell user. Add a service here before it
+# opens a socket: runtime/nilsd denies unknown services.
+[services.clipd]
+allowed_uids = [0, 1000]
+
+[services.authd]
+allowed_uids = [0, 1000]
+
+[services.backupd]
+allowed_uids = [0, 1000]
+
+[services.dnsd]
+allowed_uids = [0, 1000]
+
+[services.mediad]
+allowed_uids = [0, 1000]
+
+[services.nilsr]
+allowed_uids = [0, 1000]
+
+[services.nilstore]
+allowed_uids = [0, 1000]
+
+[services.niltrace]
+allowed_uids = [0, 1000]

@@ -82,6 +82,7 @@ SHIPPED_BINS = [
     "logd", "clipd", "btd", "vpnd", "thermald", "alarmd",
     "userd", "crashd", "nilandroidd", "nilinstall", "nilup", "nilperf",
     "nilsoak", "nilrt-sandbox-helper",
+    "backupd", "dnsd", "mediad", "nilsr", "nilstore", "niltrace",
     "nilc", "nilrt-launch", "nilrt", "nilrecovery",
     "a11y", "backup", "bluetooth", "browser", "calculator", "camera",
     "display", "files", "language", "messages", "music", "notes",

@@ -28,23 +28,25 @@ Shipped binaries that are tools rather than long-running services (for example
 `nilc`, `nilpkg`, `nilup`, `nilinstall`, `nilrecovery`, `nilrt-launch`,
 `nilrt-sandbox-helper`, `nilsoak`) are intentionally not in `services.toml`.
 
-## Unshipped prototype daemons
+## Daemons wired over nilprotocol IPC
 
-These crates are built and unit-tested, but their `main()` is a prototype loop
-that does not serve its declared socket, so they are **not** shipped and **not**
-supervised:
+These crates previously had a `main()` that constructed state and slept. Each now
+serves framed `nilprotocol` requests on its socket, authorizes peers through
+`etc/nilos/ipc-policy.toml`, and is shipped and supervised:
 
-| Crate | Library logic that exists | Why it is not shipped |
+| Crate | Socket | Operations (message range) |
 |---|---|---|
-| `services/backupd` | encrypted backup/restore model | `main()` constructs state and sleeps; no IPC server |
-| `services/dnsd` | resolver model | same |
-| `services/mediad` | media index model | same |
-| `services/nilsr` | speech-recognition model | same |
-| `services/nilstore` | content-addressed chunk store | same |
-| `services/niltrace` | tracing model | same |
+| `services/backupd` | `/run/nilos/backup.sock` | create encrypted `.nilbak` (0x0D01), status (0x0D02) |
+| `services/dnsd` | `/run/nilos/dns.sock` | resolve hosts/cache (0x0E01), insert cache (0x0E02), stats (0x0E03) |
+| `services/mediad` | `/run/nilos/media.sock` | query (0x0F01), stats (0x0F02), rescan (0x0F03) |
+| `services/nilsr` | `/run/nilos/sr.sock` | announce (0x1001), next (0x1002), focus (0x1003), expand icons (0x1004), status (0x1005) |
+| `services/nilstore` | `/run/nilos/store.sock` | put (0x1101), get (0x1102), has (0x1103), stats (0x1104) |
+| `services/niltrace` | `/run/nilos/trace.sock` | start (0x1201), stop/export (0x1202), status (0x1203), mark (0x1204) |
 
-Turning one of these into a service means implementing its IPC loop, adding it
-to `SHIPPED_BINS` **and** `services.toml`, and extending the packaging test.
+Each daemon has a `handle_frame` unit test that round-trips a real request and a
+malformed-payload error case. Adding a socket means adding an `ipc-policy.toml`
+entry: `nilsd` denies services it does not know, and the six above were the first
+to hit that (the policy previously listed only the older five sockets).
 
 ## Removed fake or duplicate build paths
 

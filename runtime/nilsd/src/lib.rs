@@ -1,5 +1,6 @@
 // runtime/nilsd/src/lib.rs — Systemd/NilInit compatible socket activation helper
 pub mod auth;
+pub mod ipc;
 pub use auth::{IpcPolicy, PeerCred};
 
 #[cfg(unix)]
