@@ -211,11 +211,33 @@ Environment: Debian 13 (trixie). Rust stable via `source $HOME/.cargo/env`.
   `python3 build/gen-maturity.py --check`. The generator rejects any entry that
   declares `ui_screens` without `simulated = true`, and rejects registry keys in
   `shell/src/simulated.rs` that no entry claims. Tests: `python3 -m unittest build.test_gen_maturity`.
-- `build/mkinitramfs.py` copies an explicit `bins` list into the rootfs. A new
-  daemon or app binary must be added to that list or it will not ship.
-  `nilrecovery` was missing from that list while the recovery code existed —
-  the menu was unreachable on built images until the QEMU recovery harness
-  (below) made the gap visible. Anything PID 1 execs must be in `bins`.
+- `build/mkinitramfs.py` ships `SHIPPED_BINS`, and `etc/nilos/services.toml` is
+  the supervision list. Both directions are now enforced: a supervised binary
+  that is not shipped fails `build/test_mkinitramfs.py`, and the rootfs is
+  cleaned before repopulating so a removed binary cannot linger from an earlier
+  build. `nilrecovery` was once missing from the list while the recovery code
+  existed — the menu was unreachable on built images until the QEMU recovery
+  harness made the gap visible. Anything PID 1 execs must be in `SHIPPED_BINS`.
+
+### Packaging: no fake build paths, no unshipped "services"
+
+`docs/packaging.md` is the map. Rules learned the hard way:
+
+- **A script that prints success must do the work.** `build-libhybris.sh`,
+  `mkinitramfs.sh` and `mkinstaller.sh` printed `[OK]` while only creating
+  directories or a GRUB config; they are deleted. Do not reintroduce a
+  placeholder that claims to compile, package or flash.
+- **One shell implementation.** `shell/*.c` was a "complete Wayland compositor"
+  that printed a banner and slept, and `build/build.sh` installed it over the
+  Rust `nilshell`. The C files are gone; the Rust binary is canonical.
+- **A daemon with a sleeping `main()` is not a service.** `backupd`, `dnsd`,
+  `mediad`, `nilsr`, `nilstore` and `niltrace` keep tested library code but are
+  not shipped or supervised; their `main.rs` says so. Wiring one up requires an
+  IPC loop, `SHIPPED_BINS`, `services.toml`, and the packaging test.
+- **`docs/src` is generated.** `tools/mkdocs.sh --check` (run by
+  `build/test_docs_sync.py`) fails when the mdBook copy drifts from `docs/*.md`.
+  Edit the canonical page, not the copy.
+
 
 ### Simulator shell: one tap dispatcher, proven by walkthrough
 

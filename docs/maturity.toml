@@ -29,8 +29,8 @@
 [[entries]]
 name = "Linux Kernel Boot (x86_64)"
 tier = "functional-prototype"
-details = "Linux LTS 6.6 x86_64, bootable under QEMU with initramfs; boot completes in ~200ms with 7 core services active"
-evidence = ["build/qemu-smoke.py", "build/qemu-run.sh", "build/qemu-boot.sh", "docs/boot-process.md"]
+details = "Linux LTS 6.6 x86_64, bootable under QEMU with initramfs; boot completes in ~600ms with 18 services active (7 core readiness sockets verified)"
+evidence = ["build/qemu-smoke.py", "docs/boot-process.md"]
 simulated = false
 
 [[entries]]

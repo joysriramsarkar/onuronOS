@@ -1,4 +1,6 @@
 // services/niltrace/src/main.rs — Kernel ftrace to Chrome JSON Profiler (niltrace)
+// NOT SHIPPED: main() is a prototype loop that does not serve its socket;
+// the crate is kept for its tested library logic. See docs/packaging.md.
 // Interacts with Linux ftrace (/sys/kernel/tracing) and userspace trace_marker,
 // converts kernel scheduling, irq, and UI markers into Chrome/Perfetto Trace Event JSON format.
 

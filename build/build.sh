@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build/build.sh — NilOS Complete Image Builder
+# build/build.sh — Onuron OS Complete Image Builder
 # Usage: ./build.sh [x86_64-generic | arm64-generic | target-device]
 set -euo pipefail
 
@@ -28,7 +28,7 @@ OUT="$TOP/out/$DEVICE"
 SYS="$OUT/rootfs"
 
 echo "========================================================="
-echo "             Building NilOS for $DEVICE                  "
+echo "             Building Onuron OS for $DEVICE                  "
 echo "========================================================="
 
 rm -rf "$OUT"
@@ -51,9 +51,9 @@ else
 fi
 
 BINS=(
-  nilinit nild nilkeyd nilandroidd nilstore notifyd nilimed powerd
-  crashd camerad authd nilttsd vpnd dnsd backupd btd telephonyd niltrace nilperf
-  thermald alarmd nilwdt logd clipd nilupd audiod mediad userd nilsr ntpd netd
+  nilinit nild nilkeyd nilandroidd notifyd nilimed powerd
+  crashd camerad authd nilttsd vpnd btd telephonyd nilperf
+  thermald alarmd nilwdt logd clipd nilupd audiod userd ntpd netd
   nilrt-launch nilinstall nilfastbootd nilverify nilrecovery halctl
   present_demo bootsplash nilbus nilpkg hello busdemo animdemo lockscreen
   bridgedemo oobe launcher settings camdemo clockwidget nilshell nilc nilrt
@@ -70,13 +70,10 @@ for b in "${BINS[@]}"; do
   fi
 done
 
-echo "==> [2/6] Compiling Native C/C++ Components & Compositor"
-if [ -f "$TOP/shell/Makefile" ]; then
-  make -C "$TOP/shell"
-  if [ -f "$TOP/shell/nilshell" ]; then
-    install -m755 "$TOP/shell/nilshell" "$SYS/usr/bin/"
-  fi
-fi
+echo "==> [2/6] Compiling Native C/C++ Components"
+# There is deliberately no C "nilshell" here: the legacy stub in shell/*.c only
+# printed a banner and slept, and installing it over the Rust /usr/bin/nilshell
+# silently replaced the real shell. The Rust workspace build above is canonical.
 
 if [ -f "$TOP/hal/Makefile" ]; then
   make -C "$TOP/hal"
@@ -140,5 +137,5 @@ EOF
 (cd "$OUT" && sha256sum * 2>/dev/null | grep -v "checksums.sha256" > checksums.sha256 || true)
 
 echo "========================================================="
-echo "       NilOS build completed successfully: $OUT           "
+echo "       Onuron OS build completed successfully: $OUT           "
 echo "========================================================="

@@ -1,4 +1,6 @@
 // services/mediad/src/main.rs — Media Indexer & Scanner Daemon (mediad)
+// NOT SHIPPED: main() is a prototype loop that does not serve its socket;
+// the crate is kept for its tested library logic. See docs/packaging.md.
 // Scans device storage (/data/media, /data/dcim, /sdcard), classifies audio, video,
 // and images by MIME type, maintains indexed catalog, and serves media queries to apps.
 

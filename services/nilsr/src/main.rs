@@ -1,4 +1,6 @@
 // services/nilsr/src/main.rs — Accessibility Screen Reader (nilsr)
+// NOT SHIPPED: main() is a prototype loop that does not serve its socket;
+// the crate is kept for its tested library logic. See docs/packaging.md.
 // Listens for accessibility focus and tree changes from NilUI and applications,
 // translates visual elements, roles, and icons into spoken descriptions (Bangla & English).
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-build/mkinitramfs.py — NilOS Standalone Initramfs & Image Generator
+build/mkinitramfs.py — Onuron OS Standalone Initramfs & Image Generator
 Creates a Linux-compatible SVR4 (070701) cpio.gz initramfs for QEMU x86_64 boot.
 Runs completely cross-platform without requiring external 'cpio' or 'mknod'.
 """
@@ -69,6 +69,25 @@ STORAGE_MODULE_NAMES = [
     "ext4.ko",
 ]
 
+# Every binary copied into the initramfs. Rule: anything nilinit may exec from
+# etc/nilos/services.toml must be here, or the daemon is silently unavailable on
+# a clean image (nilinit only logs "Service ... not available"). A new daemon or
+# app binary must be added to this list; build/test_mkinitramfs.py enforces the
+# services.toml subset.
+SHIPPED_BINS = [
+    "nilinit", "nild", "nilkeyd", "nilbus", "nilshell",
+    "inputd", "netd", "audiod", "powerd", "notifyd", "nilpkg",
+    "telephonyd", "camerad", "nilupd", "nilwdt", "authd", "ntpd",
+    "settings", "oobe", "hello", "launcher", "nilimed", "nilttsd",
+    "logd", "clipd", "btd", "vpnd", "thermald", "alarmd",
+    "userd", "crashd", "nilandroidd", "nilinstall", "nilup", "nilperf",
+    "nilsoak", "nilrt-sandbox-helper",
+    "nilc", "nilrt-launch", "nilrt", "nilrecovery",
+    "a11y", "backup", "bluetooth", "browser", "calculator", "camera",
+    "display", "files", "language", "messages", "music", "notes",
+    "phone", "security", "sound", "sysupdate", "vpn", "wifi",
+]
+
 
 def provision_storage_modules(arch, rootfs_dir, out_dir):
     """Ensure kernel storage modules (virtio_blk and ext4 stack) are present in rootfs."""
@@ -128,7 +147,7 @@ def provision_storage_modules(arch, rootfs_dir, out_dir):
 
     extracted = [m for m in STORAGE_MODULE_NAMES if os.path.exists(os.path.join(dest_dir, m))]
     if len(extracted) == len(STORAGE_MODULE_NAMES):
-        print(f"[OK] Storage kernel modules provisioned in /lib/modules/storage ({', '.join(extracted)})")
+        print(f"[OK] Storage kernel modules provisioned in {dest_dir} ({', '.join(extracted)})")
     else:
         print(f"[WARN] Partial storage modules provisioned: {extracted}")
 
@@ -376,12 +395,31 @@ def check_reproducible(root_dir):
     return (first_hash == second_hash, first_hash, second_hash)
 
 
+def clean_rootfs(target_rootfs):
+    """Remove every entry under a managed rootfs before repopulating it.
+
+    A reused rootfs keeps binaries that were removed from SHIPPED_BINS, so a
+    local image would differ from a clean CI image and the reproducibility gate
+    would be hashing stale content.
+    """
+    if not os.path.isdir(target_rootfs):
+        return
+    for entry in os.listdir(target_rootfs):
+        path = os.path.join(target_rootfs, entry)
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
+
+
 def prepare_rootfs(arch="x86_64", rootfs_dir=None, allow_host_fallback=False):
     norm_arch = "aarch64" if arch in ("aarch64", "arm64") else ("x86_64" if arch in ("x86_64", "amd64") else None)
     if not norm_arch or norm_arch not in ARCH_CONFIGS:
         raise ValueError(f"Unknown or unsupported architecture: {arch}")
 
     target_rootfs = rootfs_dir or ROOTFS
+    # Rebuild from a clean tree so removed binaries cannot linger.
+    clean_rootfs(target_rootfs)
     os.makedirs(target_rootfs, exist_ok=True)
     dirs = [
         "bin", "sbin", "usr/bin", "usr/lib", "etc/nilos",
@@ -403,18 +441,7 @@ def prepare_rootfs(arch="x86_64", rootfs_dir=None, allow_host_fallback=False):
     release_dir = os.path.join(TOP, "target", triple, "release")
     fallback_release = os.path.join(TOP, "target", "release")
 
-    bins = [
-        "nilinit", "nild", "nilkeyd", "nilbus", "nilshell",
-        "inputd", "netd", "audiod", "powerd", "notifyd", "nilpkg",
-        "settings", "oobe", "hello", "launcher", "nilimed", "nilttsd",
-        "logd", "clipd", "btd", "vpnd", "thermald", "alarmd",
-        "userd", "crashd", "nilandroidd", "nilinstall", "nilup", "nilperf",
-        "nilsoak", "nilrt-sandbox-helper",
-        "nilc", "nilrt-launch", "nilrt", "nilrecovery",
-        "a11y", "backup", "bluetooth", "browser", "calculator", "camera",
-        "display", "files", "language", "messages", "music", "notes",
-        "phone", "security", "sound", "sysupdate", "vpn", "wifi",
-    ]
+    bins = SHIPPED_BINS
     installed_bins = {}
 
     # Cross-architecture check: if target is aarch64, fallback to host target/release is prohibited unless explicitly allowed
@@ -510,7 +537,7 @@ def write_manifest_and_checksums(out_dir, arch, kernel_file, initrd_file, instal
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="NilOS Initramfs & Image Builder")
+    parser = argparse.ArgumentParser(description="Onuron OS Initramfs & Image Builder")
     parser.add_argument("--target", default=None,
                         help="Target profile name or alias (e.g. qemu-x86_64, qemu-aarch64)")
     parser.add_argument("--arch", choices=["x86_64", "aarch64", "arm64"], default="x86_64",
@@ -535,7 +562,7 @@ def main(argv=None):
     initrd_path = os.path.join(out_dir, cfg["initrd_name"])
 
     print("=========================================================")
-    print(f"      NilOS Initramfs & Image Builder ({norm_arch})      ")
+    print(f"      Onuron OS Initramfs & Image Builder ({norm_arch})      ")
     print("=========================================================")
 
     if args.check_reproducible:

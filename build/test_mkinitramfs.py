@@ -121,6 +121,40 @@ class InitramfsTests(unittest.TestCase):
                 mkinitramfs.validate_elf_architecture(arm_elf, "x86_64")
 
 
+class PackagingConsistencyTests(unittest.TestCase):
+    """A supervised daemon that is not shipped is a silent boot failure."""
+
+    def test_every_supervised_service_binary_is_shipped(self):
+        import re
+
+        services = os.path.join(
+            os.path.dirname(SCRIPT), "..", "etc", "nilos", "services.toml"
+        )
+        with open(services, encoding="utf-8") as f:
+            text = f.read()
+        execs = re.findall(r'exec = "([^"]+)"', text)
+        self.assertTrue(execs, "services.toml has no exec entries")
+        missing = sorted({os.path.basename(e) for e in execs} - set(mkinitramfs.SHIPPED_BINS))
+        self.assertEqual(
+            missing,
+            [],
+            "supervised services missing from SHIPPED_BINS (nilinit only logs "
+            f"'not available'): {missing}",
+        )
+
+    def test_clean_rootfs_drops_binaries_removed_from_shipped_bins(self):
+        # A reused rootfs must not keep a binary that is no longer shipped.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "rootfs")
+            stale = os.path.join(root, "usr", "bin", "stale-daemon")
+            os.makedirs(os.path.dirname(stale))
+            with open(stale, "wb") as f:
+                f.write(b"old")
+            mkinitramfs.clean_rootfs(root)
+            self.assertFalse(os.path.exists(stale))
+            self.assertTrue(os.path.isdir(root))
+
+
 if __name__ == "__main__":
     unittest.main()
 

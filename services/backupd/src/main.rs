@@ -1,4 +1,6 @@
 // services/backupd/src/main.rs — Authenticated Encrypted Backup & Restore Daemon (backupd)
+// NOT SHIPPED: main() is a prototype loop that does not serve its socket;
+// the crate is kept for its tested library logic. See docs/packaging.md.
 // Manages system snapshot creation, package state backup, encrypted .nilbak container
 // packaging with authenticated integrity protection, and restore flows.
 

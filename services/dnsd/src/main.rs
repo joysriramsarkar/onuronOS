@@ -1,4 +1,6 @@
 // services/dnsd/src/main.rs — DNS-over-TLS Secure Resolver & Local Cache Daemon (dnsd)
+// NOT SHIPPED: main() is a prototype loop that does not serve its socket;
+// the crate is kept for its tested library logic. See docs/packaging.md.
 // Provides encrypted DNS queries (RFC 7858 DoT / RFC 1035 wire format),
 // local hosts table resolution, and in-memory TTL caching for OnuronOS networking.
 

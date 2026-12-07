@@ -1,4 +1,6 @@
 // services/nilstore/src/main.rs — OnuronOS 4KiB Content-Addressed Delta Chunk Server & Cache Manager
+// NOT SHIPPED: main() is a prototype loop that does not serve its socket;
+// the crate is kept for its tested library logic. See docs/packaging.md.
 // Manages local disk cache at /data/chunks and provides local Unix IPC and chunk queries.
 use std::fs;
 use std::path::PathBuf;
