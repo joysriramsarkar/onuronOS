@@ -65,7 +65,7 @@ pub(crate) const TREES_DIR: &str = "trees";
 
 /// The signed manifest is larger than the single-image one because it lists
 /// every file, but it is still bounded before parsing.
-const MAX_PAYLOAD_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_PAYLOAD_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PAYLOAD_FILES: usize = 4096;
 const MAX_PAYLOAD_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 1024;
@@ -407,6 +407,28 @@ fn verify_source_file(payload_dir: &Path, file: &PayloadFile) -> Result<(), Stri
         ));
     }
     Ok(())
+}
+
+/// Verify a signed payload manifest that has been read into memory (used by the
+/// remote fetch path before any file is downloaded).
+pub fn verify_payload_manifest_bytes(
+    bytes: &[u8],
+    key_dir: &Path,
+) -> Result<PayloadManifest, String> {
+    if bytes.len() as u64 > MAX_PAYLOAD_MANIFEST_BYTES {
+        return Err("Payload manifest is too large".into());
+    }
+    let manifest: PayloadManifest =
+        serde_json::from_slice(bytes).map_err(|e| format!("Invalid payload manifest: {e}"))?;
+    validate_payload_manifest(&manifest)?;
+    let canonical = manifest.canonical_bytes()?;
+    verify_signed_envelope(
+        &canonical,
+        manifest.signature_hex.as_deref(),
+        manifest.public_key_hex.as_deref(),
+        key_dir,
+    )?;
+    Ok(manifest)
 }
 
 /// Verify a signed multi-file payload *before anything is written to the

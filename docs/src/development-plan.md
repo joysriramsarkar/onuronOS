@@ -144,12 +144,14 @@ and ownership/xattrs/capabilities/SELinux labels/modes are not preserved.
 
 Tasks:
 
-- [ ] P0-3.1 `nilupd fetch` for payloads: HTTPS manifest + file list, bounded
+- [x] P0-3.1 `nilupd fetch` for payloads: HTTPS manifest + file list, bounded
       download, per-file digest, resume or clean restart, staging residue
-      cleanup. Reuse `fetch.rs` TLS/trust code.
-- [ ] P0-3.2 Publisher CLI (`nilup payload pack/sign`): build `payload.json`
+      cleanup. Reuse `fetch.rs` TLS/trust code. (`fetch_payload` +
+      `nilupd fetch-payload`; tests cover a good fetch, a same-length tampered
+      file rejected with staging cleaned.)
+- [x] P0-3.2 Publisher CLI (`nilup payload-pack`): build `payload.json`
       from a directory, sign with the existing trust scheme, verify before
-      publishing.
+      publishing. (Remote fetch and metadata preservation remain below.)
 - [ ] P0-3.3 Preserve metadata on apply: uid/gid, mode (including directories),
       xattrs, capabilities, ACLs, SELinux labels; reject what cannot be applied.
       Include `mode` in the tree digest.

@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nilpkg::{generate_keypair, hex};
-use nilupd::{sign_update, verify_image, UpdateManifest};
+use nilupd::{
+    sign_payload, sign_update, verify_image, PayloadFile, PayloadManifest, UpdateManifest,
+    PAYLOAD_FORMAT, PAYLOAD_FORMAT_VERSION,
+};
 use sha2::{Digest, Sha256};
 
 fn print_help() {
@@ -25,6 +28,10 @@ fn print_help() {
     println!(
         "        Verify an update directory (image + update.json) against trusted publisher keys."
     );
+    println!("  nilup payload-pack <source_dir> <out_dir> --key <key_file>");
+    println!("             [--name <name>] [--version <ver>] [--target-slot <A|B>]");
+    println!("             [--current-hash <sha256>] [--device <id>] [--rollback-index <n>]");
+    println!("        Pack a directory into a signed multi-file payload (payload.json + files/).");
     println!("  nilup info <update_dir_or_json>");
     println!("        Display parsed update manifest information.");
     println!("=========================================================");
@@ -218,6 +225,212 @@ fn cmd_sign(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_payload_pack(args: &[String]) -> Result<(), String> {
+    if args.len() < 2 {
+        return Err("Usage: nilup payload-pack <source-dir> <out-dir> --key <key_file> [--name <name>] [--version <ver>] [--target-slot <A|B>] [--current-hash <hash>] [--device <id>] [--rollback-index <n>]".into());
+    }
+    let source_dir = PathBuf::from(&args[0]);
+    let out_dir = PathBuf::from(&args[1]);
+    if !source_dir.is_dir() {
+        return Err(format!(
+            "Source directory does not exist: {}",
+            source_dir.display()
+        ));
+    }
+
+    let mut key_file: Option<PathBuf> = None;
+    let mut name = "OnuronOS System Update".to_string();
+    let mut version = "1.0.0".to_string();
+    let mut target_slot = "B".to_string();
+    let mut current_hash = String::new();
+    let mut target_device = String::new();
+    let mut rollback_index: u32 = 0;
+
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--key" => {
+                i += 1;
+                key_file = args.get(i).map(PathBuf::from);
+            }
+            "--name" => {
+                i += 1;
+                if let Some(n) = args.get(i) {
+                    name = n.clone();
+                }
+            }
+            "--version" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    version = v.clone();
+                }
+            }
+            "--target-slot" => {
+                i += 1;
+                if let Some(s) = args.get(i) {
+                    target_slot = s.to_uppercase();
+                }
+            }
+            "--current-hash" => {
+                i += 1;
+                if let Some(h) = args.get(i) {
+                    current_hash = h.clone();
+                }
+            }
+            "--device" => {
+                i += 1;
+                if let Some(d) = args.get(i) {
+                    target_device = d.clone();
+                }
+            }
+            "--rollback-index" => {
+                i += 1;
+                if let Some(r) = args.get(i) {
+                    rollback_index = r
+                        .parse::<u32>()
+                        .map_err(|e| format!("Invalid rollback index: {e}"))?;
+                }
+            }
+            other => return Err(format!("Unknown option '{other}'")),
+        }
+        i += 1;
+    }
+
+    let key_path = key_file.ok_or("Missing required --key option")?;
+    let key_text = fs::read_to_string(&key_path)
+        .map_err(|e| format!("Could not read key {}: {e}", key_path.display()))?;
+    let raw_key =
+        hex::decode(key_text.trim()).map_err(|e| format!("Invalid hex private key: {e}"))?;
+    let key_bytes: [u8; 32] = raw_key
+        .try_into()
+        .map_err(|_| "Private key must be exactly 32 bytes (64 hex characters)")?;
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&key_bytes);
+
+    let files_root = out_dir.join("files");
+    if out_dir.exists() {
+        // A stale payload tree would ship old files the manifest no longer lists.
+        fs::remove_dir_all(&out_dir).map_err(|e| {
+            format!("Could not clear old payload dir {}: {e}", out_dir.display())
+        })?;
+    }
+    fs::create_dir_all(&files_root)
+        .map_err(|e| format!("Could not create {}: {e}", files_root.display()))?;
+
+    let mut entries = Vec::new();
+    collect_payload_files(&source_dir, &source_dir, &mut entries)?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut files = Vec::with_capacity(entries.len());
+    for (rel, src, mode) in &entries {
+        let dest = files_root.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+        }
+        fs::copy(src, &dest)
+            .map_err(|e| format!("Could not copy {} -> {}: {e}", src.display(), dest.display()))?;
+        let sha256 = file_sha256(&dest)?;
+        let size = fs::metadata(&dest)
+            .map_err(|e| format!("Could not stat {}: {e}", dest.display()))?
+            .len();
+        files.push(PayloadFile {
+            path: rel.clone(),
+            size,
+            sha256,
+            mode: *mode,
+        });
+    }
+
+    let mut manifest = PayloadManifest {
+        format: PAYLOAD_FORMAT.to_string(),
+        format_version: PAYLOAD_FORMAT_VERSION,
+        name,
+        version,
+        target_slot,
+        current_image_sha256: current_hash,
+        target_device,
+        rollback_index,
+        files,
+        signature_hex: None,
+        public_key_hex: None,
+    };
+    sign_payload(&mut manifest, &signing_key);
+
+    let manifest_path = out_dir.join("payload.json");
+    let json_text = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| format!("Failed to serialize payload manifest: {e}"))?;
+    fs::write(&manifest_path, json_text).map_err(|e| {
+        format!(
+            "Could not write manifest to {}: {e}",
+            manifest_path.display()
+        )
+    })?;
+
+    println!(
+        "[nilup] Packaged {} file(s) into {}",
+        manifest.files.len(),
+        out_dir.display()
+    );
+    if let Some(sig) = &manifest.signature_hex {
+        println!("  Signature:  {sig}");
+    }
+    if let Some(pubk) = &manifest.public_key_hex {
+        println!("  Publisher:  {pubk}");
+    }
+    Ok(())
+}
+
+fn collect_payload_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf, u32)>,
+) -> Result<(), String> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| format!("Could not read {}: {e}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Could not read {}: {e}", dir.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("Could not stat {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Payload source contains a symlink (not supported): {}",
+                path.display()
+            ));
+        }
+        if meta.is_dir() {
+            collect_payload_files(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| format!("Path {} is outside {}: {e}", path.display(), root.display()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let mode = file_mode(&meta);
+            out.push((rel, path, mode));
+        } else {
+            return Err(format!(
+                "Payload source contains a non-regular file: {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn file_mode(meta: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o777
+}
+
+#[cfg(not(unix))]
+fn file_mode(_meta: &fs::Metadata) -> u32 {
+    0o644
+}
+
 fn cmd_verify(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err("Usage: nilup verify <update_dir> --key-dir <trusted_key_dir>".into());
@@ -304,6 +517,7 @@ fn main() -> ExitCode {
     let res = match args[1].as_str() {
         "keygen" => cmd_keygen(&args[2..]),
         "sign" => cmd_sign(&args[2..]),
+        "payload-pack" => cmd_payload_pack(&args[2..]),
         "verify" => cmd_verify(&args[2..]),
         "info" => cmd_info(&args[2..]),
         cmd => Err(format!(
@@ -394,4 +608,95 @@ mod tests {
 
         let _ = fs::remove_dir_all(temp);
     }
+
+    #[test]
+    fn test_payload_pack_verify_and_tamper() {
+        let temp = std::env::temp_dir().join(format!(
+            "nilup-payload-test-{:x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = temp.join("source");
+        let out_dir = temp.join("payload");
+        let key_path = temp.join("release.key");
+        let trusted_dir = temp.join("keys").join("trusted");
+        fs::create_dir_all(source.join("etc")).unwrap();
+        fs::create_dir_all(source.join("usr/bin")).unwrap();
+        fs::create_dir_all(&trusted_dir).unwrap();
+        fs::write(source.join("etc/os-release"), b"NAME=OnuronOS\n").unwrap();
+        fs::write(source.join("usr/bin/tool"), b"#!/bin/sh\necho hi\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                source.join("usr/bin/tool"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+
+        cmd_keygen(&[key_path.to_string_lossy().to_string()]).unwrap();
+        let pub_hex = fs::read_to_string(key_path.with_extension("pub")).unwrap();
+        fs::write(trusted_dir.join("release.pub"), pub_hex.trim()).unwrap();
+
+        cmd_payload_pack(&[
+            source.to_string_lossy().to_string(),
+            out_dir.to_string_lossy().to_string(),
+            "--key".to_string(),
+            key_path.to_string_lossy().to_string(),
+            "--name".to_string(),
+            "Payload Test".to_string(),
+            "--version".to_string(),
+            "2.0.0".to_string(),
+        ])
+        .unwrap();
+
+        let key_dir = temp.join("keys");
+        let manifest = nilupd::verify_payload(&out_dir, &key_dir).unwrap();
+        assert_eq!(manifest.files.len(), 2);
+        assert_eq!(manifest.format_version, PAYLOAD_FORMAT_VERSION);
+        let tool = manifest
+            .files
+            .iter()
+            .find(|f| f.path == "usr/bin/tool")
+            .expect("tool entry");
+        assert_eq!(tool.mode, 0o755);
+        assert!(out_dir.join("files/usr/bin/tool").is_file());
+
+        // A tampered staged file must fail verification.
+        fs::write(out_dir.join("files/etc/os-release"), b"TAMPERED\n").unwrap();
+        assert!(nilupd::verify_payload(&out_dir, &key_dir).is_err());
+
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_payload_pack_rejects_symlinks() {
+        let temp = std::env::temp_dir().join(format!(
+            "nilup-symlink-test-{:x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = temp.join("source");
+        let key_path = temp.join("release.key");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("real"), b"data").unwrap();
+        std::os::unix::fs::symlink("real", source.join("link")).unwrap();
+        cmd_keygen(&[key_path.to_string_lossy().to_string()]).unwrap();
+
+        let res = cmd_payload_pack(&[
+            source.to_string_lossy().to_string(),
+            temp.join("out").to_string_lossy().to_string(),
+            "--key".to_string(),
+            key_path.to_string_lossy().to_string(),
+        ]);
+        assert!(res.is_err(), "symlink sources must be rejected");
+        let _ = fs::remove_dir_all(temp);
+    }
+
 }

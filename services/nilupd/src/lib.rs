@@ -40,8 +40,14 @@ use nilpkg::{compute_sha256, hex, is_revoked, trusted_publisher, verify_signatur
 mod crash;
 pub mod fetch;
 pub mod payload;
-pub use fetch::{fetch_update, fetch_update_with_agent, FetchUpdateOptions, FetchedUpdate};
-pub use payload::{apply_payload, sign_payload, verify_payload, PayloadFile, PayloadManifest};
+pub use fetch::{
+    fetch_payload, fetch_payload_with_agent, fetch_update, fetch_update_with_agent,
+    FetchUpdateOptions, FetchedUpdate,
+};
+pub use payload::{
+    apply_payload, sign_payload, verify_payload, PayloadFile, PayloadManifest, PAYLOAD_FORMAT,
+    PAYLOAD_FORMAT_VERSION,
+};
 
 /// The two A/B slots. Exactly one is active at a time.
 pub const SLOTS: [&str; 2] = ["A", "B"];
