@@ -22,8 +22,6 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
 
-#[cfg(unix)]
-use nilkeyd::hex_encode;
 use nilkeyd::{
     apply_fscrypt_policy, count_open_handles_under, decrypt_data, default_device_secret_path,
     default_fscrypt_dirs, default_master_key_path, default_record_path, device_secret_fingerprint,

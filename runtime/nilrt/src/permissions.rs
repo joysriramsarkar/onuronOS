@@ -194,15 +194,14 @@ impl AppPolicy {
         if is_safe_device_path(path) {
             return PermissionDecision::Allowed;
         }
-        if !write {
-            if is_runtime_read_path(path)
+        if !write
+            && (is_runtime_read_path(path)
                 || self
                     .read_only_paths
                     .iter()
-                    .any(|allowed| is_within(path, allowed))
-            {
-                return PermissionDecision::Allowed;
-            }
+                    .any(|allowed| is_within(path, allowed)))
+        {
+            return PermissionDecision::Allowed;
         }
         let perm = if write {
             "storage.write"
