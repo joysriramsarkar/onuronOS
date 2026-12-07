@@ -129,8 +129,9 @@ Tasks:
       rootfs app (not only the no-rootfs sandbox).
 - [ ] P0-2.4 Build and run the mediation test on aarch64 (QEMU), including the
       arm64 syscall table; fail closed on an unknown arch.
-- [ ] P0-2.5 Add a devices-cgroup plan (or document the accepted risk) for
-      device-node access, per the C2 review.
+- [x] P0-2.5 Add a devices-cgroup plan (or document the accepted risk) for
+      device-node access, per the C2 review. Documented in ADR-0018: masking is
+      the mechanism today; a devices cgroup/LSM path is the revisit trigger.
 
 Acceptance: new race test fails before the fix and passes after; rootfs and
 arm64 jobs green; ADR-0022 updated with the new allow semantics.
