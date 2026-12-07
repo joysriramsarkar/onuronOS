@@ -12,7 +12,7 @@ This living document formalizes the threat landscape, trust boundaries, fail-clo
 |---|---|---|---|
 | **Root of Trust (RoT)** | Kernel, `nilinit` (PID 1), and base system images | **Integrity & Authenticity** | Cryptographic Verified Boot (AVB/dm-verity), read-only rootfs, immutable CIL SELinux policy |
 | **System Signing Keys** | Ed25519 OS release & OTA publisher keys | **Confidentiality & Provenance** | Pinned trust store, offline key ceremonies, hardware security modules (HSM) / protected CI |
-| **User Data & Encryption** | `/data/user/<uid>` personal files, SMS, contacts, credentials | **Confidentiality & Integrity** | Linux `fscrypt v2` (AES-256-XTS), TEE-backed master keys, runtime memory eviction by `nilkeyd` |
+| **User Data & Encryption** | `/data/user/<uid>` personal files, SMS, contacts, credentials | **Confidentiality & Integrity** | Linux `fscrypt v2` (AES-256-XTS), TEE-backed master keys (not yet), explicit-lock key eviction by `nilkeyd` (`FS_IOC_REMOVE_ENCRYPTION_KEY`) |
 | **Hardware Capabilities** | Camera, microphone, cellular radio, GPS, Bluetooth | **Authorization & Least Privilege** | Capability brokering through `nilrt` permission broker, no raw evdev or V4L2 access for apps |
 | **Inter-Process IPC** | Unix domain sockets under `/run/nilos/` and `/run/onuron/` | **Message Authenticity & Isolation** | Length-prefixed versioned framing (`ONUR` magic, 1 MiB cap), peer UID/GID credential verification |
 | **Application Runtime** | Native `.nilax` applications executing inside `nilrt` | **Containment & Non-Interference** | Linux namespaces (PID, Mount, Net, IPC), seccomp-BPF (~110 syscall allowlist), MCS isolation |

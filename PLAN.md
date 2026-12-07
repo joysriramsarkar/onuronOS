@@ -5,7 +5,7 @@
 ## বর্তমান অবস্থা
 - nilinit PID1 (mount/cgroup/SELinux/services.toml/supervision/recovery) + 30 সার্ভিস (policy-lib + `ONUR` IPC) + QEMU headless smoke (`boot completed` + healthy) + ext4 persistence (2-boot) — সব unit-tested, QEMU-স্তরে বিশ্বাসযোগ্য।
 - HAL পাতলা (C-ABI) + `runtime/nilhal` + FakeHAL; shell dual (Rust OOBE/PIN + legacy C); `nilui-gpu` DRM dumb-buffer।
-- ফাঁক: sandbox-এর পরের ধাপ (user-ns/SELinux diye ptrace, devices cgroup), fscrypt-এর lock-time key eviction/TEE/legacy-dir migration, ref-board NOT VALIDATED, nilupd HTTPS/power-cut, 24h soak, Android-compat placeholder।
+- ফাঁক: sandbox-এ ptrace-এর জন্য user-ns/SELinux ও devices cgroup; fscrypt-এর TEE/legacy-dir migration ও suspend-time eviction; ref-board NOT VALIDATED; measured boot/TPM নেই; nilupd-এর remote multi-file fetch ও publisher packaging CLI; 24h soak; Android-compat placeholder।
 
 ## পরের 6 (docs/improvement-plan ক্রমে)
 1. `linux-qemu.yml` clean-runner-এ সবুজ (musl + `cargo test` + `qemu-smoke.py`) + failing-test gate।
@@ -13,12 +13,14 @@
 3. Live-boot IPC audit (সবুজ) + sandbox attack harness (সবুজ); বাকি: ptrace-এর জন্য user-ns/SELinux ও devices cgroup।
 4. ✅ fscrypt v2 unlock-time handoff (`nilkeyd fscrypt` after PIN), real ext4 `-O encrypt`-এ QEMU-verified (ADR-0019); বাকি lock-time eviction, TEE, legacy plaintext migration।
 5. `qemu-aarch64 -M virt` বুট + `docs/reference-board.md` HW matrix শুরু।
-6. Release hardening: nilupd HTTPS + power-cut test, kernel digest-pin, 24h soak (RSS/FD/proc), `mke2fs` determinism।
+6. Release hardening: ✅ signed multi-file update payload + ১০-boundary power-cut matrix (ADR-0021), ✅ byte-reproducible real ext4 image (e2fsprogs 1.47.2), ✅ lock-time fscrypt key eviction (ADR-0023); বাকি remote multi-file fetch, publisher packaging CLI, 24h soak।
 
 ## DoD
 - `cargo test` + `qemu-smoke.py` + persistence + recovery সবুজ; `docs/maturity.toml` + `gen-maturity.py --check` পাস।
 
 ## এই সেশনে
+- [x] 6 Dec: চার-লেন সোয়ার্ম (আলাদা worktree) — F2 multi-file signed update payload + ১০-boundary power-cut matrix (`services/nilupd/src/payload.rs`, test-only crash injector, ADR-0021, 32 tests); E2 seccomp user-notification path mediation (device/outside-write/symlink-escape/`/proc/self/root` → `EACCES`, data-write allowed, `notify-race` ৬ষ্ঠ attack case, ADR-0022); C4 lock-time fscrypt eviction (`nilkeyd fscrypt lock`, busy = honest "NOT locked", QEMU probe-এ lock→read denied→re-unlock, ADR-0023); F1 real ext4 image byte-reproducible (fixed UUID/hash_seed/FAKE_TIME + sorted staging, `check-reproducible.py --real-disk`, দুবার একই SHA-256)।
+- [x] 6 Dec: সব লেন `test`-এ merge; `cargo test --workspace` সবুজ, sandbox attack 6/6 (root-এ সত্যিই চালানো), fscrypt QEMU probe PASS (lock + reboot phase), reproducibility gate তিনটি artifact-এ PASS; root-only `permission_mediation` test-ও পাস। সীমাবদ্ধতা ADR/docs-এ স্পষ্ট: allow-side `CONTINUE` race, mediated pivot_root app অনাবিষ্কৃত, arm64 untested, real power cut নেই, TEE নেই।
 - [x] 23 Oct: ব্যবহারকারীর রিপোর্টে ৫টি শেল বাগ — ব্রাউজারে WebView পুরো স্ক্রিন ঢেকে ফেলছিল (এখন শুধু পাতা খোলা হলে, ৮,১৫২–৩৮২,৭০০ সীমায়); সেটিংস/ফাইল/নোট/নীলপ্যাক/অ্যান্ড্রয়েড/সফটবাস তালিকা স্ক্রলযোগ্য; স্টেটাস বারের বাঁ অংশ আবার নোটিফিকেশন প্যানেল খোলে; বাঁ/হোম/রিসেন্ট জেসচার ক্যাপসুল সব স্ক্রিনে (লক/OOBE/টার্মিনাল/স্মৃতি ছাড়া); রিংটোন-মিডিয়া-অ্যালার্ম তিনটি স্লাইডারই কাজ করে; টোস্ট আর স্ক্রিনে আটকে থাকে না। `--selftest` এখন ১৭টি চেক পাস করে।
 - [x] 22 Oct: ৩৫টি রেফারেন্স স্ক্রিন (ডার্ক/লাইট) থেকে মাপা ডিজাইন সিস্টেম — `nilsim/src/ui.rs`; স্পেক `docs/ui-design-spec.md`; সিদ্ধান্ত `docs/adr/0010-shell-design-system.md`। ৩৩ স্ক্রিন নতুন করে বাস্তবায়িত (টার্মিনাল ও স্মৃতি ইচ্ছাকৃতভাবে অপরিবর্তিত)।
 - [x] 22 Oct: হেডলেস যাচাই — `nilsim --export-ui <dir>` (সব স্ক্রিন, দুই থিম) ও `nilsim --selftest` (১১টি চেক: রাউটিং, টগল, স্লাইডার, পিন, নোট persist, ব্যাকআপ, আপডেট, prefs)। `cargo test -p nilsim` → ৩টি টেস্ট পাস।

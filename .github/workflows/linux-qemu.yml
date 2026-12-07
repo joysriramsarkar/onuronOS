@@ -38,7 +38,7 @@ jobs:
       - name: Package initramfs (fetch Linux kernel)
         run: python3 build/mkinitramfs.py
       - name: Verify image reproducibility
-        run: python3 build/check-reproducible.py
+        run: python3 build/check-reproducible.py --real-disk
       - name: Persistent-data validation harness
         run: python3 build/persistent-data-test.py
       - name: QEMU boot smoke test

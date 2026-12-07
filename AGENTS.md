@@ -500,12 +500,13 @@ concluding that a process ignored its signal.
 ### Sandbox: attack it, do not just read it
 
 `runtime/nilrt/src/bin/nilrt-sandbox-attack.rs` + `build/sandbox-attack-test.py`
-(C2, ADR-0018) run five cases from *inside* a real sandbox as root: host PIDs
+(C2, ADR-0018) run six cases from *inside* a real sandbox as root: host PIDs
 hidden, `/sys` empty, private `/tmp` and `/dev/shm`, old root unreachable at
 `/.nilrt-old-root`, uid/gid drop, seccomp filter mode, read-only root, masked
-device, network denial (plus a granted-network positive control), and a
-non-root strict launch that must fail closed. The harness exits 77 when not
-root, so CI runs it under `sudo`; never treat a SKIP as a pass.
+device, network denial (plus a granted-network positive control), a non-root
+strict launch that must fail closed, and a `notify-race` case that creates the
+denied device entry only after the mount plan is applied. The harness exits 77
+when not root, so CI runs it under `sudo`; never treat a SKIP as a pass.
 
 It found four bugs that reading the code missed. Three were fail-open; the
 seccomp omission was a false denial that killed strict apps:
@@ -528,6 +529,42 @@ seccomp omission was a false denial that killed strict apps:
 a test needs it. The documented `CI=true` / `NILRT_ALLOW_INSECURE_DEV=1` dev
 fallback is unchanged — without either, an unprivileged strict launch must
 refuse rather than run unconfined.
+
+### Permissions: mediate the path, then still mask the mount
+
+E2 is two layers (ADR-0022). The mount plan (mask denied device nodes with
+`/dev/null`, read-only root) is still applied, but the primary check is a seccomp
+user-notification supervisor in `runtime/nilrt/src/notify.rs`: the filter routes
+path syscalls to a supervisor thread that resolves the real target from the app's
+dirfd/cwd and answers allow or `-EACCES`. Four things worth not re-deriving:
+
+- **Create the supervisor thread before `unshare(CLONE_NEWPID)`.** `clone(CLONE_THREAD)`
+  returns `EINVAL` after the unshare; `Supervisor::spawn_pending` + `arm()`
+  exist for that ordering, and the listener fd is handed to the child over
+  `SCM_RIGHTS` (CLOEXEC).
+- **`/proc/self` is reader-relative.** A supervisor that opens `/proc/self/root`
+  reads its *own* root. Map `/proc/self`, `/proc/thread-self` and `/proc/1` to the
+  app's host `/proc` entry and refuse other numeric `/proc/<pid>` paths.
+- **Mediate both legacy and `*at` forms** (`open`/`creat` and
+  `openat`/`openat2`, `unlink`/`unlinkat`, `mkdir`/`mkdirat`, `rename*`,
+  `truncate`); glibc and musl pick different ones. `openat2`/`renameat2` must not
+  sit in the plain allowlist — without a listener they have to be `EPERM`, or
+  they become a bypass.
+- **Allow is `SECCOMP_USER_NOTIF_FLAG_CONTINUE`, which is not race-free**: the
+  kernel redoes the lookup, so another app thread can swap a symlink in the
+  window. Denied paths are already blocked; closing the allow-side window needs
+  `ADDFD` and is a documented follow-up, not a solved problem.
+
+Fail closed: an unsupported kernel (`EINVAL`/`ENOSYS`/`EOPNOTSUPP` on
+`SECCOMP_FILTER_FLAG_NEW_LISTENER`), a listener that does not arrive within the
+hand-off timeout, a broken fd transfer, or any resolution failure aborts a strict
+launch. The dev fallback (`CI=true`/`NILRT_ALLOW_INSECURE_DEV=1`) stays
+unmediated by design and logs a warning.
+
+The root-only proof is `runtime/nilrt/tests/permission_mediation.rs` plus the
+attack harness's `notify-race` case: device-open, outside-write,
+symlink-escape and `/proc/self/root` all return `EACCES`, an in-data-dir write
+succeeds, and a device entry created after the mount plan is still denied.
 
 ### Soak: sample the guest, not the host
 
@@ -609,6 +646,79 @@ unlock).
 Limits are in ADR-0019: new files only (existing plaintext needs a factory
 reset/migration), no TEE, the master key file lives in `/run` until reboot,
 and not every legacy `/data` path is a target yet.
+
+**Lock evicts; it never pretends.** `nilkeyd fscrypt lock` (ADR-0023) issues
+`FS_IOC_REMOVE_ENCRYPTION_KEY` with the 16-byte identifier read from each
+target's own policy — no PIN or master key needed — then confirms with
+`FS_IOC_GET_ENCRYPTION_KEY_STATUS`. `FILES_BUSY`/`OTHER_USERS` is *not* success:
+the command exits 1 and says the key is still resident, and `nilshell` shows that
+warning on the lock screen. `ENOKEY`/absent is idempotent success. Three facts
+worth not re-deriving:
+
+- **Do not hold the target dir's fd while removing its key**, or the kernel
+  reports `FILES_BUSY` on the directory inode itself. The ioctls run from the
+  filesystem mount root (`/proc/self/mountinfo`).
+- **On ext4 a locked lookup fails with `ENOENT`**, not `ENOKEY`: encrypted names
+  cannot be resolved. The probe accepts `ENOENT`/`ENOKEY`/`EACCES` and proves the
+  file was hidden rather than deleted by unlocking again.
+- **Eviction is wired to the explicit lock action only.** There is no product
+  suspend/screen-off hook, and an app may hold files open; do not add eviction
+  to a timer or to screen-off without a busy-file story.
+
+`build/fscrypt-probe.py` covers busy-lock refusal → lock → read denied →
+idempotent lock → wrong PIN refused → correct PIN re-unlock, plus a
+default-path lock before the reboot phase. `nilkeyd fscrypt lock` with the
+default target list also scrubs `/run/nilos/master.key`; a `--dir` subset leaves
+it and says so.
+
+### Updates: a signed file list, not an archive
+
+`nilupd` accepts two layouts (ADR-0021): the original single signed image, and a
+multi-file payload — `payload.json` plus `files/<relative path>`. The manifest
+lists every path/size/sha256/mode, is signed with the same Ed25519 scheme and
+trust store as the image manifest, and is rejected for unsigned/bad/wrong/
+revoked publisher, tampered/truncated/missing files, absolute/`..`/backslash
+paths, duplicate or case-duplicate paths, unsafe modes, wrong slot, stale base
+digest and downgrade index. The active pointer never names an unverified tree:
+stage → fsync every file and directory → re-hash the staged tree → fsync the
+journal → rename the tree into the inactive slot → fsync slot meta → atomic
+`active` flip → drop the journal. `recover_pending` discards pre-flip staging,
+repairs a completed flip, and falls back to the previous complete slot if the
+active payload tree is incomplete; `rollback` re-hashes before flipping.
+
+The ten-point power-cut matrix lives in `payload.rs`
+(`power_cut_at_every_payload_boundary_recovers_to_a_complete_slot`). The
+injector is `#[cfg(test)]`-only (`payload::crash`), so a production build has no
+crash switch to flip. Each case must end in exactly the old or the new complete
+system, never a mix.
+
+Limits, stated in ADR-0021 and not to be papered over: `nilupd fetch` still
+fetches single-image updates only (a payload is applied from a local directory);
+there is no publisher packaging CLI; ownership/xattrs/capabilities/ACLs/SELinux
+labels and directory modes are not preserved; symlinks/hardlinks/devices are
+rejected; the tree digest excludes `mode`; an interrupted staging tree is
+discarded and restaged (no resume); and no real power cut on hardware has been
+performed — the test panics at the same durable boundaries, but the host page
+cache is not actually lost.
+
+### Reproducibility: pin mkfs, not just the tree
+
+`build/mkdisk.build_real_image` makes a real ext4 image byte-identical across
+builds on the same e2fsprogs: fixed `-U` UUID, `-E hash_seed`, `-b 4096`,
+`SOURCE_DATE_EPOCH`/`E2FSPROGS_FAKE_TIME`, and `populate_dir` staged in sorted
+creation order with normalized mtime/ownership (`root_owner=0:0`). The staging
+copy matters because `mke2fs -d` allocates inodes and directory entries in
+readdir order; copying in place leaks the host's ordering. `build/check-reproducible.py
+--real-disk` builds twice from its own fixture (no cargo or `out/` needed) and
+compares SHA-256; it prints `unsupported` instead of passing when `mke2fs`
+predates `-E hash_seed` (e2fsprogs < 1.43). Verified here on 1.47.2 with two
+identical digests.
+
+Do not overclaim: a different e2fsprogs build can produce different bytes with
+every input pinned, an unprivileged build keeps the caller's uid/gid instead of
+`0:0`, and the initramfs is only deterministic given identical Rust binaries
+(toolchain variation is not pinned away). A fixed image UUID is a build constant
+only — runtime never reads it.
 
 ### Test-harness note: never count process-wide descriptors
 
