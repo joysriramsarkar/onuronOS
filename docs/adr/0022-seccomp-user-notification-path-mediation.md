@@ -142,11 +142,24 @@ Rationale:
 
 ## Accepted risks / not proven
 
-- **Allow is not race-free.** `SECCOMP_USER_NOTIF_FLAG_CONTINUE` lets the
-  kernel perform its own lookup after the check; another app thread can swap a
-  symlink in that window. Closing that fully needs `SECCOMP_IOCTL_NOTIF_ADDFD`
-  with a pre-opened O_PATH fd (and matching the app's open flags), which is
-  future work. Denials are not racy: the kernel never performs the syscall.
+- **Open allow is race-free; the rest of the mediated set is not.** For
+  `open`/`openat`/`creat` the supervisor opens the already-resolved path under
+  `/proc/<pid>/root` with the app's fsuid/fsgid (per-thread credentials) and
+  installs that fd with `SECCOMP_IOCTL_NOTIF_ADDFD`, so a symlink swapped after
+  the policy check cannot redirect the syscall. The app gets the supervisor's
+  opened file, not a re-lookup. Fallbacks to `CONTINUE` remain for: `openat2`
+  (its `open_how` resolve/extension semantics), `O_PATH`/`O_TMPFILE`,
+  `/proc` and `/sys` (reader-relative / masked mounts), the non-open operations
+  (`unlink`, `rename`, `mkdir`, `truncate`), and kernels without `ADDFD`
+  (detected once, logged, and never fatal). Those fallback paths are still
+  re-lookup racy; denials are never racy because the kernel never performs the
+  syscall.
+- **`ADDFD` install semantics are easy to get wrong.** Without
+  `SECCOMP_ADDFD_FLAG_SETFD`, `newfd` must be `0`; passing `-1` returns `EINVAL`.
+  The supervisor's `srcfd` is opened with `O_CLOEXEC` and closed after the
+  ioctl. `ADDFD` also cannot be used for `/proc/self`-style paths: opening them
+  through `/proc/<pid>/root` resolves against the supervisor's view (the same
+  reader-relative trap the resolver already handles).
 - **Resolution is anchored to the launched app's fd table.** A forked
   descendant that uses its own different dirfd/cwd may be resolved against the
   app's table; unknown or mismatched descriptors fail closed. Descendants that
@@ -175,8 +188,10 @@ Rationale:
 
 ## Revisit triggers
 
-- Kernel support for a race-free `ADDFD`-based allow, or a decision to require
-  it for strict mode.
+- A kernel without `ADDFD` appears in the field: decide whether strict mode
+  should refuse instead of falling back to `CONTINUE`.
+- A strict app needs `openat2` or a non-open operation to be race-free: extend
+  the injected-fd path (or deny those syscalls in strict mode).
 - A real strict app needs a path syscall not in the mediated set, or a runtime
   read path not in `RUNTIME_READ_PREFIXES`: audit and add it explicitly.
 - A mediated installed app with a pivot_root rootfs is brought up on QEMU or a

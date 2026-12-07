@@ -488,9 +488,15 @@ device safely.
   integration test proves device-open/outside-write/symlink-escape/proc-self-root
   all return `EACCES` while a data-dir write succeeds, and the attack harness
   gained a `notify-race` case that creates the denied device entry *after* the
-  mount plan is applied and is still denied (6/6 cases pass). **Limits:** allow
-  uses `SECCOMP_USER_NOTIF_FLAG_CONTINUE`, so an app thread can still swap a
-  symlink inside the re-lookup window (closing it needs `ADDFD`); the real
+  mount plan is applied and is still denied (6/6 cases pass). **Open allow is
+  now race-free:** `open`/`openat`/`creat` are answered with
+  `SECCOMP_IOCTL_NOTIF_ADDFD` after the supervisor opens the already-resolved
+  path under `/proc/<pid>/root` with the app's fsuid/fsgid; a symlink swapped
+  after the check cannot redirect it (unit test opens the resolved path after a
+  swap). `CONTINUE` remains only as a fallback for `openat2`, `O_PATH`/
+  `O_TMPFILE`, `/proc`/`/sys`, the non-open operations (`unlink`/`rename`/
+  `mkdir`/`truncate`), and kernels without `ADDFD` (logged once); those fallback
+  paths are still re-lookup racy, and denials never are. **Limits:** the real
   namespace tests use the no-rootfs sandbox (a mediated `pivot_root` rootfs app
   has not been booted); the arm64 syscall table is compiled out on this host;
   `openat2`/`renameat2` argument handling is classifier-tested only; the

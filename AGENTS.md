@@ -577,10 +577,16 @@ dirfd/cwd and answers allow or `-EACCES`. Four things worth not re-deriving:
   `truncate`); glibc and musl pick different ones. `openat2`/`renameat2` must not
   sit in the plain allowlist — without a listener they have to be `EPERM`, or
   they become a bypass.
-- **Allow is `SECCOMP_USER_NOTIF_FLAG_CONTINUE`, which is not race-free**: the
-  kernel redoes the lookup, so another app thread can swap a symlink in the
-  window. Denied paths are already blocked; closing the allow-side window needs
-  `ADDFD` and is a documented follow-up, not a solved problem.
+- **Open allow is ADDFD, not CONTINUE.** The supervisor opens the already
+  resolved path under `/proc/<pid>/root` with the app's fsuid/fsgid and installs
+  the fd with `SECCOMP_IOCTL_NOTIF_ADDFD`; a symlink swapped after the check
+  cannot redirect it. `newfd` must be `0` without `SECCOMP_ADDFD_FLAG_SETFD`
+  (`-1` is `EINVAL`). `CONTINUE` is only a fallback for `openat2`,
+  `O_PATH`/`O_TMPFILE`, `/proc`/`/sys` (reader-relative/masked), the non-open
+  ops (`unlink`/`rename`/`mkdir`/`truncate`) and kernels without `ADDFD`; those
+  fallback paths are still re-lookup racy, denials never are. Do not open
+  `/proc/self`-style paths through `/proc/<pid>/root` for injection — that reads
+  the supervisor's view.
 
 Fail closed: an unsupported kernel (`EINVAL`/`ENOSYS`/`EOPNOTSUPP` on
 `SECCOMP_FILTER_FLAG_NEW_LISTENER`), a listener that does not arrive within the

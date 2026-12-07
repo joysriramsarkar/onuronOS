@@ -182,8 +182,11 @@ automated Linux/QEMU boot smoke test and persistent data harness now passing gre
   user-notification supervisor (allow/`EACCES` on resolved paths) plus the mount
   plan as defence in depth; root-only tests prove device-open, outside-write,
   symlink-escape and `/proc/self/root` denial, and a late-created device entry is
-  still denied. Allow is not race-free (`CONTINUE` re-lookup), a mediated
-  `pivot_root` rootfs app is untested, and arm64 is compiled out here (ADR-0022).
+  still denied. Open allow is race-free via `ADDFD` (resolved path opened under
+  `/proc/<pid>/root` with the app's fsuid); `CONTINUE` remains only for
+  `openat2`, `O_PATH`/`O_TMPFILE`, `/proc`/`/sys`, non-open ops and kernels
+  without `ADDFD`. A mediated `pivot_root` rootfs app is untested, and arm64 is
+  compiled out here (ADR-0022).
 - **Power-cut safety (F2):** the simulated ten-boundary matrix is joined by a
   real QEMU cache-loss matrix (`build/qemu-powercut-test.py`): guest halts at
   each boundary, host SIGKILLs QEMU with `cache=none`, next boot must have a

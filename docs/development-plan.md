@@ -111,18 +111,20 @@ Effort: M. ADR: none (completes C1); update its status.
 
 ### P0-2. Sandbox mediation: close the allow-side race and cover rootfs/arm64
 
-**Why:** E2 uses `SECCOMP_USER_NOTIF_FLAG_CONTINUE`, which lets the kernel redo
-the lookup, so an app thread can swap a symlink in the window. Rootfs
+**Why:** E2 used `SECCOMP_USER_NOTIF_FLAG_CONTINUE`, which lets the kernel redo
+the lookup, so an app thread could swap a symlink in the window. (Open allow is
+now ADDFD; see the tasks below.) Rootfs
 (`pivot_root`) apps and arm64 are untested.
 
 Tasks:
 
-- [ ] P0-2.1 Implement the allow path with `SECCOMP_IOCTL_NOTIF_ADDFD` (or an
-      `openat2`-based re-check) so an allowed open is performed by the supervisor
-      and the resulting fd is injected; keep `CONTINUE` only as a documented
-      fallback for kernels without `ADDFD`.
-- [ ] P0-2.2 Add an adversarial test that swaps a symlink between request and
-      allow and proves the escape is blocked.
+- [x] P0-2.1 Implement the allow path with `SECCOMP_IOCTL_NOTIF_ADDFD` so an
+      allowed open is performed by the supervisor and the resulting fd is
+      injected; `CONTINUE` remains only for `openat2`, `O_PATH`/`O_TMPFILE`,
+      `/proc`/`/sys`, non-open ops and kernels without `ADDFD` (logged once).
+- [x] P0-2.2 Adversarial test: `resolved_path_is_opened_once_after_a_symlink_swap`
+      proves the supervisor opens the path resolved before the swap; the root
+      attack harness and `permission_mediation` still pass with ADDFD active.
 - [ ] P0-2.3 Run the permission-mediation test against a real `pivot_root`
       rootfs app (not only the no-rootfs sandbox).
 - [ ] P0-2.4 Build and run the mediation test on aarch64 (QEMU), including the
