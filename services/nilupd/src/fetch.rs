@@ -708,6 +708,8 @@ mod tests {
                 size: data.len() as u64,
                 sha256: nilpkg::hex::encode(Sha256::digest(data)),
                 mode: *mode,
+                uid: 0,
+                gid: 0,
             });
             bodies.push(((*path).to_string(), data.to_vec()));
         }

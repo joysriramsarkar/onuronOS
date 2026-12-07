@@ -599,11 +599,11 @@ device safely.
   asserts recovery yields exactly the old or the new complete system, that
   journal/staging are cleared, and that a later apply and rollback still work.
   `nilupd apply`/`verify` auto-detect the layout; `apply-payload`/`verify-payload`
-  are explicit. **Not done:** remote multi-file fetch (`nilupd fetch` still
-  handles single images), a publisher-side payload packaging CLI, preservation of
-  ownership/xattrs/capabilities/ACLs/SELinux labels, directory modes, and a real
-  power cut on hardware (the host page cache is not actually lost); the tree
-  digest also excludes `mode`. Those limits are stated in ADR-0021.
+  are explicit. **Payload format v2** (ADR-0024) puts `mode`/`uid`/`gid` into the
+  tree digest, applies ownership (root apply) and records the format version in
+  slot metadata; v1 payloads still verify with their old digest. **Not done:**
+  preservation of xattrs, capabilities, ACLs, SELinux labels and directory
+  modes; a real power cut on hardware (the host page cache is not actually lost).
 
 ### F3. Endurance and soak testing
 

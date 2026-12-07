@@ -69,6 +69,7 @@ How will the decision be tested or falsified?
 | [ADR-0021](./0021-multi-file-update-payload.md) | Multi-File Signed Update Payload and the Power-Cut Matrix | Accepted | 2026-12-06 |
 | [ADR-0022](./0022-seccomp-user-notification-path-mediation.md) | Seccomp User-Notification Path Mediation for App Permissions | Accepted | 2026-12-06 |
 | [ADR-0023](./0023-fscrypt-lock-time-key-eviction.md) | fscrypt Lock-Time Key Eviction | Accepted | 2026-12-06 |
+| [ADR-0024](./0024-payload-format-v2-metadata.md) | Payload Format v2: Mode and Ownership in the Tree Digest | Accepted | 2026-12-08 |
 
 Do not use ADRs to silently override the canonical architecture. A decision that
 changes a fixed architectural choice requires explicit maintainer approval.

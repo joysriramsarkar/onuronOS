@@ -152,9 +152,11 @@ Tasks:
 - [x] P0-3.2 Publisher CLI (`nilup payload-pack`): build `payload.json`
       from a directory, sign with the existing trust scheme, verify before
       publishing. (Remote fetch and metadata preservation remain below.)
-- [ ] P0-3.3 Preserve metadata on apply: uid/gid, mode (including directories),
-      xattrs, capabilities, ACLs, SELinux labels; reject what cannot be applied.
-      Include `mode` in the tree digest.
+- [x] P0-3.3a Payload format v2 (ADR-0024): `mode`/`uid`/`gid` are in the tree
+      digest, apply sets ownership (root), slot metadata records the format
+      version, and v1 payloads still verify.
+- [ ] P0-3.3b Preserve xattrs, file capabilities, POSIX ACLs, SELinux labels
+      and directory modes; include them in a future digest version.
 - [ ] P0-3.4 A real power-cut matrix on QEMU: kill the VM at each durable
       boundary with the disk cache not flushed (`cache=none`/`writeback` matrix),
       then boot and assert old-or-new-complete.

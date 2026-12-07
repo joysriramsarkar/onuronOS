@@ -56,7 +56,7 @@ use crate::{
 pub const PAYLOAD_FORMAT: &str = "onuron-update-payload";
 /// Current on-disk schema version. Older/newer versions are rejected rather
 /// than parsed optimistically.
-pub const PAYLOAD_FORMAT_VERSION: u32 = 1;
+pub const PAYLOAD_FORMAT_VERSION: u32 = 2;
 
 pub(crate) const PAYLOAD_MANIFEST_FILE: &str = "payload.json";
 pub(crate) const PAYLOAD_FILES_DIR: &str = "files";
@@ -83,6 +83,14 @@ pub struct PayloadFile {
     /// Permission bits (0o000–0o777). Applied on Unix; ignored on Windows.
     #[serde(default = "default_file_mode")]
     pub mode: u32,
+    /// Owner uid (v2 payloads). Ignored on Windows; applied only when running
+    /// as root, otherwise a mismatch fails the apply instead of silently
+    /// keeping the wrong owner.
+    #[serde(default)]
+    pub uid: u32,
+    /// Owner gid (v2 payloads).
+    #[serde(default)]
+    pub gid: u32,
 }
 
 fn default_file_mode() -> u32 {
@@ -199,9 +207,9 @@ fn validate_payload_manifest(manifest: &PayloadManifest) -> Result<(), String> {
             manifest.format
         ));
     }
-    if manifest.format_version != PAYLOAD_FORMAT_VERSION {
+    if !(1..=PAYLOAD_FORMAT_VERSION).contains(&manifest.format_version) {
         return Err(format!(
-            "Unsupported payload format version {} (this updater understands {PAYLOAD_FORMAT_VERSION})",
+            "Unsupported payload format version {} (this updater understands 1..={PAYLOAD_FORMAT_VERSION})",
             manifest.format_version
         ));
     }
@@ -288,32 +296,61 @@ fn validate_payload_manifest(manifest: &PayloadManifest) -> Result<(), String> {
 // ── Digests ─────────────────────────────────────────────────────────────────
 
 #[derive(Serialize)]
-struct DigestEntry<'a> {
+struct DigestEntryV1<'a> {
     path: &'a str,
     size: u64,
     sha256: &'a str,
 }
 
-/// Digest over the manifest's file list (paths sorted, mode deliberately
-/// excluded so the digest is identical on Unix and Windows).
-fn digest_file_list(files: &[PayloadFile]) -> Result<String, String> {
-    let mut entries: Vec<DigestEntry<'_>> = files
-        .iter()
-        .map(|f| DigestEntry {
-            path: &f.path,
-            size: f.size,
-            sha256: &f.sha256,
-        })
-        .collect();
-    entries.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
-    let bytes = serde_json::to_vec(&entries)
-        .map_err(|e| format!("Could not serialize payload digest: {e}"))?;
+#[derive(Serialize)]
+struct DigestEntryV2<'a> {
+    path: &'a str,
+    size: u64,
+    sha256: &'a str,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+/// Digest over the manifest's file list, sorted by path.
+///
+/// v1 deliberately excluded mode so the digest was identical on Unix and
+/// Windows. v2 includes mode/uid/gid so a post-signature mode or owner change
+/// is detected; v1 payloads are still accepted and use the old digest.
+fn digest_file_list(files: &[PayloadFile], format_version: u32) -> Result<String, String> {
+    let bytes = if format_version >= 2 {
+        let mut entries: Vec<DigestEntryV2<'_>> = files
+            .iter()
+            .map(|f| DigestEntryV2 {
+                path: &f.path,
+                size: f.size,
+                sha256: &f.sha256,
+                mode: f.mode,
+                uid: f.uid,
+                gid: f.gid,
+            })
+            .collect();
+        entries.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+        serde_json::to_vec(&entries)
+    } else {
+        let mut entries: Vec<DigestEntryV1<'_>> = files
+            .iter()
+            .map(|f| DigestEntryV1 {
+                path: &f.path,
+                size: f.size,
+                sha256: &f.sha256,
+            })
+            .collect();
+        entries.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+        serde_json::to_vec(&entries)
+    }
+    .map_err(|e| format!("Could not serialize payload digest: {e}"))?;
     Ok(compute_sha256(&bytes))
 }
 
 /// The digest the next update's `current_image_sha256` must name.
 pub(crate) fn manifest_tree_digest(manifest: &PayloadManifest) -> Result<String, String> {
-    digest_file_list(&manifest.files)
+    digest_file_list(&manifest.files, manifest.format_version)
 }
 
 fn walk_tree(base: &Path, dir: &Path, found: &mut Vec<PayloadFile>) -> Result<(), String> {
@@ -338,11 +375,14 @@ fn walk_tree(base: &Path, dir: &Path, found: &mut Vec<PayloadFile>) -> Result<()
                 .collect::<Vec<_>>()
                 .join("/");
             let (sha256, size) = hash_file(&path)?;
+            let (mode, uid, gid) = file_metadata(&path);
             found.push(PayloadFile {
                 path: rel,
                 size,
                 sha256,
-                mode: 0,
+                mode,
+                uid,
+                gid,
             });
         } else {
             return Err(format!(
@@ -357,10 +397,24 @@ fn walk_tree(base: &Path, dir: &Path, found: &mut Vec<PayloadFile>) -> Result<()
 /// Digest of an on-disk tree, using the same canonical file list as the
 /// manifest. Missing, extra, truncated, modified or symlinked entries all
 /// change the result.
-fn digest_tree(root: &Path) -> Result<String, String> {
+fn digest_tree(root: &Path, format_version: u32) -> Result<String, String> {
     let mut found = Vec::new();
     walk_tree(root, root, &mut found)?;
-    digest_file_list(&found)
+    digest_file_list(&found, format_version)
+}
+
+#[cfg(unix)]
+fn file_metadata(path: &Path) -> (u32, u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => (meta.mode() & 0o777, meta.uid(), meta.gid()),
+        Err(_) => (0o644, 0, 0),
+    }
+}
+
+#[cfg(not(unix))]
+fn file_metadata(_path: &Path) -> (u32, u32, u32) {
+    (0o644, 0, 0)
 }
 
 // ── Verification ────────────────────────────────────────────────────────────
@@ -544,7 +598,7 @@ fn prepare_payload_update(
     Ok((manifest, tree_digest, tree_id))
 }
 
-fn stage_one_file(src: &Path, dest: &Path, mode: u32) -> Result<(), String> {
+fn stage_one_file(src: &Path, dest: &Path, mode: u32, uid: u32, gid: u32) -> Result<(), String> {
     let mut reader =
         File::open(src).map_err(|e| format!("Could not open {}: {e}", src.display()))?;
     let mut writer = File::create(dest)
@@ -580,13 +634,23 @@ fn stage_one_file(src: &Path, dest: &Path, mode: u32) -> Result<(), String> {
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         std::fs::set_permissions(dest, std::fs::Permissions::from_mode(mode))
             .map_err(|e| format!("Could not set mode on {}: {e}", dest.display()))?;
+        let meta = std::fs::metadata(dest)
+            .map_err(|e| format!("Could not stat staged file {}: {e}", dest.display()))?;
+        if meta.uid() != uid || meta.gid() != gid {
+            std::os::unix::fs::chown(dest, Some(uid), Some(gid)).map_err(|e| {
+                format!(
+                    "Could not set owner {uid}:{gid} on {}: {e} (apply must run as root to change ownership)",
+                    dest.display()
+                )
+            })?;
+        }
     }
     #[cfg(not(unix))]
     {
-        let _ = mode;
+        let _ = (mode, uid, gid);
     }
 
     writer
@@ -625,7 +689,7 @@ fn stage_payload(
             .ok_or_else(|| format!("{} has no parent directory", dest.display()))?;
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
-        stage_one_file(&src, &dest, file.mode)?;
+        stage_one_file(&src, &dest, file.mode, file.uid, file.gid)?;
     }
 
     // Files first, then every directory, so the whole staging tree is durable.
@@ -652,7 +716,7 @@ fn stage_payload(
             ));
         }
     }
-    let staged_digest = digest_tree(&staging)?;
+    let staged_digest = digest_tree(&staging, manifest.format_version)?;
     if staged_digest != tree_digest {
         return Err("Staged payload tree failed re-verification; aborting".into());
     }
@@ -711,7 +775,7 @@ fn commit_payload(
     sync_dir(&slot)?;
     crash_point(CrashPoint::AfterTreeRename);
 
-    let readback = digest_tree(&final_tree)?;
+    let readback = digest_tree(&final_tree, manifest.format_version)?;
     if readback != tree_digest {
         return Err(format!(
             "Destination payload tree read-back verification failed: expected {tree_digest}, got {readback}"
@@ -725,6 +789,7 @@ fn commit_payload(
         rollback_index: manifest.rollback_index,
         format: "payload".into(),
         tree: format!("{TREES_DIR}/{tree_id}"),
+        payload_format_version: manifest.format_version,
     };
     write_file_atomic(
         &slot_meta_path(install_root, &target),
@@ -794,7 +859,7 @@ pub(crate) fn verify_slot_tree(install_root: &Path, slot: &str) -> Result<SlotMe
     }
 
     let tree = slot_dir(install_root, slot).join(&meta.tree);
-    let digest = digest_tree(&tree)
+    let digest = digest_tree(&tree, meta.payload_format_version)
         .map_err(|e| format!("Slot {slot} payload tree {} is incomplete: {e}", meta.tree))?;
     if digest != meta.image_sha256 {
         return Err(format!(
@@ -947,6 +1012,22 @@ mod tests {
         ("boot/vmlinuz", b"kernel-image-bytes-v2", 0o644),
     ];
 
+    fn test_owner(path: &Path) -> (u32, u32) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match std::fs::metadata(path) {
+                Ok(meta) => (meta.uid(), meta.gid()),
+                Err(_) => (0, 0),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            (0, 0)
+        }
+    }
+
     fn make_payload(
         dir: &Path,
         signer: &SigningKey,
@@ -957,6 +1038,7 @@ mod tests {
     ) -> PayloadManifest {
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir.join(PAYLOAD_FILES_DIR)).unwrap();
+        let (owner_uid, owner_gid) = test_owner(dir);
         let mut entries = Vec::new();
         for (path, content, mode) in files {
             let dest = dir.join(PAYLOAD_FILES_DIR).join(path);
@@ -967,6 +1049,8 @@ mod tests {
                 size: content.len() as u64,
                 sha256: compute_sha256(content),
                 mode: *mode,
+                uid: owner_uid,
+                gid: owner_gid,
             });
         }
         let mut manifest = PayloadManifest {
@@ -1033,7 +1117,7 @@ mod tests {
         } else {
             let tree = slot_dir(&fx.install, slot).join(&meta.tree);
             assert_eq!(
-                digest_tree(&tree).unwrap(),
+                digest_tree(&tree, meta.payload_format_version).unwrap(),
                 meta.image_sha256,
                 "payload slot {slot} is incomplete"
             );
@@ -1359,6 +1443,8 @@ mod tests {
                     size: 1,
                     sha256: compute_sha256(b"x"),
                     mode: 0o644,
+                    uid: 0,
+                    gid: 0,
                 }],
             ),
             (
@@ -1368,6 +1454,8 @@ mod tests {
                     size: 1,
                     sha256: compute_sha256(b"x"),
                     mode: 0o644,
+                    uid: 0,
+                    gid: 0,
                 }],
             ),
             (
@@ -1377,6 +1465,8 @@ mod tests {
                     size: 1,
                     sha256: compute_sha256(b"x"),
                     mode: 0o644,
+                    uid: 0,
+                    gid: 0,
                 }],
             ),
             (
@@ -1386,6 +1476,8 @@ mod tests {
                     size: 1,
                     sha256: compute_sha256(b"x"),
                     mode: 0o644,
+                    uid: 0,
+                    gid: 0,
                 }],
             ),
             (
@@ -1396,12 +1488,16 @@ mod tests {
                         size: 1,
                         sha256: compute_sha256(b"x"),
                         mode: 0o644,
+                        uid: 0,
+                        gid: 0,
                     },
                     PayloadFile {
                         path: "etc/os-release".into(),
                         size: 1,
                         sha256: compute_sha256(b"x"),
                         mode: 0o644,
+                        uid: 0,
+                        gid: 0,
                     },
                 ],
             ),
@@ -1413,12 +1509,16 @@ mod tests {
                         size: 1,
                         sha256: compute_sha256(b"x"),
                         mode: 0o644,
+                        uid: 0,
+                        gid: 0,
                     },
                     PayloadFile {
                         path: "etc/os-release".into(),
                         size: 1,
                         sha256: compute_sha256(b"x"),
                         mode: 0o644,
+                        uid: 0,
+                        gid: 0,
                     },
                 ],
             ),
@@ -1430,12 +1530,16 @@ mod tests {
                         size: 1,
                         sha256: compute_sha256(b"x"),
                         mode: 0o644,
+                        uid: 0,
+                        gid: 0,
                     },
                     PayloadFile {
                         path: "etc/os-release".into(),
                         size: 1,
                         sha256: compute_sha256(b"x"),
                         mode: 0o644,
+                        uid: 0,
+                        gid: 0,
                     },
                 ],
             ),
@@ -1499,6 +1603,8 @@ mod tests {
                 size: 18,
                 sha256: compute_sha256(b"outside-the-payload"),
                 mode: 0o644,
+                uid: 0,
+                gid: 0,
             }],
             signature_hex: None,
             public_key_hex: None,
@@ -1785,4 +1891,71 @@ mod tests {
         apply_ok(&fx, &payload);
         assert_eq!(active(&fx), "B");
     }
+
+    #[test]
+    fn v2_digest_covers_mode_and_owner() {
+        let mut manifest = PayloadManifest {
+            format: PAYLOAD_FORMAT.into(),
+            format_version: 2,
+            name: "digest".into(),
+            version: "1".into(),
+            target_slot: "B".into(),
+            current_image_sha256: String::new(),
+            target_device: String::new(),
+            rollback_index: 1,
+            files: vec![PayloadFile {
+                path: "system/bin/tool".into(),
+                size: 3,
+                sha256: compute_sha256(b"abc"),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+            }],
+            signature_hex: None,
+            public_key_hex: None,
+        };
+        let base = manifest_tree_digest(&manifest).unwrap();
+
+        manifest.files[0].mode = 0o755;
+        let mode_changed = manifest_tree_digest(&manifest).unwrap();
+        assert_ne!(base, mode_changed, "v2 digest must cover mode");
+
+        manifest.files[0].mode = 0o644;
+        manifest.files[0].uid = 1000;
+        let uid_changed = manifest_tree_digest(&manifest).unwrap();
+        assert_ne!(base, uid_changed, "v2 digest must cover uid");
+    }
+
+    #[test]
+    fn v1_digest_keeps_the_legacy_meaning() {
+        let mut manifest = PayloadManifest {
+            format: PAYLOAD_FORMAT.into(),
+            format_version: 1,
+            name: "digest-v1".into(),
+            version: "1".into(),
+            target_slot: "B".into(),
+            current_image_sha256: String::new(),
+            target_device: String::new(),
+            rollback_index: 1,
+            files: vec![PayloadFile {
+                path: "etc/os-release".into(),
+                size: 3,
+                sha256: compute_sha256(b"abc"),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+            }],
+            signature_hex: None,
+            public_key_hex: None,
+        };
+        let base = manifest_tree_digest(&manifest).unwrap();
+        manifest.files[0].mode = 0o755;
+        manifest.files[0].uid = 1000;
+        assert_eq!(
+            base,
+            manifest_tree_digest(&manifest).unwrap(),
+            "v1 digests must not change meaning"
+        );
+    }
+
 }

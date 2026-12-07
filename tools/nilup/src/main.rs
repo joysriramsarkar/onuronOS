@@ -338,6 +338,8 @@ fn cmd_payload_pack(args: &[String]) -> Result<(), String> {
             size,
             sha256,
             mode: *mode,
+            uid: file_owner(src).0,
+            gid: file_owner(src).1,
         });
     }
 
@@ -429,6 +431,20 @@ fn file_mode(meta: &fs::Metadata) -> u32 {
 #[cfg(not(unix))]
 fn file_mode(_meta: &fs::Metadata) -> u32 {
     0o644
+}
+
+#[cfg(unix)]
+fn file_owner(path: &Path) -> (u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+    match fs::metadata(path) {
+        Ok(meta) => (meta.uid(), meta.gid()),
+        Err(_) => (0, 0),
+    }
+}
+
+#[cfg(not(unix))]
+fn file_owner(_path: &Path) -> (u32, u32) {
+    (0, 0)
 }
 
 fn cmd_verify(args: &[String]) -> Result<(), String> {

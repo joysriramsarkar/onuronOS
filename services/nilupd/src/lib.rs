@@ -148,6 +148,14 @@ pub struct SlotMeta {
     /// `trees/<id>`. Empty for an image slot.
     #[serde(default)]
     pub tree: String,
+    /// Payload digest format this slot was written with (1 = legacy, 2 =
+    /// mode/uid/gid-aware). Image slots leave the default.
+    #[serde(default = "default_payload_format_version")]
+    pub payload_format_version: u32,
+}
+
+fn default_payload_format_version() -> u32 {
+    1
 }
 
 /// The image the boot chain is currently running. In a full measured-boot
@@ -746,6 +754,7 @@ pub fn initialize_install_root(
         rollback_index: 0,
         format: "image".into(),
         tree: String::new(),
+        payload_format_version: 1,
     };
     write_file_atomic(
         &slot_meta_path(install_root, "A"),
@@ -889,6 +898,7 @@ fn commit_prepared(
         rollback_index: manifest.rollback_index,
         format: "image".into(),
         tree: String::new(),
+        payload_format_version: 1,
     };
     write_file_atomic(
         &slot_meta_path(install_root, &target),
