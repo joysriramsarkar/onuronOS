@@ -167,16 +167,29 @@ automated Linux/QEMU boot smoke test and persistent data harness now passing gre
   plaintext needs a factory reset (ADR-0019).
 - **Verified updates (C3/F2):** `nilupd` verifies a signed image against a
   trusted key before applying it to the inactive A/B slot, with journaled
-  crash recovery and reversible rollback (7 tests). Not a measured boot.
+  crash recovery and reversible rollback; multi-file payloads are signed the
+  same way, staged and fsynced before the atomic flip, and covered by a ten-point
+  power-cut matrix (ADR-0021). Not a measured boot.
+- **Encryption at rest (C4):** fscrypt v2 applies at PIN unlock on a real ext4
+  `-O encrypt` disk (QEMU-proven), and the explicit lock action evicts the key,
+  after which reads fail; a still-resident key is reported, never hidden
+  (ADR-0019, ADR-0023). TEE, suspend eviction and plaintext migration remain
+  open.
 - **App lifecycle (E1):** install → sandboxed launch → persist → relaunch →
   uninstall, plus no-staging-residue on abort (`runtime/nilrt/tests/lifecycle.rs`).
 - **Permission enforcement (E2):** granted (not merely requested) permissions
-  gate device nodes and writes outside the data dir; wired into `nilrt-launch`
-  and applied by the sandbox mount plan.
+  gate device nodes and writes outside the data dir, via a seccomp
+  user-notification supervisor (allow/`EACCES` on resolved paths) plus the mount
+  plan as defence in depth; root-only tests prove device-open, outside-write,
+  symlink-escape and `/proc/self/root` denial, and a late-created device entry is
+  still denied. Allow is not race-free (`CONTINUE` re-lookup), a mediated
+  `pivot_root` rootfs app is untested, and arm64 is compiled out here (ADR-0022).
 - **Power/thermal (D2):** pure policies for low battery and thermal zones with
   synthetic-input tests; no real hardware exercised.
-- **Reproducible images (F1):** deterministic initramfs gzip/newc and synthetic
-  disk image, gated by `build/check-reproducible.py`.
+- **Reproducible images (F1):** deterministic initramfs gzip/newc, synthetic
+  disk image, and (on e2fsprogs >= 1.43) the real ext4 image, gated by
+  `build/check-reproducible.py [--real-disk]`; the e2fsprogs-version and
+  unprivileged-uid caveats are in `docs/reproducibility.md`.
 - **Maturity labelling (E3):** `docs/maturity.toml` → README via
   `build/gen-maturity.py --check`, wired into CI.
 - **Soak (F3):** 10,000-iteration supervision bookkeeping test; not the

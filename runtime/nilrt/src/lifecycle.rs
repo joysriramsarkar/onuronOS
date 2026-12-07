@@ -85,6 +85,12 @@ pub struct LaunchSpec {
     pub permissions: Vec<String>,
     /// Enable sandbox permission enforcement (read-only root, masked devices).
     pub strict_permissions: bool,
+    /// Route path-relevant syscalls through a seccomp user-notification
+    /// supervisor (ADR-0022). `launch_installed` turns this on for strict
+    /// installed apps; direct/dev callers opt in explicitly.
+    pub mediate_paths: bool,
+    /// Extra read-only paths (installed image / interpreter) the app may read.
+    pub read_only_paths: Vec<String>,
     /// Optional `RLIMIT_AS` applied to the app in the forked child on Linux;
     /// the launcher process is not limited. Ignored by the non-Linux
     /// passthrough.
@@ -104,6 +110,8 @@ pub fn launch(spec: &LaunchSpec, cmd: &str, args: &[String]) -> std::io::Result<
         hide_sysfs: true,
         selinux_context: None,
         memory_limit_bytes: spec.memory_limit_bytes,
+        mediate_paths: spec.mediate_paths,
+        read_only_paths: spec.read_only_paths.clone(),
     };
     spawn_sandboxed(&config, cmd, args)
 }
@@ -126,6 +134,8 @@ pub fn launch_background(
         hide_sysfs: true,
         selinux_context: None,
         memory_limit_bytes: spec.memory_limit_bytes,
+        mediate_paths: spec.mediate_paths,
+        read_only_paths: spec.read_only_paths.clone(),
     };
     spawn_sandboxed_child(&config, cmd, args)
 }
@@ -199,6 +209,19 @@ pub fn launch_installed(
             })
             .unwrap_or(false);
 
+    // Installed apps are the production path: when they are strict, mediate
+    // their path syscalls by default (ADR-0022). Their installed image is
+    // read-only code/assets, not user storage, so it stays readable.
+    let mut effective = spec.clone();
+    effective.mediate_paths = spec.mediate_paths || spec.strict_permissions;
+    let app_dir = app_root.join(&spec.app_id);
+    effective
+        .read_only_paths
+        .push(app_dir.to_string_lossy().into_owned());
+    effective
+        .read_only_paths
+        .push(exe.to_string_lossy().into_owned());
+
     let result = if is_nib {
         let mut launch_args = args.to_vec();
         launch_args.insert(0, exe.to_string_lossy().into_owned());
@@ -219,10 +242,10 @@ pub fn launch_installed(
             "nilc".to_string()
         };
 
-        launch(spec, &nilc_cmd, &launch_args).map_err(|e| e.to_string())
+        launch(&effective, &nilc_cmd, &launch_args).map_err(|e| e.to_string())
     } else {
         let exe_str = exe.to_string_lossy().into_owned();
-        launch(spec, &exe_str, args).map_err(|e| e.to_string())
+        launch(&effective, &exe_str, args).map_err(|e| e.to_string())
     };
 
     guard.commit();
@@ -321,6 +344,8 @@ mod tests {
             gid: 1000,
             permissions: vec![],
             strict_permissions: false,
+            mediate_paths: false,
+            read_only_paths: Vec::new(),
             memory_limit_bytes: None,
         };
         let err = launch_installed(&root, &spec, &[]).unwrap_err();

@@ -29,7 +29,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub mod fscrypt;
-pub use fscrypt::{apply_fscrypt_policy, decide_policy, FscryptResult, PolicyAction};
+pub use fscrypt::{
+    apply_fscrypt_policy, count_open_handles_under, decide_eviction, decide_policy,
+    interpret_removal, lock_fscrypt_dir, EvictAction, EvictResult, EvictStatus, FscryptResult,
+    KeyPresence, PolicyAction, RemovalAttempt, RemovalError,
+};
 
 /// Directories whose *new* files are encrypted when the user unlocks.
 ///
@@ -585,6 +589,27 @@ pub fn unwrap_to_file(
     Ok(())
 }
 
+/// Remove the unwrapped master key after an explicit lock.
+///
+/// Evicting the kernel key is what makes the data unreadable; this removes the
+/// second copy that lives in tmpfs (`/run/nilos/master.key`) so a locked device
+/// does not keep the key material around. The PIN re-derives it on the next
+/// unlock, so nothing is lost. Returns `Ok(false)` when the file was already
+/// absent (idempotent lock).
+pub fn scrub_master_key_file(path: &Path) -> std::io::Result<bool> {
+    let mut bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    // Overwrite before unlinking as a cheap defence against the buffer being
+    // recovered from a ram-backed file after removal.
+    zeroize(&mut bytes);
+    let _ = std::fs::write(path, &bytes);
+    std::fs::remove_file(path)?;
+    Ok(true)
+}
+
 /// Re-wrap the master key under a new PIN. The master key bytes are unchanged.
 pub fn rewrap_record(
     record_path: &Path,
@@ -929,6 +954,53 @@ mod tests {
         assert_eq!(mode(&secret_path), 0o400);
         assert_eq!(mode(&record_path), 0o600);
         assert_eq!(mode(&master_path), 0o600);
+    }
+
+    #[test]
+    fn scrub_master_key_file_is_idempotent() {
+        let dir = tempdir().unwrap();
+        let (_, _, master_path) = setup(dir.path());
+        std::fs::write(&master_path, [9u8; KEY_LEN]).unwrap();
+        assert!(scrub_master_key_file(&master_path).unwrap());
+        assert!(!master_path.exists());
+        // Locking an already-locked device reports "no change", not an error.
+        assert!(!scrub_master_key_file(&master_path).unwrap());
+    }
+
+    #[test]
+    fn lock_after_unlock_leaves_the_record_and_secret_intact() {
+        // Locking evicts the kernel key and the tmpfs master key; the wrapped
+        // record and device secret must stay so the PIN can unlock again.
+        let dir = tempdir().unwrap();
+        let (record_path, secret_path, master_path) = setup(dir.path());
+        init_record(&record_path, &secret_path, "1234", false).unwrap();
+        unwrap_to_file(&record_path, &secret_path, "1234", &master_path, false).unwrap();
+        assert!(is_unlocked(&record_path, &master_path));
+
+        assert!(scrub_master_key_file(&master_path).unwrap());
+        assert!(!is_unlocked(&record_path, &master_path));
+        assert!(record_path.exists());
+        assert!(secret_path.exists());
+
+        // Re-unlocking re-derives the same master key from PIN + secret.
+        let before = read_record(&record_path).unwrap();
+        unwrap_to_file(&record_path, &secret_path, "1234", &master_path, false).unwrap();
+        let after = read_record(&record_path).unwrap();
+        assert_eq!(before, after);
+        assert_eq!(
+            load_master_from_file(&master_path).unwrap(),
+            unwrap_master_key(&after, "1234", &std::fs::read(&secret_path).unwrap()).unwrap()
+        );
+    }
+
+    #[test]
+    fn lock_result_helpers_never_claim_locked_for_failures() {
+        let failed = EvictResult::failed("boom");
+        assert!(!failed.locked());
+        assert_eq!(failed.status, EvictStatus::Failed);
+        let plain = EvictResult::not_encrypted("not encrypted");
+        assert!(!plain.locked());
+        assert_eq!(plain.status, EvictStatus::NotEncrypted);
     }
 
     #[test]

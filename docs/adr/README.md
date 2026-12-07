@@ -66,6 +66,9 @@ How will the decision be tested or falsified?
 | [ADR-0018](./0018-sandbox-fail-closed-and-attack-harness.md) | Sandbox Fail-Closed Policy and the Adversarial Harness | Accepted | 2026-12-05 |
 | [ADR-0019](./0019-fscrypt-unlock-time.md) | fscrypt v2 Applies at PIN Unlock, Not at Boot | Accepted | 2026-12-05 |
 | [ADR-0020](./0020-background-apps-helper-process.md) | Background Apps Spawn Through a Helper Process | Accepted | 2026-12-05 |
+| [ADR-0021](./0021-multi-file-update-payload.md) | Multi-File Signed Update Payload and the Power-Cut Matrix | Accepted | 2026-12-06 |
+| [ADR-0022](./0022-seccomp-user-notification-path-mediation.md) | Seccomp User-Notification Path Mediation for App Permissions | Accepted | 2026-12-06 |
+| [ADR-0023](./0023-fscrypt-lock-time-key-eviction.md) | fscrypt Lock-Time Key Eviction | Accepted | 2026-12-06 |
 
 Do not use ADRs to silently override the canonical architecture. A decision that
 changes a fixed architectural choice requires explicit maintainer approval.

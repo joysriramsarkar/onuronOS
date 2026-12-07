@@ -7,10 +7,15 @@ neither QEMU nor the network.
 import gzip
 import hashlib
 import importlib.util
+import io
 import os
+import shutil
+import stat
 import struct
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -118,6 +123,163 @@ class DiskImageReproducibilityTests(unittest.TestCase):
                 sb = f.read(2048)
             self.assertEqual(struct.unpack("<H", sb[56:58])[0], mkdisk.EXT2_MAGIC)
             self.assertEqual(sb[120:136].rstrip(b"\x00"), b"nilos-data")
+
+
+def make_populate_tree(root):
+    """Representative populate_dir: nesting, modes, empty file, symlink."""
+    layout = {
+        "config/oobe_done": b"true\n",
+        "config/device.toml": b'name = "Onuron Test Device"\n',
+        "deep/a/b/c.txt": b"nested\n",
+        "empty": b"",
+        "run/script.sh": b"#!/bin/sh\necho hi\n",
+    }
+    os.makedirs(root, exist_ok=True)
+    for rel, content in layout.items():
+        path = os.path.join(root, rel.replace("/", os.sep))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(content)
+    os.chmod(os.path.join(root, "run", "script.sh"), 0o755)
+    os.symlink("config/oobe_done", os.path.join(root, "link"))
+    return root
+
+
+def tree_snapshot(root):
+    """Return {relpath: (kind, mode, mtime, content/target)} sorted by path."""
+    snapshot = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(dirnames + filenames):
+            path = os.path.join(dirpath, name)
+            rel = os.path.relpath(path, root)
+            st = os.lstat(path)
+            kind = "link" if os.path.islink(path) else ("dir" if os.path.isdir(path) else "file")
+            if kind == "link":
+                payload = os.readlink(path)
+            elif kind == "file":
+                with open(path, "rb") as f:
+                    payload = f.read()
+            else:
+                payload = None
+            snapshot[rel] = (kind, stat.S_IMODE(st.st_mode), int(st.st_mtime), payload)
+    return snapshot
+
+
+class RealImageDeterminismTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = make_populate_tree(os.path.join(self._tmp.name, "populate"))
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_reproducible_env_sets_both_timestamp_vars(self):
+        base = {"PATH": "/usr/bin", "SOURCE_DATE_EPOCH": "1"}
+        env = mkdisk.reproducible_env(base)
+        self.assertEqual(env["SOURCE_DATE_EPOCH"], str(mkdisk.FIXED_MTIME))
+        self.assertEqual(env["E2FSPROGS_FAKE_TIME"], str(mkdisk.FIXED_MTIME))
+        self.assertEqual(env["PATH"], "/usr/bin", "existing env must be preserved")
+        self.assertEqual(base["SOURCE_DATE_EPOCH"], "1", "caller env must not be mutated")
+        self.assertNotIn("E2FSPROGS_FAKE_TIME", base)
+
+    def test_normalize_metadata_pins_mtime(self):
+        path = os.path.join(self.root, "config", "oobe_done")
+        os.utime(path, (42, 42))
+        mkdisk.normalize_metadata(path, mtime=mkdisk.FIXED_MTIME, uid=0, gid=0)
+        self.assertEqual(int(os.stat(path).st_mtime), mkdisk.FIXED_MTIME)
+
+    def test_stage_tree_is_byte_and_metadata_identical(self):
+        first = os.path.join(self._tmp.name, "staged-a")
+        second = os.path.join(self._tmp.name, "staged-b")
+        mkdisk.stage_tree(self.root, first)
+        mkdisk.stage_tree(self.root, second)
+        self.assertEqual(tree_snapshot(first), tree_snapshot(second))
+        # Content, modes and symlinks survive staging.
+        with open(os.path.join(first, "deep", "a", "b", "c.txt"), "rb") as f:
+            self.assertEqual(f.read(), b"nested\n")
+        self.assertEqual(
+            os.stat(os.path.join(first, "run", "script.sh")).st_mode & 0o111, 0o111)
+        self.assertTrue(os.path.islink(os.path.join(first, "link")))
+        self.assertEqual(os.readlink(os.path.join(first, "link")), "config/oobe_done")
+
+    def test_stage_tree_creates_entries_in_sorted_order(self):
+        # Create the source in reverse order; staging must create the entries in
+        # sorted order so mke2fs -d readdir() sees a content-derived order (the
+        # host filesystem's own readdir order must not leak into the image).
+        reverse = os.path.join(self._tmp.name, "reverse")
+        os.makedirs(reverse)
+        for name in ("zeta.txt", "mike.txt", "alpha.txt"):
+            with open(os.path.join(reverse, name), "wb") as f:
+                f.write(name.encode())
+        staged = os.path.join(self._tmp.name, "staged-reverse")
+        created = []
+        real_copyfile = shutil.copyfile
+
+        def recording_copyfile(src, dst):
+            created.append(os.path.basename(dst))
+            return real_copyfile(src, dst)
+
+        with mock.patch.object(mkdisk.shutil, "copyfile", recording_copyfile):
+            mkdisk.stage_tree(reverse, staged)
+        self.assertEqual(created, ["alpha.txt", "mike.txt", "zeta.txt"])
+        self.assertEqual(sorted(os.listdir(staged)),
+                         ["alpha.txt", "mike.txt", "zeta.txt"])
+
+    def test_stage_tree_does_not_modify_the_source(self):
+        before = tree_snapshot(self.root)
+        mkdisk.stage_tree(self.root, os.path.join(self._tmp.name, "staged"))
+        self.assertEqual(tree_snapshot(self.root), before)
+
+    def test_hash_seed_support_is_boolean_and_cached(self):
+        mkfs = mkdisk.mke2fs_path()
+        if not mkfs:
+            self.skipTest("mke2fs not installed")
+        first = mkdisk.hash_seed_supported(mkfs)
+        self.assertIsInstance(first, bool)
+        self.assertEqual(mkdisk.hash_seed_supported(mkfs), first)
+
+    def test_real_image_is_byte_identical_when_e2fsprogs_supports_it(self):
+        mkfs = mkdisk.mke2fs_path()
+        if not mkfs or not mkdisk.debugfs_path():
+            self.skipTest("e2fsprogs (mke2fs + debugfs) not installed")
+        if not mkdisk.hash_seed_supported(mkfs):
+            self.skipTest("mke2fs predates -E hash_seed; not deterministic on this host")
+        ok, first, second = mkdisk.check_real_image_reproducible(self.root, size_mb=16)
+        self.assertTrue(ok, f"real ext4 images differ: {first} != {second}")
+        self.assertEqual(first, second)
+
+    def test_real_image_has_the_fixed_uuid_and_label(self):
+        mkfs = mkdisk.mke2fs_path()
+        if not mkfs or not mkdisk.debugfs_path():
+            self.skipTest("e2fsprogs (mke2fs + debugfs) not installed")
+        image = os.path.join(self._tmp.name, "uuid.img")
+        mkdisk.build_real_image(image, size_mb=16, populate_dir=self.root)
+        with open(image, "rb") as f:
+            f.seek(1024)
+            sb = f.read(1024)
+        self.assertEqual(struct.unpack("<H", sb[56:58])[0], mkdisk.EXT2_MAGIC)
+        self.assertEqual(sb[104:120].hex(),
+                         "11" * 4 + "22" * 2 + "33" * 2 + "44" * 2 + "55" * 6)
+        self.assertEqual(sb[120:136].rstrip(b"\x00"), b"nilos-data")
+
+    def test_build_real_image_still_works_without_hash_seed_support(self):
+        # An e2fsprogs too old for -E hash_seed must produce a mountable image
+        # with a loud warning, not fail and not claim determinism.
+        mkfs = mkdisk.mke2fs_path()
+        if not mkfs:
+            self.skipTest("mke2fs not installed")
+        image = os.path.join(self._tmp.name, "legacy.img")
+        out = io.StringIO()
+        with mock.patch.object(mkdisk, "hash_seed_supported", return_value=False), \
+                redirect_stdout(out):
+            mkdisk.build_real_image(image, size_mb=16, populate_dir=self.root)
+        self.assertIn("NOT", out.getvalue())
+        with open(image, "rb") as f:
+            f.seek(1024)
+            sb = f.read(1024)
+        self.assertEqual(struct.unpack("<H", sb[56:58])[0], mkdisk.EXT2_MAGIC)
+
 
 
 if __name__ == "__main__":

@@ -150,8 +150,8 @@ simulated = false
 [[entries]]
 name = "Seccomp BPF Filter"
 tier = "functional-prototype"
-details = "Real prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER) syscall allowlist (~110 syscalls)"
-evidence = ["runtime/nilrt/src/seccomp.rs"]
+details = "Real prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER) syscall allowlist (~110 syscalls) with an arch guard; strict apps additionally route path syscalls through a user-notification supervisor (EACCES on denied paths, fail-closed without a listener)"
+evidence = ["runtime/nilrt/src/seccomp.rs", "runtime/nilrt/src/notify.rs"]
 simulated = false
 
 [[entries]]
@@ -223,6 +223,27 @@ name = "Cryptographic Verified Boot (mkvbmeta)"
 tier = "functional-prototype"
 details = "DM-verity root hash tree generation and Ed25519 signature signing & validation tool"
 evidence = ["build/mkvbmeta.py"]
+simulated = false
+
+[[entries]]
+name = "Signed A/B Updates (nilupd)"
+tier = "functional-prototype"
+details = "Signed single-image and multi-file payload updates (Ed25519 manifest over SHA-256 file list, trusted/revoked publisher, replay/downgrade guard) staged into the inactive slot and flipped with an atomic rename; journaled recovery and reversible rollback. Ten-point power-cut matrix runs in tests (test-only crash injector). No real hardware power cut, no remote multi-file fetch or publisher packaging CLI, and no file metadata (ownership/xattrs/capabilities/SELinux) preservation yet"
+evidence = ["services/nilupd/", "docs/adr/0021-multi-file-update-payload.md"]
+simulated = false
+
+[[entries]]
+name = "Storage Encryption (nilkeyd, fscrypt v2)"
+tier = "functional-prototype"
+details = "PIN + device-secret wrapped master key (AES-256-GCM/Argon2) applies a Linux fscrypt v2 policy at PIN unlock; GET/SET policy checks make re-apply idempotent and reject a different key. Explicit lock evicts the key (FS_IOC_REMOVE_ENCRYPTION_KEY) and reports a busy key as still resident instead of false success. QEMU-proven on a real ext4 -O encrypt disk including a reboot. New files only, no TEE, no suspend-time eviction, no legacy plaintext migration"
+evidence = ["services/nilkeyd/", "build/fscrypt-probe.py", "docs/adr/0019-fscrypt-unlock-time.md", "docs/adr/0023-fscrypt-lock-time-key-eviction.md"]
+simulated = false
+
+[[entries]]
+name = "App Permission Mediation (seccomp user-notification)"
+tier = "functional-prototype"
+details = "Strict installed apps install a SECCOMP_RET_USER_NOTIF filter and a supervisor resolves open/creat/unlink/mkdir/rename/truncate paths (legacy and *at forms) against granted permissions; device, outside-data-dir, symlink-escape and /proc/self/root accesses return EACCES while a data-dir write succeeds. Unsupported kernel or a broken listener aborts the launch. Allow uses CONTINUE and is not race-free; mediated pivot_root apps and arm64 are untested"
+evidence = ["runtime/nilrt/src/notify.rs", "runtime/nilrt/src/permissions.rs", "docs/adr/0022-seccomp-user-notification-path-mediation.md"]
 simulated = false
 
 [[entries]]

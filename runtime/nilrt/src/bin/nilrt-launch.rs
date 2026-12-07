@@ -302,6 +302,8 @@ fn main() {
         gid: app_uid,
         permissions: granted,
         strict_permissions: strict,
+        mediate_paths: strict,
+        read_only_paths: vec![app_dir.to_string_lossy().into_owned()],
         memory_limit_bytes: None,
     };
 

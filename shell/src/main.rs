@@ -683,7 +683,7 @@ fn draw_oobe_done(sink: &mut Sink, name: &str) {
 }
 
 // ─── Lock Screen ──────────────────────────────────────────────────────────────
-fn draw_lockscreen(sink: &mut Sink, state: &AppState, error: bool) {
+fn draw_lockscreen(sink: &mut Sink, state: &AppState, error: bool, security: Option<&str>) {
     let (time_12h, _time_24h, date_str) = live_clock_and_date();
     sink.print(CL);
     sink.println(FG_BLUE);
@@ -715,6 +715,11 @@ fn draw_lockscreen(sink: &mut Sink, state: &AppState, error: bool) {
         sink.println("  │                                                        │");
     }
     sink.println("  ╰────────────────────────────────────────────────────────╯");
+    if let Some(note) = security {
+        // A failed key eviction is a security state, not a transient error:
+        // say plainly that the data may still be readable.
+        sink.println(&format!("  {}⚠ {}{}", FG_RED, note, R));
+    }
     sink.println(R);
     sink.print(&format!("  {}Enter PIN to unlock: {}", FG_YELLOW, R));
 }
@@ -1449,6 +1454,104 @@ fn apply_fscrypt_on_unlock(pin: &str) -> FscryptUnlock {
             "fscrypt v2: {detail}; refusing to open user data (a save would overwrite it)"
         ))
     }
+}
+
+/// Outcome of evicting the fscrypt key when the user explicitly locks.
+enum FscryptLock {
+    /// The key is out of the kernel (or was already absent): the data dirs are
+    /// unreadable without the PIN.
+    Locked(String),
+    /// No encryption is in play (no record, non-Linux, unsupported filesystem,
+    /// or no encrypted target).
+    NotNeeded(String),
+    /// Eviction failed; the key may still be resident. The lock screen must say
+    /// so instead of implying the data is locked.
+    Failed(String),
+}
+
+impl FscryptLock {
+    fn message(&self) -> &str {
+        match self {
+            FscryptLock::Locked(m) | FscryptLock::NotNeeded(m) | FscryptLock::Failed(m) => m,
+        }
+    }
+
+    fn is_failure(&self) -> bool {
+        matches!(self, FscryptLock::Failed(_))
+    }
+}
+
+/// Classify a successful `nilkeyd fscrypt lock` run. Pure so the wording is
+/// testable without spawning the daemon.
+fn classify_lock_output(stdout: &str) -> FscryptLock {
+    // Belt and braces: a "still resident" line must never be treated as locked
+    // even if the exit status were wrong.
+    if stdout.contains("still resident") || stdout.contains("NOT locked") {
+        return FscryptLock::Failed(
+            "fscrypt v2: user-data key is still resident (data NOT locked)".to_string(),
+        );
+    }
+    if stdout.contains("LOCKED (key evicted)") {
+        return FscryptLock::Locked(
+            "fscrypt v2: user-data key evicted (encrypted dirs are locked)".to_string(),
+        );
+    }
+    if stdout.contains("already locked") {
+        return FscryptLock::Locked(
+            "fscrypt v2: user data was already locked (no key resident)".to_string(),
+        );
+    }
+    FscryptLock::NotNeeded(
+        "fscrypt v2: no encrypted target needed locking (nothing is resident)".to_string(),
+    )
+}
+
+/// Evict the PIN-derived fscrypt key when the user explicitly locks the device.
+///
+/// Deliberately *not* called on screen-off or suspend: an app may still have
+/// files open, and the kernel would either keep the key (FILES_BUSY) or the app
+/// would start failing mid-session. The explicit lock action is the point where
+/// "the user is done" is unambiguous; ADR-0023 records the choice.
+fn lock_fscrypt_on_lock() -> FscryptLock {
+    if !cfg!(target_os = "linux") {
+        return FscryptLock::NotNeeded(String::new());
+    }
+    if !Path::new(KEYD_RECORD_PATH).exists() {
+        // No encryption record: there is no nilkeyd key to evict.
+        return FscryptLock::NotNeeded(String::new());
+    }
+    let Some(bin) = nilkeyd_available() else {
+        return FscryptLock::Failed(
+            "fscrypt v2: nilkeyd is missing; user-data key NOT evicted (still resident)"
+                .to_string(),
+        );
+    };
+    let output = match std::process::Command::new(&bin)
+        .arg("fscrypt")
+        .arg("lock")
+        .output()
+    {
+        Ok(output) => output,
+        Err(e) => {
+            return FscryptLock::Failed(format!(
+                "fscrypt v2: could not run nilkeyd lock ({e}); key may still be resident"
+            ))
+        }
+    };
+    if output.status.success() {
+        return classify_lock_output(&String::from_utf8_lossy(&output.stdout));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr
+        .lines()
+        .find(|line| line.trim_start().starts_with("fscrypt:"))
+        .or_else(|| stderr.lines().next())
+        .unwrap_or("key eviction failed")
+        .trim()
+        .to_string();
+    FscryptLock::Failed(format!(
+        "{detail}; user-data key may still be resident (data NOT locked)"
+    ))
 }
 
 fn parse_pin_change_args(rest: &str) -> (Option<&str>, &str) {
@@ -2393,6 +2496,9 @@ fn main() {
     };
 
     let mut lock_error = false;
+    // Set when an explicit lock could not evict the fscrypt key; shown on the
+    // lock screen so "locked" is not implied when the key is still resident.
+    let mut lock_notice: Option<String> = None;
 
     loop {
         // Render current screen
@@ -2402,7 +2508,9 @@ fn main() {
             Screen::OobePin => draw_oobe_pin(&mut sink),
             Screen::OobeConfirmPin => draw_oobe_confirm_pin(&mut sink),
             Screen::OobeDone => draw_oobe_done(&mut sink, &state.user_name),
-            Screen::Lockscreen => draw_lockscreen(&mut sink, &state, lock_error),
+            Screen::Lockscreen => {
+                draw_lockscreen(&mut sink, &state, lock_error, lock_notice.as_deref())
+            }
             Screen::Home => draw_home(&mut sink, &state),
             Screen::AppPhone => draw_phone(&mut sink, &state),
             Screen::AppMessages => draw_messages(&mut sink, &state),
@@ -2511,6 +2619,7 @@ fn main() {
                     } else {
                         state.reload_user_data();
                         lock_error = false;
+                        lock_notice = None;
                         screen = Screen::Home;
                     }
                 }
@@ -2529,6 +2638,7 @@ fn main() {
                         }
                         state.reload_user_data();
                         lock_error = false;
+                        lock_notice = None;
                         screen = Screen::Home;
                     }
                 }
@@ -2598,6 +2708,19 @@ fn main() {
                         "14" | "browser" | "web" => screen = Screen::AppBrowser,
                         "n" | "notif" => screen = Screen::NotificationShade,
                         "l" | "lock" => {
+                            // Explicit lock: drop the fscrypt key so a locked
+                            // device cannot read its user data. If eviction
+                            // fails, the lock screen says the key is still
+                            // resident instead of claiming the data is safe.
+                            let lock = lock_fscrypt_on_lock();
+                            if !lock.message().is_empty() {
+                                sink.println(&format!("  {}", lock.message()));
+                            }
+                            lock_notice = if lock.is_failure() {
+                                Some(lock.message().to_string())
+                            } else {
+                                None
+                            };
                             screen = Screen::Lockscreen;
                             lock_error = false;
                         }
@@ -3220,6 +3343,7 @@ fn main() {
                     let _ = fs::write("/run/onuron/power_action", "reboot");
                     screen = Screen::Lockscreen;
                     lock_error = false;
+                    lock_notice = None;
                 } else {
                     handle_terminal_cmd(&mut sink, &mut state, &cmd);
                     draw_terminal(&mut sink, &state);
@@ -3710,6 +3834,31 @@ mod tests {
         assert!(!fscrypt_failure_is_not_applicable(
             "/data/user is encrypted with a different key"
         ));
+    }
+
+    #[test]
+    fn lock_output_classification_never_calls_a_resident_key_locked() {
+        let evicted = classify_lock_output(
+            "fscrypt: /data/user: LOCKED (key evicted)\n\
+             fscrypt: lock complete (1 evicted, 0 already locked, 9 not encrypted)\n",
+        );
+        assert!(matches!(evicted, FscryptLock::Locked(_)));
+        assert!(!evicted.is_failure());
+
+        let already =
+            classify_lock_output("fscrypt: /data/user: already locked (key not in the kernel)\n");
+        assert!(matches!(already, FscryptLock::Locked(_)));
+
+        // A partial success (one target evicted, another still busy) exits 1
+        // and the failure line must classify as a failure even if someone
+        // later routes stdout through this function.
+        let resident = classify_lock_output(
+            "fscrypt: /data/user: key still resident: open files are still using it (FILES_BUSY, 1 keyring user(s)); data is NOT locked\n",
+        );
+        assert!(resident.is_failure());
+
+        let plain = classify_lock_output("fscrypt: /data/user: not encrypted; no key to evict\n");
+        assert!(matches!(plain, FscryptLock::NotNeeded(_)));
     }
 
     #[test]

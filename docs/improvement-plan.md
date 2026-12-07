@@ -348,10 +348,28 @@ device safely.
   12-byte v1 encoding even for a v2 policy) was found by this harness.
   **Limits, documented in ADR-0019:** new files
   only (existing plaintext needs a factory reset/migration); the master key is
-  unwrapped to `/run/nilos/master.key` (0600 tmpfs) and removed on reboot, but
-  lock-time eviction is not implemented; the device secret is a plain 0400
-  file, not a TEE; not every legacy `/data` path is migrated; no physical device has run
-  it.
+  unwrapped to `/run/nilos/master.key` (0600 tmpfs); the device secret is a
+  plain 0400 file, not a TEE; not every legacy `/data` path is migrated; no
+  physical device has run it. **Lock-time eviction is now implemented**
+  (ADR-0023): `nilkeyd fscrypt lock` issues `FS_IOC_REMOVE_ENCRYPTION_KEY` for
+  each target's own policy identifier (no PIN or master key needed), verifies
+  the result with `FS_IOC_GET_ENCRYPTION_KEY_STATUS`, and reports
+  `FILES_BUSY`/`OTHER_USERS` as "still resident / data NOT locked" with a
+  non-zero exit instead of a false success; `ENOKEY`/absent is idempotent
+  success. The explicit lock action in `nilshell` calls it and prints a warning
+  on the lock screen if eviction fails; a successful unlock clears the warning
+  and re-derives the key. `build/fscrypt-probe.py` now proves
+  unlock → write → busy-lock refused → lock → read denied → idempotent lock →
+  wrong PIN refused → correct PIN unlocks, plus a default-path lock before the
+  reboot phase. Two findings: REMOVE issued while holding the target dir's fd
+  reports `FILES_BUSY` on the dir inode itself (the ioctls run from the
+  filesystem mount root), and on ext4 a locked lookup fails with `ENOENT`
+  (encrypted names are unresolvable) rather than `ENOKEY` — the probe accepts
+  `ENOENT`/`ENOKEY`/`EACCES` and the re-unlock proves the file was hidden, not
+  deleted. A full default-target lock also scrubs `/run/nilos/master.key`.
+  **Still not done:** TEE-backed secret, suspend/screen-off eviction (no
+  product suspend hook; an app may hold files open), v1/unknown-policy
+  eviction, and legacy plaintext migration.
 
 ---
 
@@ -447,17 +465,37 @@ device safely.
   - A test asserts each denied access.
 - **Risks:** Over-blocking breaks legitimate apps. Ship with a permissive
   default and a strict mode, then tighten.
-- **Status:** Implemented. `runtime/nilrt/src/permissions.rs` holds a pure
-  policy (`check_app_permissions`, `AppPolicy::check_path`, `plan_restrictions`)
-  with 8 tests proving a camera-less app is denied `/dev/video0`, an app without
-  `storage.write` is denied writes outside its data dir, and traversal
-  (`<data>/../secret`) is not treated as app-private. `nilrt-launch` now resolves
-  *granted* (not merely requested) permissions from the broker and enables
-  strict enforcement by default for installed apps; `sandbox.rs` applies the
-  plan by masking device nodes with `/dev/null` and remounting the root
-  read-only. Default is permissive for non-installed dev payloads; enforcement
-  is a mount-level mechanism, and a race-free seccomp mediation is a documented
-  follow-up.
+- **Status:** Implemented, with **two layers** (ADR-0022). `runtime/nilrt/src/permissions.rs`
+  holds the pure policy (`check_app_permissions`, `AppPolicy::check_path`,
+  `check_mediated_path`, `plan_restrictions`) with tests proving a camera-less
+  app is denied `/dev/video0`, an app without `storage.write` is denied writes
+  outside its data dir, and traversal (`<data>/../secret`) is not treated as
+  app-private. `nilrt-launch` resolves *granted* (not merely requested)
+  permissions from the broker and enables strict enforcement by default for
+  installed apps; `sandbox.rs` still applies the mount plan (mask device nodes
+  with `/dev/null`, remount the root read-only) as defence in depth.
+  **Race-free mediation is now the primary layer:** `runtime/nilrt/src/notify.rs`
+  installs a seccomp filter with `SECCOMP_FILTER_FLAG_NEW_LISTENER` and a
+  supervisor thread that resolves the target from the app's dirfd/cwd
+  (`/proc/<pid>/fd`, `/proc/<pid>/cwd`, symlinks, `..` clamping), consults the
+  app's granted permissions, and answers allow/`-EACCES`. It mediates both
+  legacy and `*at` forms of `open`, `creat`, `openat`, `openat2`, `unlink`,
+  `unlinkat`, `mkdir`, `mkdirat`, `rmdir`, `rename`, `renameat`, `renameat2`
+  and `truncate` — a filter without a listener gets `EPERM`, never an implicit
+  allow. Unsupported kernel, missing listener, broken fd hand-off or any path
+  resolution failure fails closed (strict launch aborts). The root-only
+  integration test proves device-open/outside-write/symlink-escape/proc-self-root
+  all return `EACCES` while a data-dir write succeeds, and the attack harness
+  gained a `notify-race` case that creates the denied device entry *after* the
+  mount plan is applied and is still denied (6/6 cases pass). **Limits:** allow
+  uses `SECCOMP_USER_NOTIF_FLAG_CONTINUE`, so an app thread can still swap a
+  symlink inside the re-lookup window (closing it needs `ADDFD`); the real
+  namespace tests use the no-rootfs sandbox (a mediated `pivot_root` rootfs app
+  has not been booted); the arm64 syscall table is compiled out on this host;
+  `openat2`/`renameat2` argument handling is classifier-tested only; the
+  `CI=true`/`NILRT_ALLOW_INSECURE_DEV=1` dev fallback stays unmediated and logs
+  a warning, while strict without it still refuses to run. Default is permissive
+  for non-installed dev payloads.
 
 ### E3. Simulated vs. real hardware labelling ✅ DONE
 
@@ -495,17 +533,26 @@ device safely.
   - A CI job builds twice and compares hashes.
 - **Risks:** Toolchain nondeterminism. Pin the toolchain version and document
   any remaining sources of variation.
-- **Status:** Partial, and documented honestly in `docs/reproducibility.md`.
-  The initramfs (`build/mkinitramfs.py`) now uses deterministic newc metadata
-  and gzip with `mtime=0`/no embedded filename, and the synthetic disk image is
-  byte-stable. `build/check-reproducible.py` builds both twice and compares
-  SHA-256; `build/test_reproducible.py` unit-tests the helpers. CI runs the gate
-  after packaging. **Kernel digest pinning is now in place:** both
-  `targets/qemu-x86_64/target.toml` and `targets/qemu-aarch64/target.toml` carry
-  a `sha256`, and `mkinitramfs.ensure_kernel` verifies both a cached kernel and
-  a fresh download against it (refusing a mismatch). **Still
-  nondeterministic:** a real `mke2fs` image (random UUID/hash seed/time) and
-  toolchain variation, as documented in `docs/reproducibility.md`.
+- **Status:** Implemented and documented honestly in `docs/reproducibility.md`.
+  The initramfs (`build/mkinitramfs.py`) uses deterministic newc metadata and
+  gzip with `mtime=0`/no embedded filename, the synthetic disk image is
+  byte-stable, and the **real ext4 image is now byte-stable too**:
+  `mkdisk.build_real_image` pins the filesystem UUID, the directory hash seed,
+  the block size, `SOURCE_DATE_EPOCH`/`E2FSPROGS_FAKE_TIME`, and stages
+  `populate_dir` in sorted creation order with normalized mtime/ownership
+  (`root_owner=0:0`). `build/check-reproducible.py` builds the initramfs, the
+  synthetic image and (`--real-disk`) a real ext4 image twice and compares
+  SHA-256; `build/test_reproducible.py` has 16 tests. Verified here on
+  e2fsprogs 1.47.2 with two identical digests. **Kernel digest pinning is in
+  place:** both `targets/qemu-x86_64/target.toml` and
+  `targets/qemu-aarch64/target.toml` carry a `sha256`, and
+  `mkinitramfs.ensure_kernel` verifies both a cached and a freshly downloaded
+  kernel (refusing a mismatch). **Still not guaranteed:** a different e2fsprogs
+  build may produce different ext4 bytes even with every input pinned, an
+  unprivileged build keeps the invoking uid/gid instead of `0:0`, and Rust
+  toolchain variation changes the binaries inside the initramfs. Those limits
+  are stated in `docs/reproducibility.md`; the real-disk check reports
+  `unsupported` rather than passing when `mke2fs` predates `-E hash_seed`.
 
 ### F2. Signed updates with rollback
 
@@ -531,9 +578,31 @@ device safely.
   `nilupd` (`nilupd fetch`): HTTPS with TLS validation, bounded downloads,
   SHA-256/size + Ed25519 + publisher trust verification, and staging-residue
   cleanup. Its tests reject plain HTTP, fetch and apply over a loopback TLS
-  fixture, and reject tampered, truncated, and untrusted updates. **Not done:**
-  a multi-file update payload, and a power-cut test at *every* boundary (the
-  crash-after-staging and boot-control retry-exhaustion cases are covered).
+  fixture, and reject tampered, truncated, and untrusted updates. **Multi-file
+  payloads are now implemented** in `services/nilupd/src/payload.rs` (ADR-0021):
+  a versioned `payload.json` manifest lists every file's path/size/sha256/mode,
+  is signed with the same Ed25519 scheme and trust store as the image manifest,
+  and is applied by staging the whole tree, fsyncing each file and directory,
+  re-hashing the staged tree, journaling, renaming the tree into the inactive
+  slot, and only then flipping the active pointer. `recover_pending` discards a
+  pre-flip staging tree, repairs a completed flip, and falls back to the previous
+  complete slot if the active payload tree is incomplete; `rollback` re-hashes a
+  payload tree before flipping. Path traversal, absolute paths, backslashes,
+  duplicate/case-duplicate paths, unsupported format versions, unsafe modes,
+  wrong target slot, stale base digest and downgrade index are rejected.
+  **Power-cut matrix:** a test-only crash injector (`payload::crash`, compiled to
+  a no-op outside `cfg(test)`) covers ten boundaries — after fetch, after
+  manifest signature verification, mid-file write, after each file fsync, after
+  the slot-dir fsync, after the journal write, before the tree rename, after the
+  tree rename, after the active flip, and after the journal commit. Each case
+  asserts recovery yields exactly the old or the new complete system, that
+  journal/staging are cleared, and that a later apply and rollback still work.
+  `nilupd apply`/`verify` auto-detect the layout; `apply-payload`/`verify-payload`
+  are explicit. **Not done:** remote multi-file fetch (`nilupd fetch` still
+  handles single images), a publisher-side payload packaging CLI, preservation of
+  ownership/xattrs/capabilities/ACLs/SELinux labels, directory modes, and a real
+  power cut on hardware (the host page cache is not actually lost); the tree
+  digest also excludes `mode`. Those limits are stated in ADR-0021.
 
 ### F3. Endurance and soak testing
 

@@ -1,11 +1,14 @@
-// services/nilkeyd/src/fscrypt.rs — Best-effort Linux fscrypt v2 policy binding.
+// services/nilkeyd/src/fscrypt.rs — Best-effort Linux fscrypt v2 policy binding
+// and lock-time key eviction.
 //
-// This module applies a v2 encryption policy to a directory using the
-// `FS_IOC_ADD_ENCRYPTION_KEY` / `FS_IOC_SET_ENCRYPTION_POLICY` ioctls. It is
-// deliberately best-effort: on kernels or filesystems without fscrypt the
-// caller gets a `FscryptResult` with `applied: false` and a human-readable
-// reason instead of a panic, so nilkeyd never bricks a boot and can fall back
-// to key-wrapping-only protection.
+// Applying a policy uses `FS_IOC_ADD_ENCRYPTION_KEY` /
+// `FS_IOC_SET_ENCRYPTION_POLICY`. Evicting the key on an explicit lock uses
+// `FS_IOC_REMOVE_ENCRYPTION_KEY` and verifies the result with
+// `FS_IOC_GET_ENCRYPTION_KEY_STATUS`; `FILES_BUSY` / `OTHER_USERS` are reported
+// as "still resident", never as "locked". Both paths are deliberately
+// best-effort: on kernels or filesystems without fscrypt the caller gets a
+// typed result with a human-readable reason instead of a panic, so nilkeyd
+// never bricks a boot and can fall back to key-wrapping-only protection.
 //
 // Maturity: FUNCTIONAL PROTOTYPE. The ioctl structs match the Linux UAPI
 // (`include/uapi/linux/fscrypt.h`); end-to-end behaviour on a real ext4/f2fs
@@ -33,6 +36,15 @@ pub const FSCRYPT_MODE_AES_256_XTS: u8 = 1;
 pub const FSCRYPT_MODE_AES_256_CTS: u8 = 4;
 pub const FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR: u32 = 1;
 pub const FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER: u32 = 2;
+
+// `removal_status_flags` from FS_IOC_REMOVE_ENCRYPTION_KEY.
+pub const FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY: u32 = 0x0000_0001;
+pub const FSCRYPT_KEY_REMOVAL_STATUS_FLAG_OTHER_USERS: u32 = 0x0000_0002;
+
+// `status` from FS_IOC_GET_ENCRYPTION_KEY_STATUS.
+pub const FSCRYPT_KEY_STATUS_ABSENT: u32 = 1;
+pub const FSCRYPT_KEY_STATUS_PRESENT: u32 = 2;
+pub const FSCRYPT_KEY_STATUS_INCOMPLETELY_REMOVED: u32 = 3;
 
 /// Outcome of attempting to apply an fscrypt policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +87,248 @@ pub enum PolicyAction {
     Conflict,
     /// A v1/unknown policy: fscrypt v2 is required, do not silently "succeed".
     LegacyUnsupported,
+}
+
+/// Kernel-visible presence of a v2 key, from
+/// `FS_IOC_GET_ENCRYPTION_KEY_STATUS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyPresence {
+    /// `FSCRYPT_KEY_STATUS_ABSENT`: no key in the kernel, data is locked.
+    Absent,
+    /// `FSCRYPT_KEY_STATUS_PRESENT`: resident, data is readable.
+    Present,
+    /// `FSCRYPT_KEY_STATUS_INCOMPLETELY_REMOVED`: a previous removal could not
+    /// evict every inode; the key is still resident.
+    IncompletelyRemoved,
+}
+
+/// What a lock operation should do given the key's presence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvictAction {
+    /// The key is not in the kernel: idempotent success, no change.
+    AlreadyLocked,
+    /// Try `FS_IOC_REMOVE_ENCRYPTION_KEY` (and re-verify afterwards).
+    Remove,
+}
+
+/// High-level outcome of trying to evict a directory's key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvictStatus {
+    /// This call removed the key; the directory's data is now unreadable.
+    Evicted,
+    /// The key was already absent (locked, or never unlocked this boot).
+    AlreadyLocked,
+    /// No fscrypt v2 policy (or no fscrypt support): there is no key to evict.
+    NotEncrypted,
+    /// The key is still resident because files or other keyring users hold it.
+    /// Data is **not** locked; the caller must report this honestly.
+    StillResident,
+    /// The operation could not be performed (permissions, ioctl error, v1
+    /// policy, ...). Nothing is claimed about the data being locked.
+    Failed,
+}
+
+/// Result of [`lock_fscrypt_dir`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvictResult {
+    pub status: EvictStatus,
+    /// True only when this call actually removed a resident key.
+    pub changed: bool,
+    /// True when `FS_IOC_GET_ENCRYPTION_KEY_STATUS` confirmed the key is gone
+    /// (false when the kernel lacks the status ioctl or it errored).
+    pub verified: bool,
+    /// The kernel reported `FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY`.
+    pub files_busy: bool,
+    /// Keyring users the kernel reported for the key (usually 1, 0 when gone).
+    pub user_count: u32,
+    /// The directory's 16-byte v2 key identifier as lowercase hex, if any.
+    pub key_identifier_hex: Option<String>,
+    /// Human-readable explanation, safe to print.
+    pub detail: String,
+}
+
+impl EvictResult {
+    fn new(status: EvictStatus, detail: impl Into<String>) -> Self {
+        EvictResult {
+            status,
+            changed: false,
+            verified: false,
+            files_busy: false,
+            user_count: 0,
+            key_identifier_hex: None,
+            detail: detail.into(),
+        }
+    }
+
+    /// True only when the data really is unreadable: the key was evicted by
+    /// this call or was already absent.
+    pub fn locked(&self) -> bool {
+        matches!(
+            self.status,
+            EvictStatus::Evicted | EvictStatus::AlreadyLocked
+        )
+    }
+
+    /// A directory with no fscrypt v2 policy: nothing is encrypted, so there is
+    /// no resident key to evict. This is not a lock failure.
+    pub fn not_encrypted(detail: impl Into<String>) -> Self {
+        Self::new(EvictStatus::NotEncrypted, detail)
+    }
+
+    /// The operation could not be performed. Never implies the data is locked.
+    pub fn failed(detail: impl Into<String>) -> Self {
+        Self::new(EvictStatus::Failed, detail)
+    }
+}
+
+/// Why a kernel removal attempt failed, normalised so the decision logic is
+/// testable on any platform (errno values differ per target).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemovalError {
+    /// `ENOKEY`: the key is not in the kernel (already locked).
+    KeyNotFound,
+    /// `EBUSY`: a file still holds the key.
+    Busy,
+    /// `EACCES` / `EPERM`: the caller lacks `CAP_SYS_ADMIN`.
+    PermissionDenied,
+    /// `ENOTTY` / `EOPNOTSUPP`: this kernel/filesystem has no key removal.
+    Unsupported,
+    /// Any other errno.
+    Other(i32),
+}
+
+/// Evidence from the kernel after a `FS_IOC_REMOVE_ENCRYPTION_KEY` attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemovalAttempt {
+    /// The ioctl returned 0. `flags` is `removal_status_flags`, `user_count`
+    /// comes from `FS_IOC_GET_ENCRYPTION_KEY_STATUS`, and `status_after` is the
+    /// presence the status ioctl reported afterwards (`None` = unavailable).
+    Ok {
+        flags: u32,
+        user_count: u32,
+        status_after: Option<KeyPresence>,
+    },
+    /// The ioctl failed with a normalised error.
+    Err(RemovalError),
+}
+
+/// Decide what a lock request should do. Pure so the state machine is testable
+/// without a real ext4 `-O encrypt` filesystem.
+pub fn decide_eviction(presence: KeyPresence) -> EvictAction {
+    match presence {
+        KeyPresence::Absent => EvictAction::AlreadyLocked,
+        KeyPresence::Present | KeyPresence::IncompletelyRemoved => EvictAction::Remove,
+    }
+}
+
+/// Turn kernel evidence into a reported result. Pure, so the EBUSY /
+/// OTHER_USERS / partial-removal cases are unit-tested off Linux.
+///
+/// A successful ioctl is not enough: the kernel can return 0 while it keeps
+/// the key because files are still open (or another user still claims it).
+/// Those cases must never be reported as "locked".
+pub fn interpret_removal(dir: &str, before: KeyPresence, attempt: RemovalAttempt) -> EvictResult {
+    if decide_eviction(before) == EvictAction::AlreadyLocked {
+        let mut r = EvictResult::new(
+            EvictStatus::AlreadyLocked,
+            format!("{}: already locked (key not in the kernel)", dir),
+        );
+        r.verified = true;
+        return r;
+    }
+
+    match attempt {
+        RemovalAttempt::Err(RemovalError::KeyNotFound) => {
+            let mut r = EvictResult::new(
+                EvictStatus::AlreadyLocked,
+                format!("{}: already locked (key not in the kernel)", dir),
+            );
+            r.verified = true;
+            r
+        }
+        RemovalAttempt::Err(RemovalError::Busy) => {
+            let mut r = EvictResult::new(
+                EvictStatus::StillResident,
+                format!(
+                    "{}: key still resident: the kernel returned EBUSY (open files); data is NOT locked",
+                    dir
+                ),
+            );
+            r.files_busy = true;
+            r
+        }
+        RemovalAttempt::Err(RemovalError::PermissionDenied) => EvictResult::failed(format!(
+            "{}: cannot evict key: requires root/CAP_SYS_ADMIN",
+            dir
+        )),
+        RemovalAttempt::Err(RemovalError::Unsupported) => EvictResult::failed(format!(
+            "{}: cannot evict key: this kernel/filesystem has no key removal ioctl",
+            dir
+        )),
+        RemovalAttempt::Err(RemovalError::Other(errno)) => {
+            EvictResult::failed(format!("{}: key removal failed with errno {}", dir, errno))
+        }
+        RemovalAttempt::Ok {
+            flags,
+            user_count,
+            status_after,
+        } => {
+            let files_busy = flags & FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY != 0;
+            let other_users = flags & FSCRYPT_KEY_REMOVAL_STATUS_FLAG_OTHER_USERS != 0;
+            if files_busy || other_users {
+                let mut r = EvictResult::new(
+                    EvictStatus::StillResident,
+                    if other_users && !files_busy {
+                        format!(
+                            "{}: key still resident: {} keyring user(s) still claim it (OTHER_USERS); data is NOT locked",
+                            dir, user_count
+                        )
+                    } else {
+                        format!(
+                            "{}: key still resident: open files are still using it (FILES_BUSY, {} keyring user(s)); data is NOT locked",
+                            dir, user_count
+                        )
+                    },
+                );
+                r.files_busy = files_busy;
+                r.user_count = user_count;
+                return r;
+            }
+            match status_after {
+                Some(KeyPresence::Absent) => {
+                    let mut r = EvictResult::new(
+                        EvictStatus::Evicted,
+                        format!("{}: LOCKED (key evicted)", dir),
+                    );
+                    r.changed = true;
+                    r.verified = true;
+                    r
+                }
+                Some(KeyPresence::Present) | Some(KeyPresence::IncompletelyRemoved) => {
+                    // The ioctl said 0 but the key is still there. Report the
+                    // resident state, not the intention.
+                    EvictResult::new(
+                        EvictStatus::StillResident,
+                        format!(
+                            "{}: kernel reported removal but the key is still present; data is NOT locked",
+                            dir
+                        ),
+                    )
+                }
+                None => {
+                    let mut r = EvictResult::new(
+                        EvictStatus::Evicted,
+                        format!(
+                            "{}: LOCKED (key removal reported; this kernel cannot confirm absence)",
+                            dir
+                        ),
+                    );
+                    r.changed = true;
+                    r
+                }
+            }
+        }
+    }
 }
 
 /// Decide what to do with an existing policy. `None` means the directory is not
@@ -134,10 +388,72 @@ pub fn apply_fscrypt_policy(dir: &std::path::Path, master: &[u8]) -> FscryptResu
     }
 }
 
+/// Evict the fscrypt v2 key a directory uses, so its contents become
+/// unreadable without the PIN. Reads the key identifier from the directory's
+/// own policy (`FS_IOC_GET_ENCRYPTION_POLICY_EX`), so no PIN or master key is
+/// needed: locking must work while the device is locked.
+///
+/// The key is removed with `FS_IOC_REMOVE_ENCRYPTION_KEY` and the result is
+/// re-checked with `FS_IOC_GET_ENCRYPTION_KEY_STATUS`. `FILES_BUSY` /
+/// `OTHER_USERS` produce [`EvictStatus::StillResident`] — never a false
+/// "locked".
+///
+/// Never panics. On a platform or filesystem without fscrypt it reports
+/// [`EvictStatus::NotEncrypted`] for "there is no key here" and
+/// [`EvictStatus::Failed`] for "could not determine/remove".
+pub fn lock_fscrypt_dir(dir: &std::path::Path) -> EvictResult {
+    #[cfg(target_os = "linux")]
+    {
+        linux::lock(dir)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        EvictResult::failed("fscrypt key eviction is Linux-only; nothing was evicted")
+    }
+}
+
+/// Best-effort count of open file descriptors under `dir`, scanned from
+/// `/proc/<pid>/fd` on Linux. The kernel's removal ioctl reports
+/// `FILES_BUSY` as a flag, not a count, so this is the only way to say how
+/// many handles are visible. It is deliberately labelled best-effort: another
+/// mount namespace, a hidden process, or a path alias can make it miss fds.
+#[cfg(target_os = "linux")]
+pub fn count_open_handles_under(dir: &std::path::Path) -> Option<usize> {
+    // A directory's own fd resolves to the directory path, so a caller holding
+    // the target open is counted too; that is honest for a busy report.
+    let canonical = std::fs::canonicalize(dir).ok()?;
+    let mut count = 0usize;
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let fds = match std::fs::read_dir(entry.path().join("fd")) {
+            Ok(fds) => fds,
+            Err(_) => continue,
+        };
+        for fd in fds.flatten() {
+            if let Ok(target) = std::fs::read_link(fd.path()) {
+                if target.starts_with(&canonical) {
+                    count += 1;
+                }
+            }
+        }
+    }
+    Some(count)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn count_open_handles_under(_dir: &std::path::Path) -> Option<usize> {
+    None
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{
-        derive_fscrypt_key, FscryptResult, FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER, FSCRYPT_MAX_KEY_SIZE,
+        derive_fscrypt_key, FscryptResult, RemovalAttempt, RemovalError,
+        FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER, FSCRYPT_MAX_KEY_SIZE,
     };
     use std::os::unix::io::AsRawFd;
 
@@ -163,6 +479,25 @@ mod linux {
     /// `FS_IOC_GET_ENCRYPTION_POLICY_EX` is encoded against the 9-byte
     /// `{ __u64 policy_size; union { ... } }` header, not the 32-byte struct.
     pub const FS_IOC_GET_ENCRYPTION_POLICY_EX: libc::c_ulong = ioc(IOC_READ | IOC_WRITE, 22, 9);
+    /// `FS_IOC_REMOVE_ENCRYPTION_KEY` — `sizeof(struct fscrypt_remove_key_arg)`.
+    pub const FS_IOC_REMOVE_ENCRYPTION_KEY: libc::c_ulong = ioc(
+        IOC_READ | IOC_WRITE,
+        24,
+        std::mem::size_of::<FscryptRemoveKeyArg>(),
+    );
+    /// `FS_IOC_REMOVE_ENCRYPTION_KEY_ALL_USERS` — same argument, removes the
+    /// key even when another keyring user still claims it.
+    pub const FS_IOC_REMOVE_ENCRYPTION_KEY_ALL_USERS: libc::c_ulong = ioc(
+        IOC_READ | IOC_WRITE,
+        25,
+        std::mem::size_of::<FscryptRemoveKeyArg>(),
+    );
+    /// `FS_IOC_GET_ENCRYPTION_KEY_STATUS` — Linux 5.14+.
+    pub const FS_IOC_GET_ENCRYPTION_KEY_STATUS: libc::c_ulong = ioc(
+        IOC_READ | IOC_WRITE,
+        26,
+        std::mem::size_of::<FscryptGetKeyStatusArg>(),
+    );
 
     /// Matches `struct fscrypt_key_specifier` (40 bytes: type, reserved,
     /// 32-byte union).
@@ -209,10 +544,33 @@ mod linux {
         pub policy: [u8; 24],
     }
 
+    /// Matches `struct fscrypt_remove_key_arg` (64 bytes).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct FscryptRemoveKeyArg {
+        pub key_spec: FscryptKeySpecifier,
+        pub removal_status_flags: u32,
+        pub reserved: [u32; 5],
+    }
+
+    /// Matches `struct fscrypt_get_key_status_arg` (128 bytes).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct FscryptGetKeyStatusArg {
+        pub key_spec: FscryptKeySpecifier,
+        pub reserved: [u32; 6],
+        pub status: u32,
+        pub status_flags: u32,
+        pub user_count: u32,
+        pub out_reserved: [u32; 13],
+    }
+
     const _: () = assert!(std::mem::size_of::<FscryptKeySpecifier>() == 40);
     const _: () = assert!(std::mem::size_of::<FscryptAddKeyArg>() == 80);
     const _: () = assert!(std::mem::size_of::<FscryptPolicyV2>() == 24);
     const _: () = assert!(std::mem::size_of::<FscryptGetPolicyExArg>() == 32);
+    const _: () = assert!(std::mem::size_of::<FscryptRemoveKeyArg>() == 64);
+    const _: () = assert!(std::mem::size_of::<FscryptGetKeyStatusArg>() == 128);
 
     /// Read the directory's current policy. `Ok(None)` means "not encrypted"
     /// (the kernel returns `ENODATA`). The version is at union offset 0 and the
@@ -371,6 +729,275 @@ mod linux {
             identifier,
         )
     }
+
+    fn spec_for_identifier(id: &[u8; super::FSCRYPT_KEY_IDENTIFIER_SIZE]) -> FscryptKeySpecifier {
+        let mut spec = FscryptKeySpecifier {
+            type_: super::FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER,
+            reserved: 0,
+            union_bytes: [0u8; 32],
+        };
+        spec.union_bytes[..id.len()].copy_from_slice(id);
+        spec
+    }
+
+    fn map_errno(err: &std::io::Error) -> RemovalError {
+        match err.raw_os_error() {
+            Some(libc::ENOKEY) => RemovalError::KeyNotFound,
+            Some(libc::EBUSY) => RemovalError::Busy,
+            Some(libc::EACCES) | Some(libc::EPERM) => RemovalError::PermissionDenied,
+            Some(libc::ENOTTY) | Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) => {
+                RemovalError::Unsupported
+            }
+            Some(other) => RemovalError::Other(other),
+            None => RemovalError::Other(0),
+        }
+    }
+
+    /// Read the key's presence with `FS_IOC_GET_ENCRYPTION_KEY_STATUS`.
+    /// Returns `(presence, user_count)`.
+    fn get_key_status(
+        fd: std::os::unix::io::RawFd,
+        id: &[u8; super::FSCRYPT_KEY_IDENTIFIER_SIZE],
+    ) -> std::io::Result<(super::KeyPresence, u32)> {
+        let mut arg = FscryptGetKeyStatusArg {
+            key_spec: spec_for_identifier(id),
+            reserved: [0u32; 6],
+            status: 0,
+            status_flags: 0,
+            user_count: 0,
+            out_reserved: [0u32; 13],
+        };
+        let ret = unsafe { libc::ioctl(fd, FS_IOC_GET_ENCRYPTION_KEY_STATUS as _, &mut arg) };
+        if ret < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let presence = match arg.status {
+            super::FSCRYPT_KEY_STATUS_ABSENT => super::KeyPresence::Absent,
+            super::FSCRYPT_KEY_STATUS_PRESENT => super::KeyPresence::Present,
+            super::FSCRYPT_KEY_STATUS_INCOMPLETELY_REMOVED => {
+                super::KeyPresence::IncompletelyRemoved
+            }
+            other => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("unknown FS_IOC_GET_ENCRYPTION_KEY_STATUS code {}", other),
+                ))
+            }
+        };
+        Ok((presence, arg.user_count))
+    }
+
+    /// One `FS_IOC_REMOVE_ENCRYPTION_KEY` call (or an `_ALL_USERS` retry when
+    /// another keyring user still claims the key).
+    fn remove_key(
+        fd: std::os::unix::io::RawFd,
+        id: &[u8; super::FSCRYPT_KEY_IDENTIFIER_SIZE],
+    ) -> RemovalAttempt {
+        let mut arg = FscryptRemoveKeyArg {
+            key_spec: spec_for_identifier(id),
+            removal_status_flags: 0,
+            reserved: [0u32; 5],
+        };
+        let ret = unsafe { libc::ioctl(fd, FS_IOC_REMOVE_ENCRYPTION_KEY as _, &mut arg) };
+        if ret < 0 {
+            return RemovalAttempt::Err(map_errno(&std::io::Error::last_os_error()));
+        }
+        let mut flags = arg.removal_status_flags;
+
+        // The plain ioctl only drops *this* user's claim. On a phone the key is
+        // added by root; if some other keyring user still claims it the key
+        // stays resident, which would make a "locked" report a lie. Retry with
+        // ALL_USERS (same CAP_SYS_ADMIN requirement) and re-read the flags.
+        if flags & super::FSCRYPT_KEY_REMOVAL_STATUS_FLAG_OTHER_USERS != 0 {
+            let mut all = FscryptRemoveKeyArg {
+                key_spec: spec_for_identifier(id),
+                removal_status_flags: 0,
+                reserved: [0u32; 5],
+            };
+            let ret =
+                unsafe { libc::ioctl(fd, FS_IOC_REMOVE_ENCRYPTION_KEY_ALL_USERS as _, &mut all) };
+            if ret < 0 {
+                return RemovalAttempt::Err(map_errno(&std::io::Error::last_os_error()));
+            }
+            flags |= all.removal_status_flags;
+        }
+
+        let (status_after, user_count) = match get_key_status(fd, id) {
+            Ok((presence, users)) => (Some(presence), users),
+            // Older kernels (< 5.14) have REMOVE but not GET_KEY_STATUS. The
+            // result is then reported as unverified rather than guessed.
+            Err(_) => (None, 0),
+        };
+        RemovalAttempt::Ok {
+            flags,
+            user_count,
+            status_after,
+        }
+    }
+
+    /// Locate the mount root of the filesystem containing `dir` from
+    /// `/proc/self/mountinfo`, so the removal ioctl can be issued from an
+    /// inode that is not itself under the key being evicted.
+    ///
+    /// This matters: `FS_IOC_REMOVE_ENCRYPTION_KEY` reports `FILES_BUSY` if any
+    /// inode using the key is still open — including the directory fd used to
+    /// issue the ioctl. Issuing it from the (unencrypted) filesystem root
+    /// avoids keeping the target directory busy ourselves.
+    pub(super) fn mount_root(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        let canonical = std::fs::canonicalize(dir).ok()?;
+        let text = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+        let mut best: Option<(usize, std::path::PathBuf)> = None;
+        for line in text.lines() {
+            // Fields before the separator: id parent major:minor root
+            // mountpoint options... Field 5 (index 4) is the mount point.
+            let mount_point = match line.split_whitespace().nth(4) {
+                Some(field) => field,
+                None => continue,
+            };
+            let decoded = decode_mountinfo_escapes(mount_point.as_bytes());
+            let path = std::path::PathBuf::from(decoded);
+            if canonical.starts_with(&path) {
+                let len = path.as_os_str().len();
+                if best.as_ref().is_none_or(|(best_len, _)| len > *best_len) {
+                    best = Some((len, path));
+                }
+            }
+        }
+        best.map(|(_, path)| path)
+    }
+
+    /// Decode the octal escapes (`\040` for a space, ...) mountinfo uses.
+    pub(super) fn decode_mountinfo_escapes(raw: &[u8]) -> String {
+        let mut out = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i] == b'\\' && i + 3 < raw.len() {
+                let digits = std::str::from_utf8(&raw[i + 1..i + 4]).ok();
+                if let Some(value) = digits.and_then(|d| u8::from_str_radix(d, 8).ok()) {
+                    out.push(value);
+                    i += 4;
+                    continue;
+                }
+            }
+            out.push(raw[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    pub(super) fn lock(dir: &std::path::Path) -> super::EvictResult {
+        let file = match std::fs::File::open(dir) {
+            Ok(f) => f,
+            Err(e) => {
+                if e.raw_os_error() == Some(libc::ENOENT) {
+                    return super::EvictResult::not_encrypted(format!(
+                        "{}: does not exist (no key resident)",
+                        dir.display()
+                    ));
+                }
+                if e.raw_os_error() == Some(libc::ENOTTY)
+                    || e.raw_os_error() == Some(libc::EOPNOTSUPP)
+                {
+                    return super::EvictResult::not_encrypted(format!(
+                        "{}: filesystem has no fscrypt support (no key resident)",
+                        dir.display()
+                    ));
+                }
+                return super::EvictResult::failed(format!(
+                    "{}: cannot open to evict its key: {}",
+                    dir.display(),
+                    e
+                ));
+            }
+        };
+
+        let existing = match get_policy(file.as_raw_fd()) {
+            Ok(v) => v,
+            Err(e) => {
+                return match e.raw_os_error() {
+                    Some(libc::ENOTTY) | Some(libc::EOPNOTSUPP) => {
+                        super::EvictResult::not_encrypted(format!(
+                            "{}: filesystem has no fscrypt support (no key resident)",
+                            dir.display()
+                        ))
+                    }
+                    _ => super::EvictResult::failed(format!(
+                        "{}: cannot read the encryption policy: {}",
+                        dir.display(),
+                        e
+                    )),
+                }
+            }
+        };
+        let display = dir.display().to_string();
+        let id = match existing {
+            None => {
+                return super::EvictResult::not_encrypted(format!(
+                    "{}: not encrypted; no key to evict",
+                    display
+                ))
+            }
+            Some((super::FSCRYPT_POLICY_V2, id)) => id,
+            Some((version, _)) => {
+                return super::EvictResult::failed(format!(
+                    "{}: policy version {} is not fscrypt v2; refusing to guess which key to evict",
+                    display, version
+                ))
+            }
+        };
+        // Drop the target directory's fd before removing: an inode using the
+        // key that is still open makes the kernel keep the key (FILES_BUSY).
+        drop(file);
+
+        // Issue the key ioctls from the filesystem root. It is on the same
+        // superblock (so the same fscrypt keyring) but normally not encrypted,
+        // so we do not keep the target's key busy ourselves. If mountinfo is
+        // unavailable, fall back to the directory and report FILES_BUSY
+        // honestly rather than claiming a lock.
+        let anchor_path = mount_root(dir).unwrap_or_else(|| dir.to_path_buf());
+        let anchor = match std::fs::File::open(&anchor_path) {
+            Ok(f) => f,
+            Err(e) => {
+                return super::EvictResult::failed(format!(
+                    "{}: cannot open the filesystem mount point {}: {}",
+                    display,
+                    anchor_path.display(),
+                    e
+                ))
+            }
+        };
+        let fd = anchor.as_raw_fd();
+
+        let before = match get_key_status(fd, &id) {
+            Ok((presence, _)) => presence,
+            Err(e) => match e.raw_os_error() {
+                // No status ioctl: still try the removal, but the result is
+                // reported as unverified.
+                Some(libc::ENOTTY) | Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) => {
+                    super::KeyPresence::Present
+                }
+                _ => {
+                    return super::EvictResult::failed(format!(
+                        "{}: cannot query the key status before eviction: {}",
+                        display, e
+                    ))
+                }
+            },
+        };
+
+        let mut result = match super::decide_eviction(before) {
+            super::EvictAction::AlreadyLocked => super::interpret_removal(
+                &display,
+                before,
+                RemovalAttempt::Err(RemovalError::KeyNotFound),
+            ),
+            super::EvictAction::Remove => {
+                super::interpret_removal(&display, before, remove_key(fd, &id))
+            }
+        };
+        result.key_identifier_hex = Some(super::hex(&id));
+        result
+    }
 }
 
 #[cfg(test)]
@@ -436,9 +1063,206 @@ mod tests {
         assert_eq!(std::mem::size_of::<linux::FscryptAddKeyArg>(), 80);
         assert_eq!(std::mem::size_of::<linux::FscryptPolicyV2>(), 24);
         assert_eq!(std::mem::size_of::<linux::FscryptGetPolicyExArg>(), 32);
+        assert_eq!(std::mem::size_of::<linux::FscryptRemoveKeyArg>(), 64);
+        assert_eq!(std::mem::size_of::<linux::FscryptGetKeyStatusArg>(), 128);
         assert_eq!(linux::FS_IOC_SET_ENCRYPTION_POLICY, 0x800C_6613);
         assert_eq!(linux::FS_IOC_ADD_ENCRYPTION_KEY, 0xC050_6617);
         // _IOWR('f', 22, __u8[9]) — size 9, not 32.
         assert_eq!(linux::FS_IOC_GET_ENCRYPTION_POLICY_EX, 0xC009_6616);
+        // Removal is nr 24 / 25 (nr 20 is GET_ENCRYPTION_PWSALT); status nr 26.
+        assert_eq!(linux::FS_IOC_REMOVE_ENCRYPTION_KEY, 0xC040_6618);
+        assert_eq!(linux::FS_IOC_REMOVE_ENCRYPTION_KEY_ALL_USERS, 0xC040_6619);
+        assert_eq!(linux::FS_IOC_GET_ENCRYPTION_KEY_STATUS, 0xC080_661A);
+    }
+
+    #[test]
+    fn eviction_decision_is_idempotent_when_the_key_is_absent() {
+        assert_eq!(
+            decide_eviction(KeyPresence::Absent),
+            EvictAction::AlreadyLocked
+        );
+        assert_eq!(decide_eviction(KeyPresence::Present), EvictAction::Remove);
+        assert_eq!(
+            decide_eviction(KeyPresence::IncompletelyRemoved),
+            EvictAction::Remove
+        );
+    }
+
+    #[test]
+    fn an_absent_key_is_reported_locked_without_a_change() {
+        let r = interpret_removal(
+            "/data/user",
+            KeyPresence::Absent,
+            RemovalAttempt::Ok {
+                flags: 0,
+                user_count: 0,
+                status_after: Some(KeyPresence::Absent),
+            },
+        );
+        assert_eq!(r.status, EvictStatus::AlreadyLocked);
+        assert!(r.locked());
+        assert!(!r.changed);
+        assert!(r.verified);
+        assert!(r.detail.contains("already locked"), "{}", r.detail);
+    }
+
+    #[test]
+    fn a_verified_removal_reports_locked_evicted() {
+        let r = interpret_removal(
+            "/data/user",
+            KeyPresence::Present,
+            RemovalAttempt::Ok {
+                flags: 0,
+                user_count: 0,
+                status_after: Some(KeyPresence::Absent),
+            },
+        );
+        assert_eq!(r.status, EvictStatus::Evicted);
+        assert!(r.locked() && r.changed && r.verified);
+        assert!(r.detail.contains("LOCKED (key evicted)"), "{}", r.detail);
+    }
+
+    #[test]
+    fn files_busy_is_reported_as_resident_not_locked() {
+        // Honesty gate: the ioctl returns 0 but the key is still present
+        // because a file is open. This must never read as "locked".
+        let r = interpret_removal(
+            "/data/user",
+            KeyPresence::Present,
+            RemovalAttempt::Ok {
+                flags: FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY,
+                user_count: 1,
+                status_after: Some(KeyPresence::Present),
+            },
+        );
+        assert_eq!(r.status, EvictStatus::StillResident);
+        assert!(!r.locked());
+        assert!(!r.changed);
+        assert!(r.files_busy);
+        assert!(r.detail.contains("still resident"), "{}", r.detail);
+        assert!(r.detail.contains("NOT locked"), "{}", r.detail);
+    }
+
+    #[test]
+    fn other_users_is_reported_as_resident_not_locked() {
+        let r = interpret_removal(
+            "/data/user",
+            KeyPresence::Present,
+            RemovalAttempt::Ok {
+                flags: FSCRYPT_KEY_REMOVAL_STATUS_FLAG_OTHER_USERS,
+                user_count: 2,
+                status_after: Some(KeyPresence::Present),
+            },
+        );
+        assert_eq!(r.status, EvictStatus::StillResident);
+        assert!(!r.locked());
+        assert!(r.detail.contains("OTHER_USERS"), "{}", r.detail);
+    }
+
+    #[test]
+    fn ebusy_errno_is_reported_as_resident() {
+        let r = interpret_removal(
+            "/data/user",
+            KeyPresence::Present,
+            RemovalAttempt::Err(RemovalError::Busy),
+        );
+        assert_eq!(r.status, EvictStatus::StillResident);
+        assert!(r.files_busy);
+        assert!(!r.locked());
+    }
+
+    #[test]
+    fn a_zero_return_with_a_present_key_is_not_locked() {
+        let r = interpret_removal(
+            "/data/user",
+            KeyPresence::Present,
+            RemovalAttempt::Ok {
+                flags: 0,
+                user_count: 1,
+                status_after: Some(KeyPresence::Present),
+            },
+        );
+        assert_eq!(r.status, EvictStatus::StillResident);
+        assert!(!r.locked());
+        assert!(r.detail.contains("still present"), "{}", r.detail);
+    }
+
+    #[test]
+    fn unverified_removal_is_still_locked_but_flagged_unverified() {
+        let r = interpret_removal(
+            "/data/user",
+            KeyPresence::Present,
+            RemovalAttempt::Ok {
+                flags: 0,
+                user_count: 0,
+                status_after: None,
+            },
+        );
+        assert_eq!(r.status, EvictStatus::Evicted);
+        assert!(r.locked() && r.changed);
+        assert!(!r.verified);
+        assert!(r.detail.contains("cannot confirm"), "{}", r.detail);
+    }
+
+    #[test]
+    fn enokey_after_a_race_is_already_locked() {
+        let r = interpret_removal(
+            "/data/user",
+            KeyPresence::Present,
+            RemovalAttempt::Err(RemovalError::KeyNotFound),
+        );
+        assert_eq!(r.status, EvictStatus::AlreadyLocked);
+        assert!(r.locked() && r.verified && !r.changed);
+    }
+
+    #[test]
+    fn permission_and_unknown_errors_never_claim_locked() {
+        for err in [
+            RemovalError::PermissionDenied,
+            RemovalError::Unsupported,
+            RemovalError::Other(libc::EIO),
+        ] {
+            let r = interpret_removal("/data/user", KeyPresence::Present, RemovalAttempt::Err(err));
+            assert_eq!(r.status, EvictStatus::Failed, "{:?}", err);
+            assert!(!r.locked());
+            assert!(!r.detail.is_empty());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mountinfo_escapes_are_decoded() {
+        assert_eq!(linux::decode_mountinfo_escapes(b"/data"), "/data");
+        assert_eq!(
+            linux::decode_mountinfo_escapes(b"/media/a\\040b\\134c"),
+            "/media/a b\\c"
+        );
+        // A truncated escape is left as-is instead of being dropped.
+        assert_eq!(linux::decode_mountinfo_escapes(b"/x\\04"), "/x\\04");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_mount_root_of_proc_is_proc() {
+        // /proc is always a separate mount in the dev container and the guest;
+        // lock uses this to issue key ioctls from an unencrypted inode.
+        let root = linux::mount_root(std::path::Path::new("/proc/self")).unwrap();
+        assert_eq!(root, std::path::PathBuf::from("/proc"));
+    }
+
+    #[test]
+    fn locking_missing_or_unsupported_paths_never_panics() {
+        let missing = std::path::Path::new("/definitely/not/a/real/directory/onuron");
+        let r = lock_fscrypt_dir(missing);
+        assert!(!r.locked());
+        assert!(!r.detail.is_empty());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn non_linux_lock_is_reported_as_failed() {
+        let r = lock_fscrypt_dir(&std::env::temp_dir());
+        assert_eq!(r.status, EvictStatus::Failed);
+        assert!(r.detail.contains("Linux-only"), "{}", r.detail);
     }
 }

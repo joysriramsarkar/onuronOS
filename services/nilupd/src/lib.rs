@@ -37,24 +37,27 @@ use nilpkg::lockfile::PackageLock;
 // Reuse nilpkg's proven signing/trust machinery rather than duplicating it.
 use nilpkg::{compute_sha256, hex, is_revoked, trusted_publisher, verify_signature};
 
+mod crash;
 pub mod fetch;
+pub mod payload;
 pub use fetch::{fetch_update, fetch_update_with_agent, FetchUpdateOptions, FetchedUpdate};
+pub use payload::{apply_payload, sign_payload, verify_payload, PayloadFile, PayloadManifest};
 
 /// The two A/B slots. Exactly one is active at a time.
 pub const SLOTS: [&str; 2] = ["A", "B"];
 
-const ACTIVE_FILE: &str = "active";
-const RUNNING_FILE: &str = "running.json";
-const PENDING_FILE: &str = "pending.json";
-const SLOT_DIR: &str = "slots";
-const SLOT_META_FILE: &str = "meta.json";
-const IMAGE_NAME: &str = "image";
+pub(crate) const ACTIVE_FILE: &str = "active";
+pub(crate) const RUNNING_FILE: &str = "running.json";
+pub(crate) const PENDING_FILE: &str = "pending.json";
+pub(crate) const SLOT_DIR: &str = "slots";
+pub(crate) const SLOT_META_FILE: &str = "meta.json";
+pub(crate) const IMAGE_NAME: &str = "image";
 const STAGING_NAME: &str = ".image.staging";
 /// Manifests are tiny; anything larger is rejected before parsing.
-const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+pub(crate) const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 /// Conservative cap on an update image so a malformed manifest cannot make the
 /// updater copy an unbounded file. A real system image is well under this.
-const MAX_IMAGE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// The signed description of a system update.
 ///
@@ -124,12 +127,21 @@ pub fn sign_update(manifest: &mut UpdateManifest, signing_key: &SigningKey) {
 pub struct SlotMeta {
     #[serde(default)]
     pub version: String,
+    /// For a single-image slot this is the image digest. For a multi-file
+    /// payload slot it is the digest of the file list (see `payload.rs`).
     #[serde(default)]
     pub image_sha256: String,
     #[serde(default)]
     pub target_device: String,
     #[serde(default)]
     pub rollback_index: u32,
+    /// `"payload"` for a multi-file slot; empty/`"image"` for a legacy image.
+    #[serde(default)]
+    pub format: String,
+    /// Slot-relative directory holding the complete payload tree, e.g.
+    /// `trees/<id>`. Empty for an image slot.
+    #[serde(default)]
+    pub tree: String,
 }
 
 /// The image the boot chain is currently running. In a full measured-boot
@@ -150,15 +162,22 @@ pub struct RunningState {
 /// Journal written after the new image is staged but before the slot flip, so
 /// an interrupted update is recoverable.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
-struct PendingUpdate {
+pub(crate) struct PendingUpdate {
     #[serde(default)]
-    from_slot: String,
+    pub(crate) from_slot: String,
     #[serde(default)]
-    target_slot: String,
+    pub(crate) target_slot: String,
     #[serde(default)]
-    version: String,
+    pub(crate) version: String,
     #[serde(default)]
-    image_sha256: String,
+    pub(crate) image_sha256: String,
+    /// Empty/`"image"` for the legacy single-image journal; `"payload"` for a
+    /// multi-file update.
+    #[serde(default)]
+    pub(crate) format: String,
+    /// Slot-relative tree directory of a payload update (`trees/<id>`).
+    #[serde(default)]
+    pub(crate) tree: String,
 }
 
 /// State of an individual boot slot according to the boot control system.
@@ -372,14 +391,21 @@ pub struct SlotStatus {
     pub slot: String,
     pub active: bool,
     pub version: Option<String>,
+    /// Image digest for an image slot; file-list digest for a payload slot.
     pub image_sha256: Option<String>,
+    /// `"image"` or `"payload"`.
+    #[serde(default)]
+    pub format: String,
 }
 
 /// Whole-install view for `nilupd status`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Status {
     pub active_slot: String,
+    /// Image digest for an image slot; file-list digest for a payload slot.
     pub running_image_sha256: String,
+    #[serde(default)]
+    pub running_format: String,
     pub pending: bool,
     pub slots: Vec<SlotStatus>,
     #[serde(default)]
@@ -404,11 +430,11 @@ pub fn get_install_root() -> std::path::PathBuf {
 
 // ── Paths and small readers ─────────────────────────────────────────────────
 
-fn slot_dir(install_root: &std::path::Path, slot: &str) -> std::path::PathBuf {
+pub(crate) fn slot_dir(install_root: &std::path::Path, slot: &str) -> std::path::PathBuf {
     install_root.join(SLOT_DIR).join(slot)
 }
 
-fn slot_image_path(install_root: &std::path::Path, slot: &str) -> std::path::PathBuf {
+pub(crate) fn slot_image_path(install_root: &std::path::Path, slot: &str) -> std::path::PathBuf {
     slot_dir(install_root, slot).join(IMAGE_NAME)
 }
 
@@ -416,12 +442,12 @@ fn staging_path(install_root: &std::path::Path, slot: &str) -> std::path::PathBu
     slot_dir(install_root, slot).join(STAGING_NAME)
 }
 
-fn slot_meta_path(install_root: &std::path::Path, slot: &str) -> std::path::PathBuf {
+pub(crate) fn slot_meta_path(install_root: &std::path::Path, slot: &str) -> std::path::PathBuf {
     slot_dir(install_root, slot).join(SLOT_META_FILE)
 }
 
 /// Return the slot that is not `active`.
-fn other_slot(active: &str) -> Result<&'static str, String> {
+pub(crate) fn other_slot(active: &str) -> Result<&'static str, String> {
     match active {
         "A" => Ok("B"),
         "B" => Ok("A"),
@@ -429,7 +455,7 @@ fn other_slot(active: &str) -> Result<&'static str, String> {
     }
 }
 
-fn read_active(install_root: &std::path::Path) -> Result<String, String> {
+pub(crate) fn read_active(install_root: &std::path::Path) -> Result<String, String> {
     let path = install_root.join(ACTIVE_FILE);
     let raw = std::fs::read_to_string(&path)
         .map_err(|e| format!("Install root is not initialized ({}): {e}", path.display()))?;
@@ -443,7 +469,7 @@ fn read_active(install_root: &std::path::Path) -> Result<String, String> {
     Ok(slot)
 }
 
-fn read_running(install_root: &std::path::Path) -> Result<RunningState, String> {
+pub(crate) fn read_running(install_root: &std::path::Path) -> Result<RunningState, String> {
     let path = install_root.join(RUNNING_FILE);
     let data = std::fs::read(&path).map_err(|e| {
         format!(
@@ -455,13 +481,13 @@ fn read_running(install_root: &std::path::Path) -> Result<RunningState, String> 
         .map_err(|e| format!("Invalid running image state ({}): {e}", path.display()))
 }
 
-fn read_slot_meta(install_root: &std::path::Path, slot: &str) -> Option<SlotMeta> {
+pub(crate) fn read_slot_meta(install_root: &std::path::Path, slot: &str) -> Option<SlotMeta> {
     let data = std::fs::read(slot_meta_path(install_root, slot)).ok()?;
     serde_json::from_slice(&data).ok()
 }
 
 /// Ensure `path` is a regular file and never a symlink or directory.
-fn regular_file(path: &std::path::Path) -> Result<(), String> {
+pub(crate) fn regular_file(path: &std::path::Path) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| format!("Could not stat {}: {e}", path.display()))?;
     if !meta.file_type().is_file() {
@@ -471,7 +497,7 @@ fn regular_file(path: &std::path::Path) -> Result<(), String> {
 }
 
 /// Stream a file through SHA-256 so a large image is never fully buffered.
-fn hash_file(path: &std::path::Path) -> Result<(String, u64), String> {
+pub(crate) fn hash_file(path: &std::path::Path) -> Result<(String, u64), String> {
     let mut file =
         std::fs::File::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -635,14 +661,30 @@ pub fn verify_manifest_trust(
         ));
     }
 
-    let sig_hex = manifest
-        .signature_hex
-        .as_ref()
-        .ok_or("Update is unsigned (missing signature_hex)")?;
-    let pub_hex = manifest
-        .public_key_hex
-        .as_ref()
-        .ok_or("Update is missing public_key_hex")?;
+    let canonical = manifest.canonical_bytes()?;
+    verify_signed_envelope(
+        &canonical,
+        manifest.signature_hex.as_deref(),
+        manifest.public_key_hex.as_deref(),
+        key_dir,
+    )
+}
+
+/// Verify an Ed25519 signature over `canonical` and require the signing key to
+/// be a trusted, non-revoked local publisher.
+///
+/// This is the single trust implementation shared by the legacy single-image
+/// manifest (`UpdateManifest`) and the multi-file payload manifest
+/// (`PayloadManifest`). Both use nilpkg's key store; there is no second trust
+/// store and no second signature scheme.
+pub(crate) fn verify_signed_envelope(
+    canonical: &[u8],
+    signature_hex: Option<&str>,
+    public_key_hex: Option<&str>,
+    key_dir: &std::path::Path,
+) -> Result<(), String> {
+    let sig_hex = signature_hex.ok_or("Update is unsigned (missing signature_hex)")?;
+    let pub_hex = public_key_hex.ok_or("Update is missing public_key_hex")?;
 
     let sig_bytes = hex::decode(sig_hex).map_err(|e| format!("Invalid signature hex: {e}"))?;
     let pub_bytes = hex::decode(pub_hex).map_err(|e| format!("Invalid public key hex: {e}"))?;
@@ -662,8 +704,7 @@ pub fn verify_manifest_trust(
     let verifying_key = VerifyingKey::from_bytes(&pub_arr)
         .map_err(|e| format!("Invalid Ed25519 public key bytes: {e}"))?;
 
-    let canonical = manifest.canonical_bytes()?;
-    if !verify_signature(&verifying_key, &canonical, &signature) {
+    if !verify_signature(&verifying_key, canonical, &signature) {
         return Err("Ed25519 signature verification failed; update may be tampered".into());
     }
 
@@ -697,6 +738,8 @@ pub fn initialize_install_root(
         image_sha256: hash.clone(),
         target_device: String::new(),
         rollback_index: 0,
+        format: "image".into(),
+        tree: String::new(),
     };
     write_file_atomic(
         &slot_meta_path(install_root, "A"),
@@ -795,6 +838,8 @@ fn stage_prepared(
         target_slot: target,
         version: manifest.version.clone(),
         image_sha256: manifest.image_sha256.clone(),
+        format: "image".into(),
+        tree: String::new(),
     };
     write_file_atomic(
         &install_root.join(PENDING_FILE),
@@ -836,6 +881,8 @@ fn commit_prepared(
         image_sha256: manifest.image_sha256.clone(),
         target_device: manifest.target_device.clone(),
         rollback_index: manifest.rollback_index,
+        format: "image".into(),
+        tree: String::new(),
     };
     write_file_atomic(
         &slot_meta_path(install_root, &target),
@@ -906,6 +953,117 @@ pub fn apply_update(
     Ok(())
 }
 
+/// Which signed payload layout an update directory uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateFormat {
+    /// Legacy single-image update: `update.json` + `image`.
+    Image,
+    /// Multi-file update: signed `payload.json` + a `files/` tree.
+    Payload,
+}
+
+impl UpdateFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UpdateFormat::Image => "image",
+            UpdateFormat::Payload => "payload",
+        }
+    }
+}
+
+/// A verified update of either layout.
+#[derive(Debug, Clone)]
+pub enum VerifiedUpdate {
+    Image(UpdateManifest),
+    Payload(PayloadManifest),
+}
+
+impl VerifiedUpdate {
+    pub fn format(&self) -> UpdateFormat {
+        match self {
+            VerifiedUpdate::Image(_) => UpdateFormat::Image,
+            VerifiedUpdate::Payload(_) => UpdateFormat::Payload,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            VerifiedUpdate::Image(m) => &m.name,
+            VerifiedUpdate::Payload(m) => &m.name,
+        }
+    }
+
+    pub fn version(&self) -> &str {
+        match self {
+            VerifiedUpdate::Image(m) => &m.version,
+            VerifiedUpdate::Payload(m) => &m.version,
+        }
+    }
+
+    pub fn target_slot(&self) -> &str {
+        match self {
+            VerifiedUpdate::Image(m) => &m.target_slot,
+            VerifiedUpdate::Payload(m) => &m.target_slot,
+        }
+    }
+
+    /// The digest the next update's `current_image_sha256` must name.
+    pub fn digest(&self) -> Result<String, String> {
+        match self {
+            VerifiedUpdate::Image(m) => Ok(m.image_sha256.clone()),
+            VerifiedUpdate::Payload(m) => payload::manifest_tree_digest(m),
+        }
+    }
+}
+
+/// Detect the layout of an update directory. Ambiguous directories are an
+/// error rather than a preference, so a payload cannot mask an image (or the
+/// reverse).
+pub fn detect_update_format(update_dir: &std::path::Path) -> Result<UpdateFormat, String> {
+    let has_image = update_dir.join("update.json").is_file();
+    let has_payload = update_dir.join("payload.json").is_file();
+    match (has_image, has_payload) {
+        (true, false) => Ok(UpdateFormat::Image),
+        (false, true) => Ok(UpdateFormat::Payload),
+        (true, true) => Err(format!(
+            "Ambiguous update directory {}: both update.json and payload.json exist",
+            update_dir.display()
+        )),
+        (false, false) => Err(format!(
+            "No update manifest in {}: expected update.json or payload.json",
+            update_dir.display()
+        )),
+    }
+}
+
+/// Verify either update layout (`nilupd verify` / `nilupd apply` auto-detect).
+pub fn verify_any(
+    update_dir: &std::path::Path,
+    key_dir: &std::path::Path,
+) -> Result<VerifiedUpdate, String> {
+    match detect_update_format(update_dir)? {
+        UpdateFormat::Image => verify_image(update_dir, key_dir).map(VerifiedUpdate::Image),
+        UpdateFormat::Payload => verify_payload(update_dir, key_dir).map(VerifiedUpdate::Payload),
+    }
+}
+
+/// Apply either update layout. The payload path keeps its own journal and
+/// recovery rules; the single-image path is unchanged.
+pub fn apply_any(
+    update_dir: &std::path::Path,
+    install_root: &std::path::Path,
+    key_dir: &std::path::Path,
+) -> Result<UpdateFormat, String> {
+    match detect_update_format(update_dir)? {
+        UpdateFormat::Image => {
+            apply_update(update_dir, install_root, key_dir).map(|_| UpdateFormat::Image)
+        }
+        UpdateFormat::Payload => {
+            apply_payload(update_dir, install_root, key_dir).map(|_| UpdateFormat::Payload)
+        }
+    }
+}
+
 /// Roll back to the inactive slot. Because A/B keeps the previous image, this
 /// is a pointer flip and is itself reversible: a second rollback returns to
 /// the slot that was active before.
@@ -915,20 +1073,26 @@ pub fn rollback(install_root: &std::path::Path) -> Result<(), String> {
 
     let active = read_active(install_root)?;
     let previous = other_slot(&active)?;
-    let image = slot_image_path(install_root, previous);
-    if !image.exists() {
-        return Err(format!(
-            "No image in slot {previous} to roll back to; nothing to restore"
-        ));
-    }
-    // Confirm the fallback image is intact before making it active.
+    // Confirm the fallback slot is complete before making it active. A payload
+    // slot is only usable when its whole tree matches the digest recorded at
+    // commit time; an interrupted apply therefore cannot be booted by rollback.
     let meta = read_slot_meta(install_root, previous)
         .ok_or_else(|| format!("Slot {previous} has no metadata; refusing to roll back"))?;
-    let (sha, _) = hash_file(&image)?;
-    if !meta.image_sha256.is_empty() && sha != meta.image_sha256 {
-        return Err(format!(
-            "Slot {previous} image does not match its recorded hash; refusing to roll back"
-        ));
+    if meta.tree.is_empty() {
+        let image = slot_image_path(install_root, previous);
+        if !image.exists() {
+            return Err(format!(
+                "No image in slot {previous} to roll back to; nothing to restore"
+            ));
+        }
+        let (sha, _) = hash_file(&image)?;
+        if !meta.image_sha256.is_empty() && sha != meta.image_sha256 {
+            return Err(format!(
+                "Slot {previous} image does not match its recorded hash; refusing to roll back"
+            ));
+        }
+    } else {
+        payload::verify_slot_tree(install_root, previous)?;
     }
 
     // Flip the pointer, then record what is now running.
@@ -951,7 +1115,8 @@ pub fn rollback(install_root: &std::path::Path) -> Result<(), String> {
 }
 
 /// Remove orphaned staging files left by a crash. Only ever touches the
-/// updater's own dotted temporary names.
+/// updater's own staging names and payload trees that no committed slot
+/// metadata references.
 fn clean_staging(install_root: &std::path::Path) {
     for slot in SLOTS {
         let dir = slot_dir(install_root, slot);
@@ -964,6 +1129,15 @@ fn clean_staging(install_root: &std::path::Path) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
+
+        // A partially staged multi-file tree is never bootable: the slot
+        // metadata still points at the previous complete tree (or there is
+        // none), so the staging directory can always be discarded.
+        let staging = dir.join(payload::PAYLOAD_STAGING_DIR);
+        if staging.exists() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+        payload::clean_unreferenced_trees(install_root, slot);
     }
 }
 
@@ -980,6 +1154,11 @@ pub fn recover_pending(install_root: &std::path::Path) -> Result<(), String> {
             .and_then(|d| serde_json::from_slice(&d).ok());
 
         match pending {
+            Some(pending) if pending.format == "payload" => {
+                // Multi-file recovery has its own rules: never leave the active
+                // pointer on an incomplete tree.
+                payload::recover_interrupted(install_root, &pending, active.as_deref())?;
+            }
             Some(pending) if active.as_deref() == Some(pending.target_slot.as_str()) => {
                 // The flip completed before the crash; just repair running
                 // state from the now-active slot and drop the journal.
@@ -1017,18 +1196,35 @@ pub fn status(install_root: &std::path::Path) -> Result<Status, String> {
     let mut slots = Vec::new();
     for slot in SLOTS {
         let meta = read_slot_meta(install_root, slot);
+        let format = meta
+            .as_ref()
+            .map(|m| {
+                if m.tree.is_empty() {
+                    "image".to_string()
+                } else {
+                    "payload".to_string()
+                }
+            })
+            .unwrap_or_default();
         slots.push(SlotStatus {
             slot: slot.to_string(),
             active: slot == active_slot,
             version: meta.as_ref().map(|m| m.version.clone()),
             image_sha256: meta.map(|m| m.image_sha256),
+            format,
         });
     }
+    let running_format = slots
+        .iter()
+        .find(|s| s.slot == active_slot)
+        .map(|s| s.format.clone())
+        .unwrap_or_default();
     let boot_ctrl = SimulatedBootControl::new(install_root);
     let boot_control = boot_ctrl.get_status().ok();
     Ok(Status {
         active_slot,
         running_image_sha256: running.image_sha256,
+        running_format,
         pending: install_root.join(PENDING_FILE).exists(),
         slots,
         boot_control,
