@@ -1,4 +1,4 @@
-// shell/src/main.rs — NilOS Complete Mobile UI Engine
+// shell/src/main.rs — Onuron OS Complete Mobile UI Engine
 // Screen stack: OOBE → Lockscreen → Home Launcher → Apps
 // Renders via ANSI escape codes on /dev/console + /dev/ttyS0
 
@@ -272,7 +272,7 @@ fn load_calc_history() -> Vec<(String, String)> {
 impl AppState {
     fn load() -> Self {
         let user_name = fs::read_to_string(USER_CONF)
-            .unwrap_or_else(|_| String::from("NilOS User"))
+            .unwrap_or_else(|_| String::from("Onuron OS User"))
             .trim()
             .to_string();
 
@@ -580,7 +580,7 @@ fn draw_oobe_welcome(sink: &mut Sink) {
     sink.println(FG_CYAN);
     sink.println("  ╭───────────────────────────────────────────────────────╮");
     sink.println("  │                                                       │");
-    sink.println("  │         🌟  Welcome to NilOS  🌟                      │");
+    sink.println("  │         🌟  Welcome to Onuron OS  🌟                      │");
     sink.println("  │                                                       │");
     sink.println("  │   A lightweight, secure, memory-safe mobile OS       │");
     sink.println("  │   built with Linux LTS + 100% Rust userspace.        │");
@@ -666,7 +666,7 @@ fn draw_oobe_done(sink: &mut Sink, name: &str) {
         name,
         " ".repeat(43usize.saturating_sub(name.len()))
     ));
-    sink.println("  │   Your NilOS device is ready.                        │");
+    sink.println("  │   Your Onuron OS device is ready.                        │");
     sink.println("  │                                                       │");
     sink.println("  │   Your data is stored in:                            │");
     sink.println("  │   • /data/nilos/    — system config                  │");
@@ -942,7 +942,7 @@ fn draw_messages(sink: &mut Sink, state: &AppState) {
 // ─── Files App ────────────────────────────────────────────────────────────────
 fn draw_files(sink: &mut Sink, state: &AppState) {
     sink.print(CL);
-    sink.println(&format!("{}  📁 NilOS File Manager{}", FG_BLUE, R));
+    sink.println(&format!("{}  📁 Onuron OS File Manager{}", FG_BLUE, R));
     sink.println(&format!("{}  Path: {}{}", FG_GRAY, state.files_path, R));
     sink.println(&format!(
         "{}  ──────────────────────────────────────────{}",
@@ -987,7 +987,7 @@ fn draw_files(sink: &mut Sink, state: &AppState) {
 // ─── Settings App ────────────────────────────────────────────────────────────
 fn draw_settings(sink: &mut Sink) {
     sink.print(CL);
-    sink.println(&format!("{}  ⚙️  NilOS System Settings{}", FG_MAGENTA, R));
+    sink.println(&format!("{}  ⚙️  Onuron OS System Settings{}", FG_MAGENTA, R));
     sink.println(&format!(
         "{}  ──────────────────────────────────────────{}",
         FG_GRAY, R

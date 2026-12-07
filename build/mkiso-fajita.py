@@ -2,6 +2,11 @@
 """
 build/mkiso-fajita.py — OnuronOS ISO & Fastboot Release Builder for OnePlus 6T (fajita)
 
+LEGACY / UNMAINTAINED: no workflow or documented flow calls this script, and no
+physical fajita unit has run the result (ADR-0007 still calls the device a
+candidate). Keep it for reference only; the canonical image is
+`build/mkinitramfs.py` (see docs/packaging.md).
+
 Creates a complete, hybrid release artifact for OnePlus 6T (Qualcomm Snapdragon 845):
 1. Native Android Fastboot partition images:
    - boot.img (Header v2, SDM845 cmdline, DTB bundled)
