@@ -142,6 +142,7 @@ Modular architectural specifications are located in [`docs/`](docs/):
 - **[Hardware Support](docs/hardware-support.md)** — Linux LTS baseline, ARM64 strategy, and reference-device status (none validated).
 - **[Android Compatibility](docs/android-compatibility.md)** — Headless container approach, binder-shim translation, and lifecycle management.
 - **[Packaging & What Ships](docs/packaging.md)** — shipped binaries, supervised services, unshipped prototypes, and removed fake build paths.
+- **[Development Plan](docs/development-plan.md)** — ordered workstreams, acceptance tests, dependencies, risks and the immediate PR queue.
 - **[Roadmap & Milestones](docs/roadmap.md)** — 6-phase engineering milestones, team deliverables, and governance.
 
 ---

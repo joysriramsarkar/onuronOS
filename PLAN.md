@@ -3,17 +3,34 @@
 > Rust userspace, Linux LTS 6.6, AGPL-3.0। Phase 1–2 COMPLETE, Phase 3 ACTIVE। নিয়ম: `AGENTS.md` — প্রমাণ ছাড়া maturity আপগ্রেড নয়; simulated হলে ব্যাজ।
 
 ## বর্তমান অবস্থা
-- nilinit PID1 (mount/cgroup/SELinux/services.toml/supervision/recovery) + 30 সার্ভিস (policy-lib + `ONUR` IPC) + QEMU headless smoke (`boot completed` + healthy) + ext4 persistence (2-boot) — সব unit-tested, QEMU-স্তরে বিশ্বাসযোগ্য।
+- nilinit PID1 (mount/cgroup/SELinux/services.toml/supervision/recovery) + ৩০+ সার্ভিস crate (policy-lib + `ONUR` IPC; বুটে ২৪টি active) + QEMU headless smoke (`boot completed` + healthy) + ext4 persistence (2-boot) — সব unit-tested, QEMU-স্তরে বিশ্বাসযোগ্য।
 - HAL পাতলা (C-ABI reference shims) + `runtime/nilhal` + FakeHAL; shell Rust (`nilshell`, OOBE/PIN/লকস্ক্রিন সহ); `nilui-gpu` DRM dumb-buffer।
 - ফাঁক: sandbox-এ ptrace-এর জন্য user-ns/SELinux ও devices cgroup; fscrypt-এর TEE/legacy-dir migration ও suspend-time eviction; ref-board NOT VALIDATED (রেফারেন্স ডিভাইস **OnePlus 6T / fajita**, ADR-0007 — PinePhone শুধু ঐতিহাসিক উল্লেখ); measured boot/TPM নেই; nilupd-এর remote multi-file fetch ও publisher packaging CLI; 24h soak; Android-compat placeholder।
 
-## পরের 6 (docs/improvement-plan ক্রমে)
-1. `linux-qemu.yml` clean-runner-এ সবুজ (musl + `cargo test` + `qemu-smoke.py`) + failing-test gate।
-2. Recovery QEMU-তে: `onuron.recovery=1`, 3-fail counter, corrupt-disk warning (silent tmpfs নয়)।
-3. Live-boot IPC audit (সবুজ) + sandbox attack harness (সবুজ); বাকি: ptrace-এর জন্য user-ns/SELinux ও devices cgroup।
-4. ✅ fscrypt v2 unlock-time handoff (`nilkeyd fscrypt` after PIN), real ext4 `-O encrypt`-এ QEMU-verified (ADR-0019); বাকি lock-time eviction, TEE, legacy plaintext migration।
-5. `qemu-aarch64 -M virt` বুট + `docs/reference-board.md` HW matrix শুরু।
-6. Release hardening: ✅ signed multi-file update payload + ১০-boundary power-cut matrix (ADR-0021), ✅ byte-reproducible real ext4 image (e2fsprogs 1.47.2), ✅ lock-time fscrypt key eviction (ADR-0023); বাকি remote multi-file fetch, publisher packaging CLI, 24h soak।
+## রোডম্যাপ (বিস্তারিত: `docs/development-plan.md`)
+
+**P0 — সিকিউরিটি ও প্যাকেজিং স্পাইন (২–৩ সপ্তাহ)**
+1. বাকি ৯টি সকেটে IPC authorization (`audiod`, `btd`, `camerad`, `inputd`, `netd`, `nilperf`, `nilupd`, `powerd`, `telephonyd`) + root denial test + ছয়টি নতুন ডেমনের e2e client test।
+2. E2 allow-side race বন্ধ (`ADDFD`), `pivot_root` rootfs অ্যাপ ও arm64 mediation test, devices-cgroup সিদ্ধান্ত।
+3. nilupd: remote multi-file fetch, publisher packaging CLI, metadata (uid/gid/mode/xattr/caps/SELinux) preservation, QEMU-তে সত্যিকারের power-cut matrix।
+4. একটাই status source — ডক ড্রিফট CI check।
+
+**P1 — ট্রাস্ট চেইন, এনক্রিপশন লাইফসাইকল, হার্ডওয়্যার (১–৩ মাস)**
+5. Signed initramfs + `nilinit` verification (software root), TPM/measured-boot ADR; 6T bootloader trust anchor।
+6. SELinux policy build + QEMU-তে enforcing boot (AVC-শূন্য)।
+7. fscrypt: suspend eviction hook, v1 eviction, plaintext migration, TEE design।
+8. OnePlus 6T bring-up ladder: kernel/DTB → boot.img/fastboot safety → serial → display → touch → storage → battery → Wi-Fi; প্রতিটি ধাপে লগ।
+9. Android container: binderfs kernel READY, real rootfs + userspace, nilinit-supervised launch, Wayland bridge।
+10. 24h soak (self-hosted) + boot/memory/FD budget।
+
+**P2 — প্ল্যাটফর্ম সম্পূর্ণতা (৩–৬ মাস)**
+11. Wayland: xdg-shell, dmabuf, input, damage; GPU backend ADR।
+12. NilLang/Alap/NilUI capability matrix, release-key `.nilax` signing (HSM), এক অ্যাপ end-to-end।
+13. Release engineering: SBOM, pinned toolchain/e2fsprogs, signed artifacts।
+14. Fuzzing (nilprotocol/nilpkg/NilLang/nilupd) + attack harness সম্প্রসারণ + per-app UID।
+15. Accessibility (nilsr client) ও localization completeness।
+
+প্রতিটি আইটেমের acceptance command, ঝুঁকি ও effort `docs/development-plan.md`-এ আছে।
 
 ## DoD
 - `cargo test` + `qemu-smoke.py` + persistence + recovery সবুজ; `docs/maturity.toml` + `gen-maturity.py --check` পাস।
