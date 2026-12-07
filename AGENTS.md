@@ -719,6 +719,15 @@ injector is `#[cfg(test)]`-only (`payload::crash`), so a production build has no
 crash switch to flip. Each case must end in exactly the old or the new complete
 system, never a mix.
 
+**The real cache-loss matrix is a QEMU harness, not a unit test.**
+`build/qemu-powercut-test.py` builds a throwaway guest with the test-only
+`powercut` feature (a separate build; release builds compile `crash_point` to a
+no-op), applies a payload, halts at each boundary, and SIGKILLs QEMU with
+`cache=none` so unsynced writes are genuinely lost. The next boot must show a
+complete active slot. It caught a real bug in the harness itself: `/proc/cmdline`
+values include the trailing newline, so `pc_crash=Point` never matched until the
+value was stripped. All ten boundaries pass.
+
 Limits, stated in ADR-0021 and not to be papered over: `nilupd fetch` still
 fetches single-image updates only (a payload is applied from a local directory);
 there is no publisher packaging CLI; ownership/xattrs/capabilities/ACLs/SELinux

@@ -3,6 +3,11 @@ name = "nilupd"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+# Test-only: lets a throwaway binary halt at a named crash point so the QEMU
+# harness can SIGKILL the VM and lose the page cache. Never enable in a release.
+powercut = []
+
 [dependencies]
 nilsd = { path = "../../runtime/nilsd" }
 nilpkg = { path = "../../pkg/nilpkg" }

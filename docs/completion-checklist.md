@@ -184,6 +184,10 @@ automated Linux/QEMU boot smoke test and persistent data harness now passing gre
   symlink-escape and `/proc/self/root` denial, and a late-created device entry is
   still denied. Allow is not race-free (`CONTINUE` re-lookup), a mediated
   `pivot_root` rootfs app is untested, and arm64 is compiled out here (ADR-0022).
+- **Power-cut safety (F2):** the simulated ten-boundary matrix is joined by a
+  real QEMU cache-loss matrix (`build/qemu-powercut-test.py`): guest halts at
+  each boundary, host SIGKILLs QEMU with `cache=none`, next boot must have a
+  complete active slot. All ten pass; physical hardware is still unproven.
 - **Packaging:** `SHIPPED_BINS` in `build/mkinitramfs.py` is the single shipped
   list; the rootfs is cleaned before repopulating; `build/test_mkinitramfs.py`
   fails if a supervised `services.toml` binary is missing. Formerly unstarted

@@ -6,9 +6,9 @@ use std::process::ExitCode;
 
 use nilpkg::get_key_dir;
 use nilupd::{
-    apply_any, apply_payload, boot_status, fetch_payload, fetch_update, get_install_root,
-    mark_boot_successful, record_boot_attempt, rollback, status, verify_any, verify_payload,
-    FetchUpdateOptions,
+    apply_any, apply_payload, boot_status, check_slot, fetch_payload, fetch_update,
+    get_install_root, initialize_install_root, mark_boot_successful, record_boot_attempt,
+    rollback, status, verify_any, verify_payload, FetchUpdateOptions,
 };
 
 fn print_help() {
@@ -26,6 +26,8 @@ fn print_help() {
     println!("                               — Fetch a signed multi-file payload (manifest + files), verify, optionally apply");
     println!("  nilupd rollback              — Flip back to the previously active slot");
     println!("  nilupd status                — Show the active slot and running image hash");
+    println!("  nilupd check-slot <A|B>      — Verify a slot is complete (image digest or payload tree)");
+    println!("  nilupd init-root <dir> <image> — Initialise an A/B install root (tests/recovery)");
     println!("  nilupd boot-status           — Show bootloader/boot-control slot state & tries remaining");
     println!("  nilupd boot-mark-success     — Confirm current boot candidate successful (clears rollback)");
     println!("  nilupd boot-attempt          — Record candidate boot attempt (tests auto-rollback limit)");
@@ -247,6 +249,39 @@ fn main() -> ExitCode {
                     }
                 }
                 Err(e) => failure("Payload fetch", e),
+            }
+        }
+        "init-root" => {
+            let (Some(dir), Some(image)) = (args.get(2), args.get(3)) else {
+                eprintln!("Usage: nilupd init-root <install-root> <initial-image>");
+                return ExitCode::FAILURE;
+            };
+            match std::fs::read(image) {
+                Ok(bytes) => match initialize_install_root(Path::new(dir), &bytes) {
+                    Ok(()) => {
+                        println!("[nilupd] Initialised install root at {dir}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => failure("Init install root", e),
+                },
+                Err(e) => failure("Read initial image", e.to_string()),
+            }
+        }
+        "check-slot" => {
+            let Some(slot) = args.get(2) else {
+                eprintln!("Usage: nilupd check-slot <A|B>");
+                return ExitCode::FAILURE;
+            };
+            match check_slot(&get_install_root(), slot) {
+                Ok(meta) => {
+                    println!(
+                        "SLOT {slot} OK ({}, digest {})",
+                        if meta.format.is_empty() { "image" } else { &meta.format },
+                        &meta.image_sha256[..16.min(meta.image_sha256.len())]
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => failure("Slot check", e),
             }
         }
         "rollback" => match rollback(&get_install_root()) {

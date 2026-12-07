@@ -43,6 +43,9 @@ jobs:
       - name: QEMU end-to-end reboot persistence test
         timeout-minutes: 3
         run: python3 build/qemu-persistence-test.py
+      - name: QEMU real power-cut matrix (cache loss)
+        timeout-minutes: 10
+        run: python3 build/qemu-powercut-test.py
       - name: QEMU fscrypt v2 + nilkeyd unlock test
         # Real ext4 -O encrypt disk; drives the actual nilkeyd CLI through
         # init -> apply -> lock -> wrong PIN -> unlock -> idempotent re-apply.

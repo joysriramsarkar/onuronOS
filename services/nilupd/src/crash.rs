@@ -41,6 +41,42 @@ pub(crate) enum CrashPoint {
 #[cfg(test)]
 pub(crate) use armed::{arm as arm_crash_point, hit as crash_point};
 
+/// Test-only power-cut driver: arm via `NILUPD_CRASH_AT=<Point>` and halt at
+/// that boundary so the host can SIGKILL QEMU and lose the page cache.
+///
+/// This is behind the `powercut` feature and is **never** enabled in a release
+/// build: a switch that can abort an update in production would be a DoS
+/// backdoor. The QEMU harness builds its own throwaway binary with the feature.
+#[cfg(all(not(test), feature = "powercut"))]
+pub(crate) use powercut::hit as crash_point;
+
+#[cfg(all(not(test), feature = "powercut"))]
+mod powercut {
+    use super::CrashPoint;
+    use std::io::Write;
+
+    pub fn hit(point: CrashPoint) {
+        let Ok(want) = std::env::var("NILUPD_CRASH_AT") else {
+            return;
+        };
+        let name = format!("{point:?}");
+        if want != name {
+            return;
+        }
+        println!("POWER_CUT {name}");
+        let _ = std::io::stdout().flush();
+        // Halt with the process alive: the harness kills QEMU, so unsynced
+        // writes are actually lost instead of being flushed by a clean exit.
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+    }
+}
+
+#[cfg(all(not(test), not(feature = "powercut")))]
+#[inline(always)]
+pub(crate) fn crash_point(_point: CrashPoint) {}
+
 #[cfg(test)]
 mod armed {
     use super::CrashPoint;
@@ -66,7 +102,3 @@ mod armed {
         }
     }
 }
-
-#[cfg(not(test))]
-#[inline(always)]
-pub(crate) fn crash_point(_point: CrashPoint) {}

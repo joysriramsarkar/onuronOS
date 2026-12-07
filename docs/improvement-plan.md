@@ -601,9 +601,14 @@ device safely.
   `nilupd apply`/`verify` auto-detect the layout; `apply-payload`/`verify-payload`
   are explicit. **Payload format v2** (ADR-0024) puts `mode`/`uid`/`gid` into the
   tree digest, applies ownership (root apply) and records the format version in
-  slot metadata; v1 payloads still verify with their old digest. **Not done:**
+  slot metadata; v1 payloads still verify with their old digest. **A real
+  power-cut matrix now runs in QEMU** (`build/qemu-powercut-test.py`): a guest
+  applies the payload with the test-only `powercut` feature, halts at each of
+  the ten durable boundaries, and the host SIGKILLs QEMU with `cache=none` so
+  unsynced writes are actually lost; the next boot must show a complete active
+  slot (old or new, never a mix). All ten boundaries pass. **Not done:**
   preservation of xattrs, capabilities, ACLs, SELinux labels and directory
-  modes; a real power cut on hardware (the host page cache is not actually lost).
+  modes; a power cut on physical hardware.
 
 ### F3. Endurance and soak testing
 

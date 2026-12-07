@@ -157,9 +157,10 @@ Tasks:
       version, and v1 payloads still verify.
 - [ ] P0-3.3b Preserve xattrs, file capabilities, POSIX ACLs, SELinux labels
       and directory modes; include them in a future digest version.
-- [ ] P0-3.4 A real power-cut matrix on QEMU: kill the VM at each durable
-      boundary with the disk cache not flushed (`cache=none`/`writeback` matrix),
-      then boot and assert old-or-new-complete.
+- [x] P0-3.4 A real power-cut matrix on QEMU: `build/qemu-powercut-test.py`
+      builds a throwaway guest with the `powercut` feature, halts at each of the
+      ten boundaries, SIGKILLs QEMU with `cache=none` (actual cache loss), and
+      asserts the next boot has a complete active slot. All ten pass.
 - [ ] P0-3.5 A release-key end-to-end test: build, sign, fetch, verify, apply,
       reboot into the new slot, roll back.
 

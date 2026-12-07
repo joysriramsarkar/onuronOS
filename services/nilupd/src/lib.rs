@@ -428,6 +428,12 @@ pub struct Status {
 
 /// Default install root for the system image. Development hosts keep it under
 /// the user profile; the device uses a fixed path.
+/// Verify a slot's completeness (image digest or payload tree) without changing
+/// anything. Used by the QEMU power-cut harness and by recovery tooling.
+pub fn check_slot(install_root: &std::path::Path, slot: &str) -> Result<SlotMeta, String> {
+    payload::verify_slot_tree(install_root, slot)
+}
+
 pub fn get_install_root() -> std::path::PathBuf {
     #[cfg(target_os = "windows")]
     {
