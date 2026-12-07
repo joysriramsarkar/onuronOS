@@ -853,7 +853,7 @@ fn handle_one(listener: &OwnedFd, resolver: &PathResolver, pid: u32, policy: &Ap
     let rc = unsafe {
         libc::ioctl(
             listener.as_raw_fd(),
-            SECCOMP_IOCTL_NOTIF_RECV,
+            SECCOMP_IOCTL_NOTIF_RECV as _,
             &mut notif as *mut SeccompNotif,
         )
     };
@@ -892,7 +892,7 @@ fn handle_one(listener: &OwnedFd, resolver: &PathResolver, pid: u32, policy: &Ap
     let valid = unsafe {
         libc::ioctl(
             listener.as_raw_fd(),
-            SECCOMP_IOCTL_NOTIF_ID_VALID,
+            SECCOMP_IOCTL_NOTIF_ID_VALID as _,
             &id as *const u64,
         )
     };
@@ -902,7 +902,7 @@ fn handle_one(listener: &OwnedFd, resolver: &PathResolver, pid: u32, policy: &Ap
     let sent = unsafe {
         libc::ioctl(
             listener.as_raw_fd(),
-            SECCOMP_IOCTL_NOTIF_SEND,
+            SECCOMP_IOCTL_NOTIF_SEND as _,
             &resp as *const SeccompNotifResp,
         )
     };
@@ -932,7 +932,7 @@ pub fn send_fd(sock: RawFd, fd: RawFd) -> io::Result<()> {
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = space;
+    msg.msg_controllen = space as _;
     unsafe {
         let cmsg = libc::CMSG_FIRSTHDR(&msg);
         if cmsg.is_null() {
@@ -942,7 +942,7 @@ pub fn send_fd(sock: RawFd, fd: RawFd) -> io::Result<()> {
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
         (*cmsg).cmsg_len = libc::CMSG_LEN(fd_size) as _;
         *(libc::CMSG_DATA(cmsg) as *mut libc::c_int) = fd;
-        msg.msg_controllen = space;
+        msg.msg_controllen = space as _;
         let n = libc::sendmsg(sock, &msg, 0);
         if n < 0 {
             Err(io::Error::last_os_error())
@@ -966,7 +966,7 @@ pub fn receive_fd(sock: RawFd) -> io::Result<OwnedFd> {
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = space;
+    msg.msg_controllen = space as _;
     let n = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
     if n < 0 {
         return Err(io::Error::last_os_error());
