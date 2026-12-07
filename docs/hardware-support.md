@@ -48,12 +48,12 @@ Official architectural ecosystem:
    - Android Generic Kernel Image (GKI) support ensures core kernel updates do not break vendor-specific loadable kernel modules (LKM).
 
 2. **Phase 3 Single Reference Hardware Target — NOT VALIDATED**:
-   - **No physical device has been validated.** ADR-0007 names the **OnePlus 6T (`fajita`, Snapdragon 845)** as the primary physical bring-up candidate; the PinePhone (Allwinner A64 / Mali-400 MP2) references elsewhere in this repository are an earlier alternative, not a second supported target. Reconcile the two in a new ADR before claiming a reference device.
+   - **No physical device has been validated.** ADR-0007 names the **OnePlus 6T (`fajita`, Qualcomm Snapdragon 845)** as the single physical bring-up candidate. The PinePhone (Allwinner A64) references in older documents are historical; they are not a second target.
    - The only executed platform is **ARM64 QEMU (`-M virt`)** in CI.
-   - The hardware interfaces below describe the PinePhone candidate path and remain untested on hardware:
-     - Display: Direct DRM/KMS (`sun4i-drm`)
-     - Touch: Goodix GT917-based `evdev` touch controller
-     - Power: AXP803 PMIC power supply subsystem (`/sys/class/power_supply/axp20x-battery`)
+   - The hardware interfaces below describe the OnePlus 6T path and remain untested on hardware:
+     - Display: Qualcomm `msm` DRM/KMS (panel via the mainline/msm driver)
+     - Touch: Goodix `evdev` touch controller
+     - Power: Qualcomm PMIC power-supply subsystem (`/sys/class/power_supply`)
 
 ---
 

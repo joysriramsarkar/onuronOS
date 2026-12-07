@@ -231,9 +231,14 @@ Environment: Debian 13 (trixie). Rust stable via `source $HOME/.cargo/env`.
   that printed a banner and slept, and `build/build.sh` installed it over the
   Rust `nilshell`. The C files are gone; the Rust binary is canonical.
 - **A daemon with a sleeping `main()` is not a service.** `backupd`, `dnsd`,
-  `mediad`, `nilsr`, `nilstore` and `niltrace` keep tested library code but are
-  not shipped or supervised; their `main.rs` says so. Wiring one up requires an
-  IPC loop, `SHIPPED_BINS`, `services.toml`, and the packaging test.
+  `mediad`, `nilsr`, `nilstore` and `niltrace` used to construct state and sleep;
+  they now serve framed `nilprotocol` requests, are listed in `ipc-policy.toml`,
+  and ship. Wiring another one up means an IPC loop (`nilsd::ipc::serve`), a
+  `SHIPPED_BINS` entry, a `services.toml` entry, a policy entry, and the
+  packaging test.
+- **`fs::read("/dev/urandom")` never returns** (the device has no EOF). Reading
+  it hung `backupd` the first time a backup was created; read exactly the bytes
+  you need with `read_exact`.
 - **`docs/src` is generated.** `tools/mkdocs.sh --check` (run by
   `build/test_docs_sync.py`) fails when the mdBook copy drifts from `docs/*.md`.
   Edit the canonical page, not the copy.

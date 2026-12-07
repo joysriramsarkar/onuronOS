@@ -89,12 +89,11 @@ and finally `python3 build/qemu-smoke.py`.
 It targets **x86_64 musl** and executes automated headless QEMU boot verification.
 
 > Status: The automated x86_64 QEMU boot smoke test and persistent-data harness are **VALIDATED IN CI**.
-> Physical mobile hardware (PinePhone / A64) remains unexecuted (**NOT RUN**).
+> Physical mobile hardware (OnePlus 6T / SDM845) remains unexecuted (**NOT RUN**).
 >
-> Reference-device naming is inconsistent: ADR-0007 selects the OnePlus 6T
-> (`fajita`), while this matrix and `docs/hardware-support.md` mention the
-> PinePhone A64. Neither has run this OS. Pick one in a new ADR before claiming
-> a reference device; the matrix below is the PinePhone candidate.
+> The reference device is the OnePlus 6T (`fajita`) per ADR-0007. PinePhone
+> references in older documents are historical, not a second target. The matrix
+> below is the OnePlus 6T candidate and every physical row is NOT RUN.
 
 ---
 
@@ -105,7 +104,7 @@ Legend:
 - **NOT RUN** — script/support exists in repo but has not been executed on target hardware.
 - **PLANNED** — architectural target, not yet wired.
 
-| Capability | QEMU-ci (x86_64) | Physical (PinePhone candidate) | Notes |
+| Capability | QEMU-ci (x86_64) | Physical (OnePlus 6T candidate) | Notes |
 |---|---|---|---|
 | Boot to `nilinit` completion | VALIDATED (CI/QEMU) | NOT RUN | `build/qemu-smoke.py` asserts `Onuron OS boot completed` and verifies all core services are healthy. Passes green in CI. |
 | Display on/off | NOT RUN | NOT RUN | `-vga std` exists; automated DRM/KMS presentation assertion pending. |
@@ -119,13 +118,12 @@ Legend:
 
 ## 4. What remains before the physical target can be claimed supported
 
-At minimum, before "PinePhone (Allwinner A64) is supported" can be written
-anywhere:
+At minimum, before "OnePlus 6T (SDM845) is supported" can be written anywhere:
 
-1. A bootable aarch64 kernel + device tree (DTB) for the A64 and a bootloader
-   (e.g. U-Boot) path, none of which exist in this repo yet.
-2. A real aarch64 QEMU `-M virt` build + boot path and a CI job that exercises
-   it (the current tooling is x86_64-only).
+1. A bootable aarch64 kernel + device tree (DTB) for SDM845 and a bootloader
+   path, none of which exist in this repo yet.
+2. The aarch64 QEMU `-M virt` build + boot path now runs in CI (`aarch64-qemu`);
+   the physical DTB/bootloader path is still missing.
 3. Display: DRM/KMS bring-up on the actual panel, not a stub
    (`docs/drm-kms-compositor.md` describes intent, not a verified driver).
 4. Input: evdev touch controller enumerated and delivering events to

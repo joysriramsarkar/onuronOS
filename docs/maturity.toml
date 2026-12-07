@@ -247,6 +247,13 @@ evidence = ["runtime/nilrt/src/notify.rs", "runtime/nilrt/src/permissions.rs", "
 simulated = false
 
 [[entries]]
+name = "Backup, DNS, Media, Speech, Chunk & Trace Daemons"
+tier = "functional-prototype"
+details = "backupd (encrypted .nilbak create/status), dnsd (hosts + TTL cache resolve), mediad (scan/query), nilsr (announce/focus/expand), nilstore (chunk put/get/has) and niltrace (ftrace start/stop/mark) serve framed nilprotocol IPC on /run/nilos/*.sock with ipc-policy authorization; handle_frame tests cover round-trips and malformed payloads. Not exercised on hardware; niltrace falls back when ftrace is absent"
+evidence = ["services/backupd/src/main.rs", "services/dnsd/src/main.rs", "services/mediad/src/main.rs", "services/nilsr/src/main.rs", "services/nilstore/src/main.rs", "services/niltrace/src/main.rs", "docs/packaging.md"]
+simulated = false
+
+[[entries]]
 name = "Package Manager (nilpkg)"
 tier = "functional-prototype"
 details = "Signed .nilax package format (nilpkg pack), atomic unpack & install, upgrade with rollback, uninstall, crash-recovery journal, cross-process locking, key trust/revocation, and shell integration"

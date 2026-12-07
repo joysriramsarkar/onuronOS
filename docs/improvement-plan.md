@@ -377,7 +377,7 @@ device safely.
 
 ### D1. Named target board
 
-- **Goal:** Pick one supported device (PinePhone or a QEMU virt machine) and
+- **Goal:** Pick one supported device (the OnePlus 6T per ADR-0007, or a QEMU virt machine) and
   make it the reference target.
 - **Why now:** "Hardware support" is currently a collection of HAL traits
   with no device where they all work together.
@@ -389,12 +389,13 @@ device safely.
 - **Risks:** Real hardware is unavailable in CI. Keep QEMU as the CI target
   and document manual steps for physical devices.
 - **Status:** A reference target is now named in `docs/reference-board.md`:
-  QEMU x86_64 as the primary (and only wired) CI target, QEMU aarch64 `-M virt`
-  as planned, and PinePhone (Allwinner A64) as an explicit "candidate, not
-  validated". The document records the real build/QEMU invocations from the
-  repo and a hardware test matrix in which **no row is VALIDATED** on QEMU or
-  hardware. It states plainly that a trait or driver file existing is not
-  evidence of hardware support.
+  QEMU x86_64 as the primary CI target, QEMU aarch64 `-M virt` in the
+  `aarch64-qemu` job, and the **OnePlus 6T (`fajita`, SDM845)** as the single
+  physical candidate per ADR-0007 — explicit "candidate, not validated", with
+  PinePhone references marked historical. The document records the real
+  build/QEMU invocations from the repo and a hardware test matrix in which
+  **no physical row is VALIDATED**. It states plainly that a trait or driver
+  file existing is not evidence of hardware support.
 
 ### D2. Power and thermal management
 
