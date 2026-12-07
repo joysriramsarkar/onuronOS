@@ -396,8 +396,12 @@ fn main() {
                 bind_path
             );
 
+            let policy = nilsd::auth::load_default_policy();
             for stream in listener.incoming() {
                 if let Ok(mut sock) = stream {
+                    if !nilsd::auth::authorize_stream(&policy, "powerd", &sock) {
+                        continue;
+                    }
                     let gov = Arc::clone(&gov_ipc);
                     thread::spawn(move || {
                         while let Ok(frame) = Frame::read_from(&mut sock) {

@@ -61,3 +61,31 @@ allowed_uids = [0, 1000]
 
 [services.niltrace]
 allowed_uids = [0, 1000]
+
+[services.audiod]
+allowed_uids = [0, 1000]
+
+[services.btd]
+allowed_uids = [0, 1000]
+
+[services.camerad]
+allowed_uids = [0, 1000]
+
+[services.inputd]
+allowed_uids = [0, 1000]
+
+[services.netd]
+allowed_uids = [0, 1000]
+
+[services.powerd]
+allowed_uids = [0, 1000]
+
+[services.telephonyd]
+allowed_uids = [0, 1000]
+
+[services.nilperf]
+allowed_uids = [0, 1000]
+
+[services.nilupd]
+# Update apply/rollback is privileged: root only.
+allowed_uids = [0]

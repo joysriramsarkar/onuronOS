@@ -23,20 +23,28 @@ pub fn error_frame(request_id: u64, message: impl Into<String>) -> Frame {
     json_frame(u16::from(MessageType::ErrorResponse), request_id, &payload)
 }
 
-/// Serve `handler` on `socket_path` until the listener closes.
-///
-/// The caller keeps ownership of the service state; the handler is shared
-/// between connection threads. Peers that fail the IPC policy are dropped
-/// before a frame is read. `notify_ready` is called only after the bind
-/// succeeds, so a failed bind never reports a ready service.
+/// Serve `handler` on `socket_path` with the embedded IPC policy.
 #[cfg(unix)]
-pub fn serve<H>(service_name: &'static str, socket_path: &'static str, handler: H)
+pub fn serve<H>(service_name: &str, socket_path: &str, handler: H)
 where
+    H: Fn(&Frame) -> Frame + Send + Sync + 'static,
+{
+    let policy = crate::auth::load_default_policy();
+    serve_with_policy(service_name, socket_path, &policy, handler)
+}
+
+/// Serve with an explicit policy (tests use a permissive one).
+#[cfg(unix)]
+pub fn serve_with_policy<H>(
+    service_name: &str,
+    socket_path: &str,
+    policy: &crate::auth::IpcPolicy,
+    handler: H,
+) where
     H: Fn(&Frame) -> Frame + Send + Sync + 'static,
 {
     use std::sync::Arc;
 
-    let policy = crate::auth::load_default_policy();
     let listener = match crate::first_listener_or_bind(socket_path) {
         Ok(listener) => listener,
         Err(e) => {
@@ -49,7 +57,7 @@ where
 
     let handler = Arc::new(handler);
     for stream in listener.incoming().flatten() {
-        if !crate::auth::authorize_stream(&policy, service_name, &stream) {
+        if !crate::auth::authorize_stream(policy, service_name, &stream) {
             continue;
         }
         let handler = Arc::clone(&handler);
@@ -66,8 +74,20 @@ where
 
 /// Non-Unix hosts have no Unix domain sockets; keep the call sites portable.
 #[cfg(not(unix))]
-pub fn serve<H>(service_name: &'static str, _socket_path: &'static str, _handler: H)
+pub fn serve<H>(service_name: &str, _socket_path: &str, _handler: H)
 where
+    H: Fn(&Frame) -> Frame + Send + Sync + 'static,
+{
+    println!("[{service_name}] IPC inactive on non-Unix host");
+}
+
+#[cfg(not(unix))]
+pub fn serve_with_policy<H>(
+    service_name: &str,
+    _socket_path: &str,
+    _policy: &crate::auth::IpcPolicy,
+    _handler: H,
+) where
     H: Fn(&Frame) -> Frame + Send + Sync + 'static,
 {
     println!("[{service_name}] IPC inactive on non-Unix host");

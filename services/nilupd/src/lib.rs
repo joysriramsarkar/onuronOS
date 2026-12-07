@@ -1305,8 +1305,12 @@ pub fn run_daemon() -> ! {
             };
             println!("\x1b[1;32m[nilupd] [  OK  ]\x1b[0m IPC Server listening on /run/onuron/update.sock");
 
+            let policy = nilsd::auth::load_default_policy();
             for stream in listener.incoming() {
                 if let Ok(mut sock) = stream {
+                    if !nilsd::auth::authorize_stream(&policy, "nilupd", &sock) {
+                        continue;
+                    }
                     let root = root_ipc.clone();
                     let key = key_ipc.clone();
                     std::thread::spawn(move || {

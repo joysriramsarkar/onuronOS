@@ -331,7 +331,11 @@ fn main() {
                 );
                 let server_clone = Arc::clone(&server);
                 thread::spawn(move || {
+                    let policy = nilsd::auth::load_default_policy();
                     for mut sock in listener.incoming().flatten() {
+                        if !nilsd::auth::authorize_stream(&policy, "audiod", &sock) {
+                            continue;
+                        }
                         let s_clone = Arc::clone(&server_clone);
                         thread::spawn(move || {
                             while let Ok(frame) = nilprotocol::read_frame(&mut sock) {

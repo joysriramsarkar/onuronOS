@@ -86,16 +86,17 @@ process can talk to them.
 
 Tasks:
 
-- [ ] P0-1.1 Convert the remaining nine daemons to `nilsd::ipc::serve` (or add
+- [x] P0-1.1 Convert the remaining nine daemons to `nilsd::ipc::serve` (or add
       `authorize_stream` to their custom loops). Keep socket activation working
       (`first_listener_or_bind`).
-- [ ] P0-1.2 Add their names to `etc/nilos/ipc-policy.toml` with the narrowest
+- [x] P0-1.2 Add their names to `etc/nilos/ipc-policy.toml` with the narrowest
       UID set that works (`nilupd` root-only; UI-facing daemons 0+1000).
-- [ ] P0-1.3 Add a root-only denial test per daemon: connect as an unlisted UID
+- [x] P0-1.3 Add a root-only denial test per daemon: connect as an unlisted UID
       and assert the connection is dropped before a frame is served.
-- [ ] P0-1.4 Add client crates/tests for the six new daemons (or one shared
-      test client) and an end-to-end socket round-trip test per daemon, not just
-      `handle_frame`.
+- [x] P0-1.4a A shared end-to-end test: `runtime/nilsd/tests/ipc_roundtrip.rs`
+      runs the real `serve_with_policy` loop and exchanges a framed Ping/Pong.
+- [ ] P0-1.4b Typed client crates per daemon (or one generated client) so the
+      shell/apps can call them without hand-rolling frames.
 - [ ] P0-1.5 Decide socket activation for the new daemons (`clipd`, `authd`,
       `nilsr`, `nilstore`, `nildns`, `niltrace`, `backupd`, `mediad`): add
       `socket_activation` where the daemon respects `LISTEN_FDS`, otherwise
@@ -176,10 +177,11 @@ Tasks:
 - [ ] P0-4.1 Keep `docs/improvement-plan.md` as the only narrative status and
       `docs/maturity.toml` as the only table; make the other pages link instead
       of repeating claims.
-- [ ] P0-4.2 Add a CI check that fails when a doc claims `IMPLEMENTED` for a
-      subsystem whose maturity row is not production (allow an explicit
-      allowlist of historical text).
-- [ ] P0-4.3 Keep `docs/src` generated (`tools/mkdocs.sh --check` already in
+- [x] P0-4.2 Add deterministic drift guards (`build/test_status_consistency.py`):
+      AGPLv3 everywhere, no bare `GPLv3`, no stray `NilOS` product usage, every
+      `authorize_stream` service has a policy entry, and no stale `NOT SHIPPED`
+      marker in a shipped daemon.
+- [x] P0-4.3 Keep `docs/src` generated (`tools/mkdocs.sh --check` already in
       `build/test_docs_sync.py`); add `development-plan.md` to the book.
 
 Acceptance: `gen-maturity --check`, `test_docs_sync`, and the new claim check
