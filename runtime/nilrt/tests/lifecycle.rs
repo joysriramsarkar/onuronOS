@@ -89,6 +89,8 @@ fn spec(app_id: &str, data_dir: &Path) -> LaunchSpec {
         gid: 1000,
         permissions: vec!["storage.read".to_string()],
         strict_permissions: false,
+        mediate_paths: false,
+        read_only_paths: Vec::new(),
         memory_limit_bytes: None,
     }
 }

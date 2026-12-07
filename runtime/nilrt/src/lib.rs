@@ -2,6 +2,8 @@
 pub mod cgroup;
 pub mod intent;
 pub mod lifecycle;
+#[cfg(target_os = "linux")]
+pub mod notify;
 pub mod permbroker;
 pub mod permissions;
 pub mod sandbox;

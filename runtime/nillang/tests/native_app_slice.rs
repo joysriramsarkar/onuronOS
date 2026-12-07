@@ -125,6 +125,8 @@ fn test_end_to_end_native_app_pipeline() {
         gid: 10042,
         permissions: vec!["network".to_string()],
         strict_permissions: true,
+        mediate_paths: false,
+        read_only_paths: Vec::new(),
         memory_limit_bytes: None,
     };
 

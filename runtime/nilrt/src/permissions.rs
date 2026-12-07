@@ -6,11 +6,14 @@
 // decision logic dependency-free means it can be unit-tested on the Windows
 // dev host, where namespaces/seccomp/mounts are unavailable.
 //
-// HONESTY NOTE: path checks are *lexical* and do not resolve symlinks or
-// account for TOCTOU races. They are a defence-in-depth policy layer, not a
-// substitute for the mount/namespace restrictions applied in the sandbox.  A
-// full syscall-mediating supervisor (e.g. seccomp SECCOMP_RET_USER_NOTIF) is
-// the TODO for adversarial enforcement; see `plan_restrictions`.
+// HONESTY NOTE: `check_path` is *lexical* and does not resolve symlinks or
+// account for TOCTOU races. It remains the pure decision unit; the sandbox's
+// seccomp user-notification supervisor (`notify.rs`) resolves the path the
+// kernel would actually reach (inside the app's root) and then calls
+// [`AppPolicy::check_mediated_path`], which also knows about the private
+// scratch mounts and the read-only runtime files every app needs to start.
+// Full race-freedom between the check and the kernel's own lookup is not
+// claimed: see ADR-0022.
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -74,6 +77,38 @@ pub fn device_permission(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// Read-only paths every sandboxed app needs, whatever its manifest says:
+/// the dynamic loader and system libraries, the locale database, its own
+/// `/proc` (a fresh instance scoped to the app's PID namespace) and the
+/// pseudo-devices that carry no user data.
+///
+/// These are *runtime* paths, not user storage. They are only consulted for
+/// reads by the seccomp supervisor; an app that wants to read user files still
+/// needs `storage.read`.
+pub const RUNTIME_READ_PREFIXES: &[&str] = &[
+    "/lib",
+    "/lib64",
+    "/usr/lib",
+    "/usr/lib64",
+    "/usr/local/lib",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.preload",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/localtime",
+    "/proc",
+];
+
+/// Pseudo-devices that are safe for any app. They expose no user data and no
+/// hardware; unlike `/dev/video*` they are not permission-bearing.
+pub const SAFE_DEVICE_PATHS: &[&str] = &[
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/random",
+    "/dev/urandom",
+];
+
 /// A per-app policy: where its private data lives and what it may do.
 #[derive(Debug, Clone)]
 pub struct AppPolicy {
@@ -82,6 +117,9 @@ pub struct AppPolicy {
     pub data_dir: PathBuf,
     /// Permissions actually granted to the app.
     pub granted: Vec<String>,
+    /// Extra read-only paths granted to this app (its installed image, the
+    /// interpreter running it). Only used by [`AppPolicy::check_mediated_path`].
+    pub read_only_paths: Vec<PathBuf>,
 }
 
 impl AppPolicy {
@@ -89,7 +127,14 @@ impl AppPolicy {
         Self {
             data_dir: data_dir.into(),
             granted,
+            read_only_paths: Vec::new(),
         }
+    }
+
+    /// Add app-specific read-only paths (installed image / interpreter).
+    pub fn with_read_only_paths(mut self, paths: Vec<PathBuf>) -> Self {
+        self.read_only_paths = paths;
+        self
     }
 
     fn require(&self, permission: &str) -> PermissionDecision {
@@ -123,6 +168,66 @@ impl AppPolicy {
     pub fn has_permission(&self, perm: &str) -> bool {
         self.granted.iter().any(|g| g == perm)
     }
+
+    /// Decide a syscall path resolved by the seccomp supervisor.
+    ///
+    /// Differences from [`AppPolicy::check_path`]:
+    ///  * the private scratch mounts (`/tmp`, `/dev/shm`) stay writable, as
+    ///    they are in `plan_restrictions` / `plan_sandbox_mounts`;
+    ///  * reads of the runtime files an app cannot start without (loader,
+    ///    libraries, locale, its own `/proc`, safe pseudo-devices) are allowed;
+    ///  * reads of this app's installed image / interpreter are allowed.
+    ///
+    /// Everything else follows the pure policy: a permission-bearing device is
+    /// gated by its permission, a write needs `storage.write`, a read needs
+    /// `storage.read`.
+    pub fn check_mediated_path(&self, path: &Path, write: bool) -> PermissionDecision {
+        if is_within(path, &self.data_dir) {
+            return PermissionDecision::Allowed;
+        }
+        if is_scratch_path(path) {
+            return PermissionDecision::Allowed;
+        }
+        if let Some(perm) = device_permission(path) {
+            return self.require(perm);
+        }
+        if is_safe_device_path(path) {
+            return PermissionDecision::Allowed;
+        }
+        if !write {
+            if is_runtime_read_path(path)
+                || self
+                    .read_only_paths
+                    .iter()
+                    .any(|allowed| is_within(path, allowed))
+            {
+                return PermissionDecision::Allowed;
+            }
+        }
+        let perm = if write {
+            "storage.write"
+        } else {
+            "storage.read"
+        };
+        self.require(perm)
+    }
+}
+
+/// The always-writable private scratch mounts. They are per-app tmpfs
+/// instances, so allowing them does not widen access to shared storage.
+pub fn is_scratch_path(path: &Path) -> bool {
+    is_within(path, Path::new("/tmp")) || is_within(path, Path::new("/dev/shm"))
+}
+
+pub fn is_safe_device_path(path: &Path) -> bool {
+    let p = path.to_string_lossy();
+    SAFE_DEVICE_PATHS.iter().any(|safe| p == *safe)
+}
+
+pub fn is_runtime_read_path(path: &Path) -> bool {
+    RUNTIME_READ_PREFIXES
+        .iter()
+        .any(|prefix| is_within(path, Path::new(prefix)))
 }
 
 /// Concrete restrictions the sandbox should apply for a policy.
@@ -376,5 +481,100 @@ mod tests {
         ));
         assert!(!matches_device_pattern("/dev/snd/*", Path::new("/dev/snd")));
         assert!(matches_device_pattern("/dev/gps", Path::new("/dev/gps")));
+    }
+
+    #[test]
+    fn mediated_policy_keeps_device_gating_ahead_of_storage() {
+        // Holding storage.read must not turn into camera access.
+        let p = policy(&["storage.read"]);
+        assert_eq!(
+            p.check_mediated_path(Path::new("/dev/video0"), false)
+                .denied_permission(),
+            Some("camera")
+        );
+        let q = policy(&["camera"]);
+        assert!(q
+            .check_mediated_path(Path::new("/dev/video0"), false)
+            .is_allowed());
+    }
+
+    #[test]
+    fn mediated_policy_allows_scratch_and_safe_devices() {
+        let p = policy(&[]);
+        assert!(p
+            .check_mediated_path(Path::new("/tmp/scratch"), true)
+            .is_allowed());
+        assert!(p
+            .check_mediated_path(Path::new("/dev/shm/x"), true)
+            .is_allowed());
+        assert!(p
+            .check_mediated_path(Path::new("/data/data/org.onuron.app/state"), true)
+            .is_allowed());
+        assert!(p
+            .check_mediated_path(Path::new("/dev/null"), true)
+            .is_allowed());
+    }
+
+    #[test]
+    fn mediated_policy_allows_runtime_reads_but_not_user_reads() {
+        let p = policy(&[]);
+        for runtime in [
+            "/lib/x86_64-linux-gnu/libc.so.6",
+            "/usr/lib/locale/locale-archive",
+            "/etc/ld.so.cache",
+            "/proc/self/status",
+        ] {
+            assert!(
+                p.check_mediated_path(Path::new(runtime), false)
+                    .is_allowed(),
+                "{runtime} should be readable without storage.read"
+            );
+        }
+        assert_eq!(
+            p.check_mediated_path(Path::new("/home/user/notes.txt"), false)
+                .denied_permission(),
+            Some("storage.read")
+        );
+        // The runtime allowlist is read-only.
+        assert_eq!(
+            p.check_mediated_path(Path::new("/usr/lib/x"), true)
+                .denied_permission(),
+            Some("storage.write")
+        );
+    }
+
+    #[test]
+    fn mediated_policy_honours_app_specific_read_only_paths() {
+        let p = policy(&[]).with_read_only_paths(vec![PathBuf::from("/data/app/org.onuron.app")]);
+        assert!(p
+            .check_mediated_path(Path::new("/data/app/org.onuron.app/bin/app"), false)
+            .is_allowed());
+        assert_eq!(
+            p.check_mediated_path(Path::new("/data/app/org.onuron.other/bin/app"), false)
+                .denied_permission(),
+            Some("storage.read")
+        );
+    }
+
+    #[test]
+    fn mediated_policy_denies_writes_outside_the_data_dir() {
+        let p = policy(&[]);
+        assert_eq!(
+            p.check_mediated_path(Path::new("/etc/shadow"), true)
+                .denied_permission(),
+            Some("storage.write")
+        );
+        let q = policy(&["storage.write"]);
+        assert!(q
+            .check_mediated_path(Path::new("/sdcard/notes.txt"), true)
+            .is_allowed());
+    }
+
+    #[test]
+    fn scratch_and_runtime_checks_do_not_match_by_prefix_accident() {
+        assert!(!is_scratch_path(Path::new("/tmpfoo/x")));
+        assert!(!is_runtime_read_path(Path::new("/liberation")));
+        assert!(!is_runtime_read_path(Path::new("/procfoo/x")));
+        assert!(is_runtime_read_path(Path::new("/proc")));
     }
 }
