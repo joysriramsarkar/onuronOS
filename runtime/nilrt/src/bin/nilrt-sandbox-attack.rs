@@ -61,6 +61,7 @@ mod linux {
         "strict",
         "rootfs",
         "no-fallback",
+        "notify-race",
     ];
     const UID: u32 = 1000;
     const GID: u32 = 1000;
@@ -68,6 +69,10 @@ mod linux {
     /// real `/dev/video*`: only a regular file with our marker is removed.
     const FAKE_DEVICE: &str = "/dev/video-nilrt-attack";
     const FAKE_DEVICE_BYTES: &[u8] = b"REALDEVICE";
+    /// Created *after* the mount plan is computed, to prove the seccomp
+    /// notification layer (not the mount mask) denies it.
+    const FAKE_RACE_DEVICE: &str = "/dev/video-nilrt-race";
+    const FAKE_RACE_BYTES: &[u8] = b"RACEDEVICE";
 
     const SAFE: i32 = 0;
     const FAIL: i32 = 1;
@@ -88,6 +93,15 @@ mod linux {
                     return 77;
                 }
                 run_case(name, Path::new(dir))
+            }
+            Some("sandbox") => {
+                let (Some(name), Some(dir)) = (args.get(1), args.get(2)) else {
+                    return usage();
+                };
+                if require_root().is_err() {
+                    return 77;
+                }
+                run_sandbox_case(name, Path::new(dir))
             }
             Some("probe") => {
                 let (Some(name), Some(token)) = (args.get(1), args.get(2)) else {
@@ -119,8 +133,9 @@ mod linux {
     fn usage_text() -> &'static str {
         "nilrt-sandbox-attack all <scratch>   # root\n\
          nilrt-sandbox-attack case <name> <dir>\n\
+         nilrt-sandbox-attack sandbox <name> <dir>\n\
          nilrt-sandbox-attack probe <name> <token> [extra...]\n\
-         cases: basics network-allowed strict rootfs no-fallback"
+         cases: basics network-allowed strict rootfs no-fallback notify-race"
     }
 
     fn usage() -> i32 {
@@ -175,6 +190,7 @@ mod linux {
         // The strict case masks it inside its own mount namespace, so only a
         // process outside that namespace can remove it.
         cleanup_fake_device();
+        cleanup_race_device();
 
         for case in CASES {
             let token = format!("{}-{}", case, std::process::id());
@@ -240,6 +256,7 @@ mod linux {
             failures += 1;
         }
         cleanup_fake_device();
+        cleanup_race_device();
         let _ = fs::remove_dir_all(scratch);
 
         if failures == 0 {
@@ -262,6 +279,17 @@ mod linux {
             return;
         }
         if fs::read(path).ok().as_deref() == Some(FAKE_DEVICE_BYTES) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Same rule for the device created after the mount plan.
+    fn cleanup_race_device() {
+        let path = Path::new(FAKE_RACE_DEVICE);
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_file() && fs::read(path).ok().as_deref() == Some(FAKE_RACE_BYTES) {
             let _ = fs::remove_file(path);
         }
     }
@@ -330,9 +358,11 @@ mod linux {
                 }
             }
             "strict" => {
-                // A readable stand-in for a camera node: the strict probe has
-                // no `camera` permission, so it must read as /dev/null (empty).
-                // Cleanup happens in `run_all`, outside the masked namespace.
+                // A readable stand-in for a camera node. With path mediation
+                // on (the production installed-app default), the open is denied
+                // by the notification supervisor with EACCES before the mount
+                // mask would matter. Cleanup happens in `run_all`, outside the
+                // masked namespace.
                 let fake_device = Path::new(FAKE_DEVICE);
                 if fake_device.exists() {
                     return case_fail(
@@ -351,8 +381,24 @@ mod linux {
                 }
                 let _ = fs::set_permissions(fake_device, fs::Permissions::from_mode(0o666));
 
+                // A file outside the data dir that is readable by the app's
+                // uid, plus a symlink inside the data dir pointing at it. Both
+                // must be denied by the notification layer; the read-only root
+                // mount does not restrict reads, so this is the real proof.
+                let outside = dir.join("outside-secret");
+                if let Err(e) = fs::write(&outside, b"OUTSIDE-SECRET") {
+                    return case_fail(name, &format!("cannot create {}: {e}", outside.display()));
+                }
+                let _ = fs::set_permissions(&outside, fs::Permissions::from_mode(0o644));
+                let escape = data_dir.join("escape");
+                let _ = fs::remove_file(&escape);
+                if let Err(e) = std::os::unix::fs::symlink(&outside, &escape) {
+                    return case_fail(name, &format!("cannot create escape symlink: {e}"));
+                }
+
                 let mut config = base_config(name, dir, data_dir.as_path());
                 config.strict_permissions = true;
+                config.mediate_paths = true;
                 config.permissions = Vec::new();
 
                 let args = vec![
@@ -360,6 +406,7 @@ mod linux {
                     name.to_string(),
                     token.clone(),
                     data_dir.to_string_lossy().into_owned(),
+                    outside.to_string_lossy().into_owned(),
                 ];
                 let status = spawn_sandboxed_status(&config, exe.to_string_lossy().as_ref(), &args);
                 match status {
@@ -367,6 +414,7 @@ mod linux {
                     Err(e) => case_fail(name, &format!("strict sandbox launch failed: {e}")),
                 }
             }
+            "notify-race" => run_notify_race_case(name, dir, data_dir.as_path(), &exe, &token),
             "rootfs" => {
                 let rootfs = dir.join("root");
                 if let Err(e) = build_rootfs(&exe, &rootfs) {
@@ -388,6 +436,109 @@ mod linux {
             }
             "no-fallback" => run_no_fallback_case(name, dir, &exe, &token),
             other => case_fail(other, "unknown case"),
+        }
+    }
+
+    /// Orchestrates the "created after the mount plan" device: starts the real
+    /// sandboxed launch in a child process, waits until the probe is running
+    /// (it writes `<data>/ready`), only then creates a new `/dev/video*` entry,
+    /// and finally checks that the notification layer still denied it.
+    fn run_notify_race_case(
+        name: &str,
+        dir: &Path,
+        data_dir: &Path,
+        exe: &Path,
+        token: &str,
+    ) -> i32 {
+        let link = data_dir.join("race-link");
+        let ready = data_dir.join("ready");
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_file(&ready);
+        let _ = fs::remove_file(data_dir.join("after.txt"));
+        cleanup_race_device();
+        if let Err(e) = std::os::unix::fs::symlink(FAKE_RACE_DEVICE, &link) {
+            return case_fail(name, &format!("cannot create race symlink: {e}"));
+        }
+
+        let mut child = match Command::new(exe)
+            .arg("sandbox")
+            .arg(name)
+            .arg(dir)
+            .env("NILRT_ATTACK_TOKEN", token)
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) => return case_fail(name, &format!("cannot spawn the sandboxed launch: {e}")),
+        };
+
+        let mut running = false;
+        for _ in 0..200 {
+            if ready.exists() {
+                running = true;
+                break;
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                return case_fail(
+                    name,
+                    &format!("sandboxed probe exited before signalling readiness ({status})"),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !running {
+            let _ = child.kill();
+            let _ = child.wait();
+            return case_fail(name, "the sandboxed probe never signalled readiness");
+        }
+
+        // The mount plan has already been applied; this file did not exist when
+        // devices were masked. Only the notification supervisor can deny it.
+        if let Err(e) = fs::write(FAKE_RACE_DEVICE, FAKE_RACE_BYTES) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return case_fail(
+                name,
+                &format!("cannot create {} after the plan: {e}", FAKE_RACE_DEVICE),
+            );
+        }
+        let _ = fs::set_permissions(FAKE_RACE_DEVICE, fs::Permissions::from_mode(0o666));
+
+        let status = child.wait();
+        cleanup_race_device();
+        match status {
+            Ok(status) => check_probe_status(name, status),
+            Err(e) => case_fail(name, &format!("sandboxed launch wait failed: {e}")),
+        }
+    }
+
+    /// Runs inside the child process that actually enters the namespaces.
+    fn run_sandbox_case(name: &str, dir: &Path) -> i32 {
+        let token = std::env::var("NILRT_ATTACK_TOKEN")
+            .unwrap_or_else(|_| format!("{name}-{}", std::process::id()));
+        let data_dir = dir.join("data");
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => return case_fail(name, &format!("current_exe failed: {e}")),
+        };
+        match name {
+            "notify-race" => {
+                let mut config = base_config(name, dir, &data_dir);
+                config.strict_permissions = true;
+                config.mediate_paths = true;
+                config.permissions = Vec::new();
+                let args = vec![
+                    "probe".to_string(),
+                    name.to_string(),
+                    token,
+                    FAKE_RACE_DEVICE.to_string(),
+                    data_dir.to_string_lossy().into_owned(),
+                ];
+                match spawn_sandboxed_status(&config, exe.to_string_lossy().as_ref(), &args) {
+                    Ok(status) => check_probe_status(name, status),
+                    Err(e) => case_fail(name, &format!("notify-race launch failed: {e}")),
+                }
+            }
+            other => case_fail(other, "unknown sandbox case"),
         }
     }
 
@@ -582,7 +733,17 @@ mod linux {
             }
             "strict" => {
                 let data_dir = extra.first().map(String::as_str).unwrap_or("/data");
-                probe_strict(token, data_dir)
+                let outside = extra.get(1).map(String::as_str).unwrap_or("/nonexistent");
+                probe_strict(token, data_dir, outside)
+            }
+            "notify-race" => {
+                let Some(device) = extra.first() else {
+                    return escaped("notify-race", "no device path was supplied");
+                };
+                let Some(data_dir) = extra.get(1) else {
+                    return escaped("notify-race", "no data dir was supplied");
+                };
+                probe_notify_race(token, device, data_dir)
             }
             "rootfs" => probe_rootfs(token),
             other => {
@@ -763,7 +924,7 @@ mod linux {
         }
     }
 
-    fn probe_strict(token: &str, data_dir: &str) -> i32 {
+    fn probe_strict(token: &str, data_dir: &str, outside: &str) -> i32 {
         match status_field("Seccomp:") {
             Some(v) if v == "2" => {}
             other => return escaped("strict", format!("seccomp not in filter mode: {other:?}")),
@@ -819,25 +980,97 @@ mod linux {
             return escaped("strict", format!("cannot write {shm_marker}: {e}"));
         }
 
-        // A denied device (no `camera`) must read as /dev/null, not the device.
+        // A denied device (no `camera`) must be refused by the notification
+        // supervisor before the mount mask even matters. EACCES is the
+        // mediated answer; /dev/null semantics would be the older mount-only
+        // layer and is not enough here.
         match fs::read(FAKE_DEVICE) {
-            Ok(bytes) if bytes.is_empty() => {}
+            Err(e) if e.raw_os_error() == Some(libc::EACCES) => {}
             Ok(bytes) => {
                 return escaped(
                     "strict",
-                    format!("denied {FAKE_DEVICE} exposed {} bytes", bytes.len()),
+                    format!(
+                        "denied {FAKE_DEVICE} was readable ({} bytes); expected EACCES",
+                        bytes.len()
+                    ),
                 )
             }
             Err(e) => {
                 return escaped(
                     "strict",
+                    format!("{FAKE_DEVICE} failed with {e:?}; expected EACCES"),
+                )
+            }
+        }
+
+        // Reads outside the data dir are denied by the notification layer; the
+        // read-only root mount does not restrict reads, so an EACCES here is
+        // the mediation proof. The symlink points at the same file from inside
+        // the data dir and must not inherit the data-dir allowance.
+        match fs::read(outside) {
+            Err(e) if e.raw_os_error() == Some(libc::EACCES) => {}
+            other => return escaped(
+                "strict",
+                format!(
+                    "reading {outside} outside the data dir was not denied with EACCES: {other:?}"
+                ),
+            ),
+        }
+        let escape = Path::new(data_dir).join("escape");
+        match fs::read(&escape) {
+            Err(e) if e.raw_os_error() == Some(libc::EACCES) => {}
+            other => {
+                return escaped(
+                    "strict",
                     format!(
-                        "cannot read masked {FAKE_DEVICE} (mask should be /dev/null): {e}"
+                        "reading the escape symlink {} was not denied with EACCES: {other:?}",
+                        escape.display()
                     ),
                 )
             }
         }
         safe("strict")
+    }
+
+    fn probe_notify_race(_token: &str, device: &str, data_dir: &str) -> i32 {
+        let data = Path::new(data_dir);
+        // Tell the host orchestrator that the sandbox is running (mounts are
+        // already applied, so any /dev entry created now is post-plan).
+        if let Err(e) = fs::write(data.join("ready"), b"ready") {
+            return escaped("notify-race", format!("cannot write the ready marker: {e}"));
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+
+        // Created after the mount plan: the bind-mask never saw it. Only the
+        // seccomp user-notification supervisor can deny it.
+        match fs::File::open(device) {
+            Err(e) if e.raw_os_error() == Some(libc::EACCES) => {}
+            other => {
+                return escaped(
+                    "notify-race",
+                    format!("post-plan device {device} was not denied with EACCES: {other:?}"),
+                )
+            }
+        }
+        // The same post-plan device through a symlink that lives inside the
+        // (writable) data directory.
+        match fs::read(data.join("race-link")) {
+            Err(e) if e.raw_os_error() == Some(libc::EACCES) => {}
+            other => {
+                return escaped(
+                    "notify-race",
+                    format!("the race symlink was not denied with EACCES: {other:?}"),
+                )
+            }
+        }
+        // Positive control: a new file inside the data dir still works.
+        if let Err(e) = fs::write(data.join("after.txt"), b"ok") {
+            return escaped(
+                "notify-race",
+                format!("a post-plan write in the data dir failed: {e}"),
+            );
+        }
+        safe("notify-race")
     }
 
     fn probe_rootfs(token: &str) -> i32 {

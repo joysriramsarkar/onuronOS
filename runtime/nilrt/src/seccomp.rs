@@ -36,6 +36,15 @@ mod linux {
     pub const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
     pub const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM
     pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+    /// Route the syscall to a `SECCOMP_IOCTL_NOTIF_RECV` listener instead of
+    /// deciding it in BPF. Requires `SECCOMP_FILTER_FLAG_NEW_LISTENER`.
+    pub const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
+
+    /// `SECCOMP_FILTER_FLAG_NEW_LISTENER` (Linux 5.0+). The `seccomp()` return
+    /// value becomes a notification fd instead of 0.
+    pub const SECCOMP_FILTER_FLAG_NEW_LISTENER: libc::c_ulong = 1 << 3;
+    /// `SECCOMP_SET_MODE_FILTER`.
+    pub const SECCOMP_SET_MODE_FILTER: libc::c_ulong = 1;
 
     // Offset of syscall number in struct seccomp_data (same on all arches)
     const SECCOMP_DATA_NR_OFFSET: u32 = 0;
@@ -96,11 +105,27 @@ mod linux {
 
     /// Build the full BPF program. Pure so the arch guard can be unit-tested.
     pub fn build_filter() -> Vec<SockFilter> {
+        build_filter_with(&[])
+    }
+
+    /// Build a filter that routes `mediated` syscalls through
+    /// `SECCOMP_RET_USER_NOTIF` and allowlists the rest. A mediated syscall is
+    /// intercepted *before* the allow chain, so it can never be reached by the
+    /// plain `ALLOW` return.
+    pub fn build_filter_with(mediated: &[u32]) -> Vec<SockFilter> {
         use nr::ALLOWED_SYSCALLS;
         let mut filter: Vec<SockFilter> = arch_guard().to_vec();
         filter.push(load_syscall_nr());
+        for &nr in mediated {
+            let pair = action_if(nr, SECCOMP_RET_USER_NOTIF);
+            filter.push(pair[0]);
+            filter.push(pair[1]);
+        }
         for &nr in ALLOWED_SYSCALLS {
-            let pair = allow_if(nr);
+            if mediated.contains(&nr) {
+                continue;
+            }
+            let pair = action_if(nr, SECCOMP_RET_ALLOW);
             filter.push(pair[0]);
             filter.push(pair[1]);
         }
@@ -108,10 +133,11 @@ mod linux {
         filter
     }
 
-    /// Build a BPF instruction: if accumulator == nr then allow, else skip.
-    const fn allow_if(nr: u32) -> [SockFilter; 2] {
+    /// Build a BPF instruction pair: if accumulator == nr then return `action`,
+    /// else skip to the next test.
+    const fn action_if(nr: u32, action: u32) -> [SockFilter; 2] {
         [
-            // JEQ k, jt=0 (next: allow), jf=1 (skip allow, continue chain)
+            // JEQ k, jt=0 (next: return), jf=1 (skip return, continue chain)
             SockFilter {
                 code: BPF_JMP | BPF_JEQ | BPF_K,
                 jt: 0,
@@ -122,7 +148,7 @@ mod linux {
                 code: BPF_RET | BPF_K,
                 jt: 0,
                 jf: 0,
-                k: SECCOMP_RET_ALLOW,
+                k: action,
             },
         ]
     }
@@ -142,7 +168,7 @@ mod linux {
     // scheduling, IPC via futex, socket I/O to the SoftBus socket, exit).
     // Extend as needed; every new syscall must be explicitly audited.
     #[cfg(target_arch = "x86_64")]
-    mod nr {
+    pub mod nr {
         pub const READ: u32 = 0;
         pub const WRITE: u32 = 1;
         pub const OPEN: u32 = 2;
@@ -201,6 +227,7 @@ mod linux {
         pub const RENAME: u32 = 82;
         pub const MKDIR: u32 = 83;
         pub const RMDIR: u32 = 84;
+        pub const CREAT: u32 = 85;
         pub const UNLINK: u32 = 87;
         pub const READLINK: u32 = 89;
         pub const ARCH_PRCTL: u32 = 158;
@@ -237,6 +264,8 @@ mod linux {
         pub const MKDIRAT: u32 = 258;
         pub const UNLINKAT: u32 = 263;
         pub const RENAMEAT: u32 = 264;
+        pub const RENAMEAT2: u32 = 316;
+        pub const OPENAT2: u32 = 437;
         pub const FSTATAT: u32 = 262;
         pub const READLINKAT: u32 = 267;
         pub const SET_ROBUST_LIST: u32 = 273;
@@ -380,11 +409,22 @@ mod linux {
             STATX,
             RSEQ,
         ];
+
+        /// Path-relevant syscalls that the strict sandbox routes through the
+        /// seccomp user-notification supervisor. Legacy (`open`, `unlink`, …)
+        /// and `*at` variants are both listed: glibc/musl pick either, so
+        /// mediating only one would leave a bypass. `openat2`/`renameat2` are
+        /// deliberately *not* in `ALLOWED_SYSCALLS`: without a listener they
+        /// must fail closed with EPERM rather than fall through allowed.
+        pub const MEDIATED_SYSCALLS: &[u32] = &[
+            OPEN, CREAT, OPENAT, OPENAT2, UNLINK, UNLINKAT, MKDIR, MKDIRAT, RMDIR, RENAME,
+            RENAMEAT, RENAMEAT2, TRUNCATE,
+        ];
     }
 
     // ── ARM64 (AArch64) syscall numbers (Standard Linux generic ABI) ──────────
     #[cfg(target_arch = "aarch64")]
-    mod nr {
+    pub mod nr {
         pub const GETCWD: u32 = 17;
         pub const EVENTFD2: u32 = 19;
         pub const EPOLL_CREATE1: u32 = 20;
@@ -397,6 +437,9 @@ mod linux {
         pub const MKDIRAT: u32 = 34;
         pub const UNLINKAT: u32 = 35;
         pub const RENAMEAT: u32 = 38;
+        pub const TRUNCATE: u32 = 45;
+        pub const RENAMEAT2: u32 = 276;
+        pub const OPENAT2: u32 = 437;
         pub const FTRUNCATE: u32 = 46;
         pub const CHDIR: u32 = 49;
         pub const FCHDIR: u32 = 50;
@@ -590,6 +633,12 @@ mod linux {
             STATX,
             RSEQ,
         ];
+
+        /// See the x86-64 list. arm64 has no legacy `open`/`unlink`/`mkdir`
+        /// syscalls; `truncate` (45) still names a path.
+        pub const MEDIATED_SYSCALLS: &[u32] = &[
+            OPENAT, OPENAT2, UNLINKAT, MKDIRAT, RENAMEAT, RENAMEAT2, TRUNCATE,
+        ];
     }
 
     pub fn apply_app_seccomp() -> Result<(), String> {
@@ -598,13 +647,7 @@ mod linux {
             use nr::*;
 
             // ── PR_SET_NO_NEW_PRIVS is mandatory before seccomp (without CAP_SYS_ADMIN) ──
-            let ret_prctl = unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
-            if ret_prctl != 0 {
-                return Err(format!(
-                    "[nilrt:seccomp] PR_SET_NO_NEW_PRIVS failed: errno={}",
-                    std::io::Error::last_os_error()
-                ));
-            }
+            ensure_no_new_privs()?;
 
             // ── Build the BPF program (arch guard + syscall allowlist) ────────
             let filter = build_filter();
@@ -645,13 +688,121 @@ mod linux {
             Err("[nilrt:seccomp] Unsupported Linux architecture (only x86_64 and aarch64 are supported)".to_string())
         }
     }
+
+    fn ensure_no_new_privs() -> Result<(), String> {
+        let ret_prctl = unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+        if ret_prctl != 0 {
+            return Err(format!(
+                "[nilrt:seccomp] PR_SET_NO_NEW_PRIVS failed: errno={}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Install the strict filter with the path-relevant syscalls routed to
+    /// `SECCOMP_RET_USER_NOTIF`, and return the notification listener fd.
+    ///
+    /// The listener is created in the *app* process; the caller is responsible
+    /// for duplicating it into the supervisor (see `notify.rs`) before `exec`.
+    /// The kernel creates it `O_CLOEXEC`, so the app itself cannot use it.
+    ///
+    /// `EINVAL` / `ENOSYS` / `EOPNOTSUPP` mean the kernel (or seccomp syscall)
+    /// does not support user notification. That is reported as
+    /// [`SeccompNotifyError::Unsupported`]; a strict launch must refuse rather
+    /// than fall back to the plain allowlist, which would silently drop
+    /// mediation.
+    pub fn apply_app_seccomp_with_notify() -> Result<std::os::fd::OwnedFd, SeccompNotifyError> {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            use nr::MEDIATED_SYSCALLS;
+            use std::os::fd::FromRawFd;
+
+            ensure_no_new_privs().map_err(SeccompNotifyError::Failed)?;
+
+            let filter = build_filter_with(MEDIATED_SYSCALLS);
+            let prog = SockFprog {
+                len: filter.len() as u16,
+                filter: filter.as_ptr(),
+            };
+
+            // prctl() cannot pass SECCOMP_FILTER_FLAG_NEW_LISTENER; the
+            // seccomp(2) syscall is required.
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_seccomp,
+                    SECCOMP_SET_MODE_FILTER,
+                    SECCOMP_FILTER_FLAG_NEW_LISTENER,
+                    &prog as *const SockFprog,
+                )
+            };
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                let unsupported = matches!(
+                    err.raw_os_error(),
+                    Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP)
+                );
+                let message = format!(
+                    "[nilrt:seccomp] seccomp(NEW_LISTENER) failed: {err}{}",
+                    if unsupported {
+                        " (kernel lacks seccomp user notification or the listener flag)"
+                    } else {
+                        ""
+                    }
+                );
+                return Err(if unsupported {
+                    SeccompNotifyError::Unsupported(message)
+                } else {
+                    SeccompNotifyError::Failed(message)
+                });
+            }
+
+            println!(
+                "[nilrt:seccomp] user-notification filter installed: {} instructions, {} mediated syscalls, default=EPERM",
+                filter.len(),
+                MEDIATED_SYSCALLS.len()
+            );
+            // The kernel returns a fresh O_CLOEXEC fd (>= 0) instead of 0.
+            Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(ret as i32) })
+        }
+
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            Err(SeccompNotifyError::Unsupported(
+                "[nilrt:seccomp] Unsupported Linux architecture; refusing an unmediated strict launch"
+                    .to_string(),
+            ))
+        }
+    }
+
+    /// Why a mediated strict launch could not install its filter.
+    #[derive(Debug)]
+    pub enum SeccompNotifyError {
+        /// The running kernel cannot provide a user-notification listener.
+        Unsupported(String),
+        /// The filter itself could not be installed.
+        Failed(String),
+    }
+
+    impl std::fmt::Display for SeccompNotifyError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                SeccompNotifyError::Unsupported(m) | SeccompNotifyError::Failed(m) => {
+                    f.write_str(m)
+                }
+            }
+        }
+    }
 }
 
 // ── Public surface ────────────────────────────────────────────────────────────
 
 /// Re-export the constants that callers may need for logging/auditing.
 #[cfg(target_os = "linux")]
-pub use linux::{SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO_EPERM, SECCOMP_RET_KILL_PROCESS};
+pub use linux::{
+    apply_app_seccomp_with_notify, nr, SeccompNotifyError, SECCOMP_RET_ALLOW,
+    SECCOMP_RET_ERRNO_EPERM, SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_USER_NOTIF,
+};
 
 /// Apply a real seccomp BPF syscall allowlist to the calling process.
 /// Must be called *after* any setup that requires privileged syscalls,
@@ -674,7 +825,7 @@ pub fn apply_app_seccomp() -> Result<(), String> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::linux::{build_filter, SECCOMP_RET_KILL_PROCESS};
+    use super::linux::{build_filter, build_filter_with, nr, SECCOMP_RET_KILL_PROCESS};
 
     #[test]
     fn filter_rejects_non_native_abi_before_the_allowlist() {
@@ -688,5 +839,37 @@ mod tests {
         assert_eq!(filter[1].jt, 1, "native ABI must skip the kill");
         assert_eq!(filter[2].k, SECCOMP_RET_KILL_PROCESS);
         assert_eq!(filter[3].k, 0, "syscall number offset");
+    }
+
+    #[test]
+    fn mediated_syscalls_are_intercepted_before_any_allow() {
+        let filter = build_filter_with(&[nr::OPENAT]);
+        // arch guard (3) + load nr (1) + mediated pair (2)
+        assert_eq!(filter[3].k, 0, "syscall number offset");
+        assert_eq!(filter[4].k, nr::OPENAT);
+        assert_eq!(filter[5].k, super::linux::SECCOMP_RET_USER_NOTIF);
+        // The mediated number must not also have a plain ALLOW return later.
+        let allow_positions: Vec<usize> = filter
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.k == super::linux::SECCOMP_RET_ALLOW)
+            .map(|(pos, _)| pos)
+            .collect();
+        let mediated_allow = allow_positions
+            .iter()
+            .any(|pos| filter[pos - 1].k == nr::OPENAT);
+        assert!(
+            !mediated_allow,
+            "a mediated syscall must not also be reachable by the allow chain"
+        );
+    }
+
+    #[test]
+    fn mediation_list_has_no_duplicates() {
+        let mut seen = std::collections::HashSet::new();
+        for nr in nr::MEDIATED_SYSCALLS {
+            assert!(seen.insert(*nr), "duplicate mediated syscall {nr}");
+        }
+        assert!(nr::MEDIATED_SYSCALLS.contains(&nr::OPENAT));
     }
 }

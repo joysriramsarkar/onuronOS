@@ -8,7 +8,9 @@ process cannot:
   * share /tmp or /dev/shm with the host,
   * write outside its allowed paths with strict permissions,
   * open a device it was not granted,
-  * reach the host network without the `network` permission.
+  * reach the host network without the `network` permission,
+  * reach a device created *after* the mount plan through a symlink (the
+    seccomp user-notification layer, ADR-0022).
 
 It also checks the positive controls (network permission, writable data dir)
 and that an unprivileged strict launch fails closed.
@@ -39,6 +41,8 @@ DEFAULT_BIN = os.path.join(REPO_ROOT, "target", "debug", "nilrt-sandbox-attack")
 HOST_RESIDUE_GLOBS = ("/dev/shm/nilrt-attack-*", "/tmp/nilrt-attack-*")
 FAKE_DEVICE = "/dev/video-nilrt-attack"
 FAKE_DEVICE_BYTES = b"REALDEVICE"
+FAKE_RACE_DEVICE = "/dev/video-nilrt-race"
+FAKE_RACE_DEVICE_BYTES = b"RACEDEVICE"
 
 
 def skip(reason: str) -> int:
@@ -62,13 +66,17 @@ def cleanup_residue() -> list[str]:
                 print(f"WARN: cannot remove {path}: {exc}")
     # Only remove the stand-in camera node created by the harness: never a real
     # /dev/video* node.
-    try:
-        if os.path.isfile(FAKE_DEVICE) and not os.path.islink(FAKE_DEVICE):
-            with open(FAKE_DEVICE, "rb") as handle:
-                if handle.read() == FAKE_DEVICE_BYTES:
-                    os.remove(FAKE_DEVICE)
-    except OSError:
-        pass
+    for device, marker in (
+        (FAKE_DEVICE, FAKE_DEVICE_BYTES),
+        (FAKE_RACE_DEVICE, FAKE_RACE_DEVICE_BYTES),
+    ):
+        try:
+            if os.path.isfile(device) and not os.path.islink(device):
+                with open(device, "rb") as handle:
+                    if handle.read() == marker:
+                        os.remove(device)
+        except OSError:
+            pass
     return found
 
 
@@ -144,8 +152,8 @@ def main() -> int:
         if "SANDBOX ATTACK TEST PASS" not in proc.stdout:
             print("FAIL: harness did not report a pass")
             return 1
-        if passed < 5:
-            print(f"FAIL: expected at least 5 attack cases, saw {passed}")
+        if passed < 6:
+            print(f"FAIL: expected at least 6 attack cases, saw {passed}")
             return 1
 
         print("PASS: sandbox escape-resistance cases all held")

@@ -41,6 +41,8 @@ fn probe_spec(data_dir: &Path) -> LaunchSpec {
         gid: 1000,
         permissions: Vec::new(),
         strict_permissions: false,
+        mediate_paths: false,
+        read_only_paths: Vec::new(),
         memory_limit_bytes: None,
     }
 }

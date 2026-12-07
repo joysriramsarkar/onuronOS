@@ -28,6 +28,9 @@
 use serde::{Deserialize, Serialize};
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
 /// Mount behaviour flags for a planned mount.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountFlags {
@@ -87,6 +90,17 @@ pub struct SandboxConfig {
     /// Optional address-space cap applied to the app before exec
     /// (`RLIMIT_AS`). The launcher itself keeps its own limit.
     pub memory_limit_bytes: Option<u64>,
+    /// Route path-relevant syscalls through a seccomp user-notification
+    /// supervisor (ADR-0022). Only meaningful together with
+    /// `strict_permissions`; default false here so direct/test callers keep the
+    /// documented mount-level behaviour and opt in explicitly. The installed
+    /// app launcher (`lifecycle::launch_installed`) enables it for strict apps.
+    #[serde(default)]
+    pub mediate_paths: bool,
+    /// Extra read-only paths granted to the app (its installed image, the
+    /// interpreter running it). Used by the notification supervisor.
+    #[serde(default)]
+    pub read_only_paths: Vec<String>,
 }
 
 impl SandboxConfig {
@@ -108,7 +122,16 @@ impl SandboxConfig {
             hide_sysfs: true,
             selinux_context: None,
             memory_limit_bytes: None,
+            mediate_paths: false,
+            read_only_paths: Vec::new(),
         }
+    }
+
+    /// True when this launch must install and service a seccomp notification
+    /// filter. A strict launch may explicitly opt out (`mediate_paths = false`)
+    /// for tests of the older mount-only layer, but that is logged.
+    pub fn wants_path_mediation(&self) -> bool {
+        self.strict_permissions && self.mediate_paths
     }
 }
 
@@ -453,6 +476,82 @@ pub fn spawn_sandboxed_child(
     Ok(SandboxedChild::new(helper, app_pid))
 }
 
+/// Parent-side state for a meditated strict launch: the supervisor end of the
+/// fd-passing socket plus an fd to the *host* procfs captured before the child
+/// replaces `/proc` in the shared mount namespace.
+#[cfg(target_os = "linux")]
+struct MediationSetup {
+    host_proc: OwnedFd,
+    supervisor_sock: OwnedFd,
+    child_sock: OwnedFd,
+}
+
+#[cfg(target_os = "linux")]
+impl MediationSetup {
+    fn new() -> std::io::Result<Self> {
+        let host_proc = {
+            let path = b"/proc\0";
+            let fd = unsafe {
+                libc::open(
+                    path.as_ptr().cast(),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(std::io::Error::new(
+                    err.kind(),
+                    format!("[nilrt:sandbox] cannot open the host /proc for path mediation: {err}"),
+                ));
+            }
+            unsafe { OwnedFd::from_raw_fd(fd) }
+        };
+        let mut fds = [0i32; 2];
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(std::io::Error::new(
+                err.kind(),
+                format!("[nilrt:sandbox] cannot create the listener channel: {err}"),
+            ));
+        }
+        Ok(Self {
+            host_proc,
+            supervisor_sock: unsafe { OwnedFd::from_raw_fd(fds[0]) },
+            child_sock: unsafe { OwnedFd::from_raw_fd(fds[1]) },
+        })
+    }
+
+    fn child_fd(&self) -> RawFd {
+        self.child_sock.as_raw_fd()
+    }
+
+    fn take_listener(&self) -> std::io::Result<OwnedFd> {
+        // The child sends the listener before exec; `Command::spawn` only
+        // returns after exec, so the datagram is already queued. Still bound the
+        // wait: a broken child must not hang the launcher.
+        let mut pfd = libc::pollfd {
+            fd: self.supervisor_sock.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 5000) };
+        if rc <= 0 {
+            return Err(std::io::Error::other(format!(
+                "[nilrt:sandbox] no user-notification listener from the app within 5s (poll={rc}); refusing an unmediated launch"
+            )));
+        }
+        crate::notify::receive_fd(self.supervisor_sock.as_raw_fd())
+    }
+}
+
 /// Spawn without waiting and call `on_spawn(app_pid)` before reaping. This
 /// mutates the calling process's namespaces, so only the dedicated
 /// `nilrt-sandbox-helper` process may call it; long-lived supervisors go
@@ -486,6 +585,40 @@ where
         }
         eprintln!("[nilrt:sandbox] PR_SET_NO_NEW_PRIVS warning: {e}");
     }
+
+    // ── 1b. Start the seccomp notification supervisor BEFORE the namespace ───
+    // A process that has unshared a PID namespace cannot create threads: the
+    // kernel gives CLONE_THREAD a pid in `pid_ns_for_children` while the thread
+    // group is still in the old namespace, so `clone(CLONE_THREAD)` returns
+    // EINVAL. The supervisor thread therefore has to exist first; it blocks
+    // until `arm()` hands it the listener after the app is spawned.
+    let mut mediation = if config.wants_path_mediation() {
+        let setup = MediationSetup::new().map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("{e}. Refusing a strict launch without path mediation."),
+            )
+        })?;
+        let supervisor = crate::notify::Supervisor::spawn_pending(setup.host_proc.try_clone()?)
+            .map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "[nilrt:sandbox] cannot start the seccomp supervisor: {e}. \
+                         Refusing an unmediated strict launch."
+                    ),
+                )
+            })?;
+        Some((setup, supervisor))
+    } else {
+        if config.strict_permissions {
+            eprintln!(
+                "[nilrt:sandbox] strict launch of {} without seccomp path mediation (opted out)",
+                config.app_id
+            );
+        }
+        None
+    };
 
     // ── 2. Enter new namespaces ───────────────────────────────────────────────
     // CLONE_NEWPID  — processes inside see themselves as PID 1
@@ -593,6 +726,8 @@ where
     // launcher itself. Doing the mounts in the child means /proc is a fresh
     // instance for the child's PID namespace, and the parent stays privileged
     // only long enough to spawn.
+    let notify_fd = mediation.as_ref().map(|(setup, _)| setup.child_fd());
+
     let mut command = Command::new(cmd);
     command
         .args(args)
@@ -616,11 +751,11 @@ where
 
     let child_config = config.clone();
     // SAFETY: `pre_exec` runs in the forked child between fork and exec. The
-    // closure only performs setup syscalls (mount, chroot, setuid, prctl) and
-    // allocates strings for error messages. The launcher is single-threaded
-    // during launch.
+    // closure only performs setup syscalls (mount, chroot, setuid, prctl,
+    // sendmsg) and allocates strings for error messages. The launcher is
+    // single-threaded during launch.
     unsafe {
-        command.pre_exec(move || run_in_sandbox(&child_config));
+        command.pre_exec(move || run_in_sandbox(&child_config, notify_fd));
     }
 
     let mut child = command.spawn().map_err(|e| {
@@ -629,8 +764,65 @@ where
             format!("[nilrt:sandbox] failed to start {}: {e}", config.app_id),
         )
     })?;
+
+    // Receive the notification listener before running any of the app's work.
+    // A strict launch that cannot get one is killed and reported: continuing
+    // would silently drop mediation.
+    if let Some((setup, supervisor)) = mediation.as_mut() {
+        let listener = match setup.take_listener() {
+            Ok(listener) => listener,
+            Err(e) => {
+                #[cfg(unix)]
+                {
+                    use nix::sys::signal::{kill, Signal};
+                    use nix::unistd::Pid;
+                    let _ = kill(Pid::from_raw(-(child.id() as i32)), Signal::SIGKILL);
+                }
+                let _ = child.wait();
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!("{e}. Refusing an unmediated strict launch."),
+                ));
+            }
+        };
+        let mut read_paths: Vec<std::path::PathBuf> = config
+            .read_only_paths
+            .iter()
+            .map(std::path::PathBuf::from)
+            .collect();
+        // The executable itself is always readable: the dynamic loader may
+        // re-open it through /proc/self/exe.
+        read_paths.push(std::path::PathBuf::from(cmd));
+        let policy =
+            crate::permissions::AppPolicy::new(config.data_dir.clone(), config.permissions.clone())
+                .with_read_only_paths(read_paths);
+        if let Err(e) = supervisor.arm(crate::notify::Start {
+            listener,
+            app_pid: child.id(),
+            policy,
+        }) {
+            #[cfg(unix)]
+            {
+                use nix::sys::signal::{kill, Signal};
+                use nix::unistd::Pid;
+                let _ = kill(Pid::from_raw(-(child.id() as i32)), Signal::SIGKILL);
+            }
+            let _ = child.wait();
+            return Err(std::io::Error::other(format!(
+                "[nilrt:sandbox] cannot arm the seccomp supervisor: {e}. Refusing an unmediated strict launch."
+            )));
+        }
+        println!(
+            "[nilrt:sandbox] seccomp user-notification supervisor armed for pid {}",
+            child.id()
+        );
+    }
+
     let cgroup_dir = attach_child_cgroup(&config.app_id, child.id());
     if let Err(e) = on_spawn(child.id()) {
+        if let Some((_, supervisor)) = mediation.as_mut() {
+            supervisor.stop();
+        }
         #[cfg(unix)]
         {
             use nix::sys::signal::{kill, Signal};
@@ -644,6 +836,11 @@ where
         return Err(e);
     }
     let status = child.wait()?;
+    // Tear the supervisor down with the app: closing the listener makes any
+    // (impossible) later mediated syscall return ENOSYS rather than allow.
+    if let Some((_, supervisor)) = mediation.as_mut() {
+        supervisor.stop();
+    }
     // The app is its own process group; kill any daemonized descendants so a
     // one-shot launch cannot leave processes behind after the leader exits.
     #[cfg(unix)]
@@ -701,6 +898,12 @@ where
         "[nilrt:sandbox] unprivileged environment: direct launch of {} (app {}, without namespace isolation)",
         cmd, config.app_id
     );
+    if config.wants_path_mediation() {
+        eprintln!(
+            "[nilrt:sandbox] WARNING: strict path mediation is NOT installed in the unprivileged \
+             dev/CI fallback; this launch is unmediated. Unset CI/NILRT_ALLOW_INSECURE_DEV to fail closed."
+        );
+    }
     let mut command = Command::new(cmd);
     command
         .args(args)
@@ -772,7 +975,7 @@ fn apply_rlimits(config: &SandboxConfig) -> std::io::Result<()> {
 /// filesystem isolation, namespace-local mounts, permission restrictions,
 /// privilege drop, and the syscall filter.
 #[cfg(target_os = "linux")]
-fn run_in_sandbox(config: &SandboxConfig) -> std::io::Result<()> {
+fn run_in_sandbox(config: &SandboxConfig, notify_fd: Option<RawFd>) -> std::io::Result<()> {
     setup_rootfs(config)?;
     let mounts = plan_sandbox_mounts(config);
     apply_mount_plan(&mounts)?;
@@ -804,8 +1007,33 @@ fn run_in_sandbox(config: &SandboxConfig) -> std::io::Result<()> {
     // setuid, chroot, …) that the setup above still needs. Dropping
     // privileges and setting the SELinux context must happen first.
     if config.strict_permissions {
-        crate::seccomp::apply_app_seccomp()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+        if config.mediate_paths {
+            let Some(notify_fd) = notify_fd else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "[nilrt:sandbox] path mediation requested but no listener channel was set up; \
+                     refusing an unmediated strict launch",
+                ));
+            };
+            let listener = crate::seccomp::apply_app_seccomp_with_notify().map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
+            })?;
+            crate::notify::send_fd(notify_fd, listener.as_raw_fd()).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "[nilrt:sandbox] cannot hand the notification listener to the supervisor: {e}; \
+                         refusing an unmediated strict launch"
+                    ),
+                )
+            })?;
+            // Drop the app's copy; the kernel created it O_CLOEXEC, and the
+            // supervisor holds the only remaining reference.
+            drop(listener);
+        } else {
+            crate::seccomp::apply_app_seccomp()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+        }
     }
     Ok(())
 }
