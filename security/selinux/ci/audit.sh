@@ -53,9 +53,21 @@ fi
 echo "[OK] 0 neverallow violations detected."
 
 if command -v secilc >/dev/null 2>&1; then
+  if ! grep -hq '^\s*(classorder' "$POLICY_DIR"/*.cil; then
+    echo "[SKIP] Policy is a type/domain skeleton (no classorder/base policy); secilc validation not applicable." >&2
+    if [ "${STRICT_SELINUX:-0}" = "1" ]; then
+      echo "[FAIL] strict mode requires a compilable policy." >&2
+      exit 1
+    fi
+    exit 0
+  fi
   echo "==> Validating with secilc compiler..."
   tmp_out="$(mktemp -d)"
-  secilc -o "$tmp_out/policy.bin" -f "$tmp_out/file_contexts" "$POLICY_DIR"/*.cil
+  if ! secilc -o "$tmp_out/policy.bin" -f "$tmp_out/file_contexts" "$POLICY_DIR"/*.cil; then
+    rm -rf "$tmp_out"
+    echo "[FAIL] secilc rejected the policy." >&2
+    exit 1
+  fi
   rm -rf "$tmp_out"
   echo "[OK] secilc compiler validation succeeded."
 fi

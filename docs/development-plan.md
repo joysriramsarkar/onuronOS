@@ -220,8 +220,16 @@ TPM path marked PLANNED until a device exists. ADR required. Effort: L.
 **Why:** `nilinit` refuses to boot with SELinux and no policy (correct), so the
 image currently needs `onuron.selinux=off`. A compiled policy is missing.
 
+**Current state (2026-12-08):** `security/selinux/policy/*.cil` is a *type/domain
+skeleton* — it defines four classes and a few domains but no users/roles/sids,
+no `classorder`, and almost no allow rules. `secilc` therefore rejects it, and
+`security/selinux/build.sh` now says `[FAIL]`/`[SKIP]` instead of the old false
+"syntax verified". `build/test_selinux_build.py` guards that honesty.
+
 Tasks:
 
+- [ ] P1-2.0 Supply a base policy (users, roles, sids, classorder) or start from
+      the reference policy; then add the allow rules the boot actually needs.
 - [ ] P1-2.1 Build the policy with `secilc` from `security/selinux` (Debian
       module resolution must be solved or vendored), label the rootfs, and boot
       enforcing in QEMU.
