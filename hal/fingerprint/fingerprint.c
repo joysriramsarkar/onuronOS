@@ -36,8 +36,8 @@ nil_fp_device_t NIL_HAL_MODULE_INFO = {
     .common = {
         .api_version = NIL_HAL_API_VERSION,
         .type = NIL_HAL_FINGERPRINT,
-        .name = "NilOS Generic FP HAL",
-        .author = "NilOS Core Team",
+        .name = "Onuron OS Generic FP HAL",
+        .author = "Onuron OS Core Team",
         .init = fp_init,
         .deinit = fp_deinit,
     },

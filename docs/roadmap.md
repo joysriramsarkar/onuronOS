@@ -97,5 +97,5 @@ Phase 6: "Production Hardening"
 
 ## 4. Governance & Open-Source Principles
 
-- **Copyleft Guarantee**: Onuron OS is licensed under **GNU GPLv3**. All derivatives and vendor modifications must remain open source.
+- **Copyleft Guarantee**: Onuron OS is licensed under the **GNU Affero General Public License v3.0 (AGPLv3)**. All derivatives and vendor modifications must remain open source, including when the software is offered to users over a network.
 - **Community First**: Decisions are conducted via public RFCs (Request For Comments) with open technical discussion.

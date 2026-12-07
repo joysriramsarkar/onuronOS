@@ -48,9 +48,9 @@ used by the checked-in scripts.
 | Artifact / step | Script | What it actually does |
 |---|---|---|
 | Workspace build | `build/build.py` (default arg `aarch64-generic`) | Runs `cargo build --release --workspace`, creates a rootfs skeleton under `out/<target>/`, writes a 1 MiB `system_a.img` and a text `vbmeta_a.img`. It does **not** cross-compile to aarch64 and does not boot anything. |
-| Full image build | `build/build.sh` (default `x86_64-generic`) | Builds the workspace and installs binaries into `out/<device>/usr/bin`; calls `build/mkimage-x86.sh` (GPT A/B + userdata disk `nilos-disk.raw`); signs `vbmeta_a.img` via `build/mkvbmeta.sh`. |
-| Kernel | `build/mkinitramfs.py` | Downloads **Alpine v3.19 x86_64 `vmlinuz-lts`** from `dl-cdn.alpinelinux.org` into `out/x86_64-generic/vmlinuz-lts`. x86_64 only. |
-| Initramfs | `build/mkinitramfs.py` | Packages `out/x86_64-generic/rootfs` into `out/x86_64-generic/nilos-initramfs.cpio.gz` (SVR4 cpio, gzip). Requires a built `nilinit`. The binary list already includes `powerd` and `thermald`.
+| Full image build (legacy) | `build/build.sh` (default `x86_64-generic`) | Manual experiment only; **not** used by CI. Builds the workspace and installs binaries into `out/<device>/usr/bin`, calls `build/mkimage-x86.sh` (GPT A/B + userdata disk `nilos-disk.raw`), and signs `vbmeta_a.img` via `build/mkvbmeta.sh`. The canonical, tested image is the initramfs below. |
+| Kernel | `build/mkinitramfs.py` | Downloads the pinned Alpine kernel (`vmlinuz-virt`) into `out/<target>/` and verifies its SHA-256 from `targets/*/target.toml`. Both `qemu-x86_64` and `qemu-aarch64` targets are pinned; a mismatch is refused. |
+| Initramfs | `build/mkinitramfs.py` | Rebuilds `out/<target>/rootfs` from a clean tree (stale binaries are removed) and packages it into `nilos-initramfs.cpio.gz` (SVR4 cpio, gzip). `SHIPPED_BINS` is the single source of truth; `build/test_mkinitramfs.py` fails if a supervised service binary is missing. |
 | Data disk | `build/mkdisk.py` | Creates a 256 MB sparse ext2 image `out/x86_64-generic/nilos.img` (mounted at `/dev/vda` → `/data` on first boot).
 
 ### 2.2 QEMU invocations present in the repo
@@ -90,6 +90,11 @@ It targets **x86_64 musl** and executes automated headless QEMU boot verificatio
 
 > Status: The automated x86_64 QEMU boot smoke test and persistent-data harness are **VALIDATED IN CI**.
 > Physical mobile hardware (PinePhone / A64) remains unexecuted (**NOT RUN**).
+>
+> Reference-device naming is inconsistent: ADR-0007 selects the OnePlus 6T
+> (`fajita`), while this matrix and `docs/hardware-support.md` mention the
+> PinePhone A64. Neither has run this OS. Pick one in a new ADR before claiming
+> a reference device; the matrix below is the PinePhone candidate.
 
 ---
 

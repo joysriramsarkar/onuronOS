@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build/qemu-run.sh — Test NilOS in QEMU with 120Hz display & virtio GPU
+# build/qemu-run.sh — Test Onuron OS in QEMU with 120Hz display & virtio GPU
 set -euo pipefail
 TOP="$(cd "$(dirname "$0")/.." && pwd)"
 IMG="$TOP/out/x86_64-generic/nilos-disk.raw"

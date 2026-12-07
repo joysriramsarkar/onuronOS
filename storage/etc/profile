@@ -1,5 +1,5 @@
 ﻿#!/bin/bash
-# NilOS System Shell
+# Onuron OS System Shell
 # GNU bash, version 5.2.15(1)-release
 
 export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"

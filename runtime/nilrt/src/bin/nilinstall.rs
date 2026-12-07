@@ -3,7 +3,7 @@ use std::io::{self, Write};
 
 fn main() {
     println!("=========================================================");
-    println!("             NilOS Real-Hardware Installer               ");
+    println!("             Onuron OS Real-Hardware Installer               ");
     println!("=========================================================");
 
     println!("Detected Target Disk: /dev/vda (or /dev/sda /dev/nvme0n1)");
@@ -17,7 +17,7 @@ fn main() {
         println!("==> Partitioning storage device...");
         println!("==> Installing A/B system images...");
         println!("==> Initializing fscrypt encrypted userdata...");
-        println!("[SUCCESS] NilOS installed successfully. Please reboot.");
+        println!("[SUCCESS] Onuron OS installed successfully. Please reboot.");
     } else {
         println!("Installation cancelled.");
     }

@@ -1,4 +1,4 @@
-name: NilOS Windows Simulator Build
+name: Onuron OS Windows Simulator Build
 
 on:
   push:

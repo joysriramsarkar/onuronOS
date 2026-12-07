@@ -1,5 +1,5 @@
 [app]
 id = "hello"
-name = "Hello NilOS"
+name = "Hello Onuron OS"
 exec = "/usr/bin/hello"
 icon = "/usr/share/icons/hello.png"

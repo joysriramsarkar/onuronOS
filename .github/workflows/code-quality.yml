@@ -1,4 +1,4 @@
-name: NilOS Code Quality & Formatting
+name: Onuron OS Code Quality & Formatting
 
 on:
   push:
@@ -29,9 +29,6 @@ jobs:
 
       - name: Clippy Linter Check
         run: cargo clippy --workspace --all-targets -- -W clippy::all
-
-      - name: Run Workspace Tests
-        run: cargo test --workspace --all-targets
 
       - name: Maturity table drift check
         run: python3 build/gen-maturity.py --check

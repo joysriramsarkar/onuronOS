@@ -24,7 +24,7 @@ extern "system" {
     fn SetProcessDPIAware() -> i32;
     fn GetClientRect(hWnd: isize, lpRect: *mut [i32; 4]) -> i32;
 }
-// - VLC Media Player (org.videolan.vlc): Full Official VideoLAN Media Engine for NilOS
+// - VLC Media Player (org.videolan.vlc): Full Official VideoLAN Media Engine for Onuron OS
 // - NilZar Browser: Full Declarative Web Browser with History & Bookmarks Drawers, Real Web Fetcher & Portals
 // - Indian Standard Time (IST UTC+5:30)
 // - Full Bengali Dari '।' (\u{0964}) and Double Dari '॥' (\u{0965})
@@ -386,7 +386,7 @@ fn blend_pixel(bg: u32, fg: u32, alpha: u8) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-// ─── NilOS Virtual Filesystem & Path Normalizer ─────────────────────────────────
+// ─── Onuron OS Virtual Filesystem & Path Normalizer ─────────────────────────────────
 fn ensure_nilos_storage() -> (PathBuf, PathBuf) {
     let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let exe_dir = std::env::current_exe()
@@ -440,12 +440,12 @@ fn ensure_nilos_storage() -> (PathBuf, PathBuf) {
     let _ = fs::create_dir_all(&var_log_dir);
     let _ = fs::create_dir_all(&tmp_dir);
 
-    // Populate essential NilOS files if missing
+    // Populate essential Onuron OS files if missing
     let os_rel = etc_dir.join("os-release");
     if !os_rel.exists() {
         let _ = fs::write(
             &os_rel,
-            "NAME=\"NilOS\"\nVERSION=\"1.7.0 (VLC & NilZar Edition)\"\nID=nilos\nID_LIKE=debian\nPRETTY_NAME=\"NilOS 1.7.0 (GNU/Linux nilkernel 6.6.21-nil-aarch64)\"\nHOME_URL=\"https://nilos.dev\"\n",
+            "NAME=\"Onuron OS\"\nVERSION=\"1.7.0 (VLC & NilZar Edition)\"\nID=nilos\nID_LIKE=debian\nPRETTY_NAME=\"Onuron OS 1.7.0 (GNU/Linux nilkernel 6.6.21-nil-aarch64)\"\nHOME_URL=\"https://nilos.dev\"\n",
         );
     }
 
@@ -461,7 +461,7 @@ fn ensure_nilos_storage() -> (PathBuf, PathBuf) {
     if !passwd_file.exists() {
         let _ = fs::write(
             &passwd_file,
-            "root:x:0:0:root:/root:/bin/bash\njoy:x:1000:1000:জয় সরকার:/home/joy:/bin/bash\nnil:x:999:999:NilOS System Daemon:/var/nil:/sbin/nologin\n",
+            "root:x:0:0:root:/root:/bin/bash\njoy:x:1000:1000:জয় সরকার:/home/joy:/bin/bash\nnil:x:999:999:Onuron OS System Daemon:/var/nil:/sbin/nologin\n",
         );
     }
 
@@ -4131,7 +4131,7 @@ impl SimState {
 
         if cmd == "python" || cmd == "py" || cmd == "python3" {
             self.python_mode = true;
-            self.push_term_line("Python 3.14 Interactive REPL (NilOS)".into(), COLOR_AMBER);
+            self.push_term_line("Python 3.14 Interactive REPL (Onuron OS)".into(), COLOR_AMBER);
             self.push_term_line(
                 "যেকোনো কোড টাইপ করুন, বের হতে 'exit()' লিখুন।".into(),
                 COLOR_TEXT_MED,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# build/build.py — Cross-Platform Builder for OnuronOS / NilOS
+# build/build.py — Cross-Platform Builder for OnuronOS / Onuron OS
 import os
 import sys
 import shutil

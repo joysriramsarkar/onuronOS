@@ -1,4 +1,4 @@
-# android/agent/nilagent.rc — Android init script for NilOS bridge agent
+# android/agent/nilagent.rc — Android init script for Onuron OS bridge agent
 service nilagent /system/bin/nilagent
     class main
     user root

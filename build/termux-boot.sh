@@ -1,10 +1,10 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# build/termux-boot.sh — Run NilOS in Termux (Android, no root required)
+# build/termux-boot.sh — Run Onuron OS in Termux (Android, no root required)
 #
 # Modes:
-#   bash termux-boot.sh --gui     — Run NilOS Graphical Touch Shell in Termux-X11 (Recommended, Fast!)
-#   bash termux-boot.sh --native  — Run NilOS Console Shell in Termux terminal
-#   bash termux-boot.sh           — Boot Full NilOS in QEMU x86_64 emulator
+#   bash termux-boot.sh --gui     — Run Onuron OS Graphical Touch Shell in Termux-X11 (Recommended, Fast!)
+#   bash termux-boot.sh --native  — Run Onuron OS Console Shell in Termux terminal
+#   bash termux-boot.sh           — Boot Full Onuron OS in QEMU x86_64 emulator
 
 set -euo pipefail
 
@@ -22,7 +22,7 @@ elif [[ "${1:-}" == "--native" ]]; then
 fi
 
 echo "========================================================="
-echo "   NilOS on Android via Termux"
+echo "   Onuron OS on Android via Termux"
 echo "========================================================="
 
 # ─── 1. Graphical Mode: Run nilgui under Termux-X11 ──────────────────────────
@@ -57,7 +57,7 @@ if [[ "$MODE" == "gui" ]]; then
         pkg install -y proot
     fi
 
-    echo "[OK] Ready! Launching NilOS Graphical Compositor..."
+    echo "[OK] Ready! Launching Onuron OS Graphical Compositor..."
     echo "     Make sure the Termux-X11 app is opened on your screen."
     echo ""
     export DISPLAY="${DISPLAY:-:0}"
@@ -89,8 +89,8 @@ if [[ "$MODE" == "native" ]]; then
     exec proot -b "$NILOS_DATA:/data" "$SHELL_BIN"
 fi
 
-# ─── 3. QEMU Mode: Full x86_64 NilOS Emulation ──────────────────────────────
-echo "[*] Mode: Full NilOS x86_64 Virtual Machine in QEMU"
+# ─── 3. QEMU Mode: Full x86_64 Onuron OS Emulation ──────────────────────────────
+echo "[*] Mode: Full Onuron OS x86_64 Virtual Machine in QEMU"
 if ! command -v qemu-system-x86_64 &>/dev/null; then
     echo "[!] Installing qemu-system-x86-64..."
     pkg install -y qemu-system-x86-64

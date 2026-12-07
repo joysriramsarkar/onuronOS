@@ -1,4 +1,4 @@
-// ───NilOS WebView2 (Evergreen Chromium) Embedded Browser & Per-App Sandboxed Runtime
+// ───Onuron OS WebView2 (Evergreen Chromium) Embedded Browser & Per-App Sandboxed Runtime
 // Uses Microsoft WebView2 COM API with isolated User Data Folders per package
 #![allow(dead_code, unused_variables, unused_imports)]
 

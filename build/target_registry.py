@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-build/target_registry.py — Canonical Target Registry for OnuronOS / NilOS
+build/target_registry.py — Canonical Target Registry for OnuronOS / Onuron OS
 
 Loads target definitions from targets/<target>/target.toml adhering to ADR-0002.
 Translates legacy target aliases with deprecation warnings and enforces

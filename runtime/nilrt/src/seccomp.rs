@@ -3,7 +3,7 @@
 // Architecture: x86-64 (syscall number constants match amd64; arm64 constants
 // differ and would need a separate allowlist — gated via cfg).
 //
-// Filter strategy: allowlist of syscalls needed by typical NilOS UI apps.
+// Filter strategy: allowlist of syscalls needed by typical Onuron OS UI apps.
 // Unknown syscalls → SECCOMP_RET_ERRNO(EPERM) (app gets an error, not killed)
 // so that currently unknown-needed syscalls surface as EPERM rather than
 // crashing the process. Change to SECCOMP_RET_KILL_PROCESS for strict mode.

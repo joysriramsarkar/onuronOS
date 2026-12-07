@@ -304,7 +304,7 @@ device safely.
   a signed update image is verified (streamed SHA-256 + size + Ed25519 over the
   canonical manifest + trusted/revoked publisher) before anything is written,
   then applied to the inactive A/B slot with a durable journal + atomic pointer
-  flip, and recoverable after an interrupted apply. 7 tests cover valid apply,
+  flip, and recoverable after an interrupted apply. Tests cover valid apply,
   tampered payload, untrusted publisher, a running-image-hash replay guard,
   crash recovery, and reversible rollback. **Not implemented:** a hardware-rooted
   measured boot / TPM attestation of the kernel or initramfs. The "running image
@@ -572,7 +572,7 @@ device safely.
   is trusted (and not revoked); the previous slot is never touched until the new
   image is fully staged and fsynced, and the active slot is flipped with an
   atomic rename. `recover_pending` repairs an interrupted apply, and `rollback`
-  restores the prior slot and is itself reversible. 7 tests cover valid apply,
+  restores the prior slot and is itself reversible. Tests cover valid apply,
   tamper, untrusted publisher, replay guard, crash recovery, and rollback.
   `services/nilupd/src/fetch.rs` additionally implements retrieval inside
   `nilupd` (`nilupd fetch`): HTTPS with TLS validation, bounded downloads,

@@ -1,4 +1,4 @@
-# build/qemu-boot.ps1 — NilOS QEMU Boot Launcher (Phase 1+2)
+# build/qemu-boot.ps1 — Onuron OS QEMU Boot Launcher (Phase 1+2)
 param (
     [switch]$Headless,
     [switch]$NoRebuild,
@@ -25,7 +25,7 @@ if (-not (Test-Path $DISK) -and (Test-Path (Join-Path $OUT "nilos.img"))) {
 }
 
 Write-Host "=========================================================" -ForegroundColor Cyan
-Write-Host "          NilOS QEMU Bootloader (Phase 1+2)              " -ForegroundColor Cyan
+Write-Host "          Onuron OS QEMU Bootloader (Phase 1+2)              " -ForegroundColor Cyan
 Write-Host "=========================================================" -ForegroundColor Cyan
 
 # 1. Check QEMU
@@ -42,7 +42,7 @@ Write-Host "[OK] Using QEMU: $qemu" -ForegroundColor Green
 
 # 2. Create data partition image if missing
 if (-not $NoDisk) {
-    Write-Host "==> Preparing NilOS data partition image..." -ForegroundColor Yellow
+    Write-Host "==> Preparing Onuron OS data partition image..." -ForegroundColor Yellow
     python (Join-Path $TOP "build\mkdisk.py")
     if (-not (Test-Path $DISK)) {
         Write-Host "[WARN] nilos.img not found — booting without persistent disk." -ForegroundColor Yellow
@@ -54,7 +54,7 @@ if (-not $NoDisk) {
 
 # 3. Build initramfs & download kernel if needed
 if (-not $NoRebuild) {
-    Write-Host "==> Generating NilOS initramfs image..." -ForegroundColor Yellow
+    Write-Host "==> Generating Onuron OS initramfs image..." -ForegroundColor Yellow
     python (Join-Path $TOP "build\mkinitramfs.py")
 }
 
@@ -67,7 +67,7 @@ if (-not (Test-Path $INITRD)) {
     exit 1
 }
 
-Write-Host "==> Starting NilOS in QEMU..." -ForegroundColor Yellow
+Write-Host "==> Starting Onuron OS in QEMU..." -ForegroundColor Yellow
 Write-Host "    Kernel:    $KERNEL" -ForegroundColor DarkGray
 Write-Host "    Initramfs: $INITRD" -ForegroundColor DarkGray
 if (-not $NoDisk) {
@@ -122,7 +122,7 @@ if (-not $Headless) {
 
 # App-as-init (-Init): the app becomes PID 1 with stdin/stdout = /dev/console,
 # which maps to the LAST console= — the QEMU VGA window in graphical mode, or
-# this terminal in headless mode (see $ConsoleOrder above). Also, NilOS's
+# this terminal in headless mode (see $ConsoleOrder above). Also, Onuron OS's
 # OOBE/lockscreen UI does not exist when a custom app is PID 1.
 if ($Init -ne "/init") {
     Write-Host ""
@@ -142,7 +142,7 @@ if ($Init -ne "/init") {
 } else {
     Write-Host ""
     Write-Host "=========================================================" -ForegroundColor Cyan
-    Write-Host "  NilOS UI Controls (once booted):" -ForegroundColor White
+    Write-Host "  Onuron OS UI Controls (once booted):" -ForegroundColor White
     Write-Host "    Interact IN THE QEMU window (click it first)" -ForegroundColor Yellow
     Write-Host "    OOBE Wizard:  Follow on-screen prompts" -ForegroundColor Gray
     Write-Host "    Lockscreen:   Enter your PIN" -ForegroundColor Gray

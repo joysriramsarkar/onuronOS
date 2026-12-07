@@ -1,4 +1,4 @@
-﻿# NilOS Network Configuration
+﻿# Onuron OS Network Configuration
 [WiFi]
 SSID=NilNet_5G
 Security=WPA3

@@ -21,7 +21,7 @@ To maintain radical engineering honesty and credibility, Onuron OS uses a 5-tier
 <!-- BEGIN GENERATED: maturity -->
 | Subsystem / Feature | Maturity | Details & Reality |
 |---|---|---|
-| **Linux Kernel Boot (x86_64)** | 🔵 Functional prototype | Linux LTS 6.6 x86_64, bootable under QEMU with initramfs; boot completes in ~200ms with 7 core services active |
+| **Linux Kernel Boot (x86_64)** | 🔵 Functional prototype | Linux LTS 6.6 x86_64, bootable under QEMU with initramfs; boot completes in ~600ms with 18 services active (7 core readiness sockets verified) |
 | **System Init (nilinit)** | 🔵 Functional prototype | PID 1 init, mounts /proc /sys /dev /run, cgroups v2, SELinux, supervision, socket activation, recovery path |
 | **Storage Hierarchy** | 🔵 Functional prototype | /data ext4 persistent disk on virtio-blk + tmpfs fallback; mobile layout (/system, /vendor, /data/app, /data/system, /data/config) |
 | **QEMU Boot Automation** | 🔵 Functional prototype | Headless QEMU boot smoke test, persistent data disk, two-phase reboot persistence test |
@@ -105,7 +105,7 @@ Onuron OS adheres to a sequential 6-phase engineering trajectory:
 │  Phase 3: Real Hardware & Core Subsystems                   │
 │  DRM/KMS Framebuffer · evdev Input Daemon (inputd) ·        │
 │  Power Daemon (powerd) · Network Daemon (netd) ·            │
-│  Ed25519 Signed nilpkg · ARM64 QEMU & PinePhone Target      │
+│  Ed25519 Signed nilpkg · ARM64 QEMU · hardware bring-up (planned) │
 └──────────────────────────────┬──────────────────────────────┘
                                ▼
 ┌─────────────────────────────────────────────────────────────┐
@@ -138,8 +138,9 @@ Modular architectural specifications are located in [`docs/`](docs/):
 - **[DRM/KMS Compositor](docs/drm-kms-compositor.md)** — DRM/KMS framebuffer architecture, page-flipping, and Wayland IPC.
 - **[Security](docs/security.md)** — SELinux policy, namespace sandboxing, Ed25519 package verification, and zero-telemetry charter.
 - **[UI System](docs/ui-system.md)** — NilUI declarative framework, `nilui-gpu` renderer, and `nilshell` compositor.
-- **[Hardware Support](docs/hardware-support.md)** — Linux LTS baseline, ARM64 target strategy, PinePhone, and driver model.
+- **[Hardware Support](docs/hardware-support.md)** — Linux LTS baseline, ARM64 strategy, and reference-device status (none validated).
 - **[Android Compatibility](docs/android-compatibility.md)** — Headless container approach, binder-shim translation, and lifecycle management.
+- **[Packaging & What Ships](docs/packaging.md)** — shipped binaries, supervised services, unshipped prototypes, and removed fake build paths.
 - **[Roadmap & Milestones](docs/roadmap.md)** — 6-phase engineering milestones, team deliverables, and governance.
 
 ---

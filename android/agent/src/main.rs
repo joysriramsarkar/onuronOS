@@ -1,7 +1,7 @@
 // android/agent/src/main.rs — NilAgent: Android container IPC bridge
 //
 // Runs inside the LXC/Waydroid Android container and provides a Unix socket
-// at /dev/socket/nilagent that the host NilOS can connect to.
+// at /dev/socket/nilagent that the host Onuron OS can connect to.
 //
 // Protocol (newline-delimited JSON):
 //   Host → Container:
@@ -300,7 +300,7 @@ async fn handle_connection(stream: tokio::net::UnixStream) {
 
 #[tokio::main]
 async fn main() {
-    println!("[nilagent] NilOS Android Container Agent starting...");
+    println!("[nilagent] Onuron OS Android Container Agent starting...");
 
     #[cfg(unix)]
     {

@@ -4,8 +4,8 @@
 
 ## বর্তমান অবস্থা
 - nilinit PID1 (mount/cgroup/SELinux/services.toml/supervision/recovery) + 30 সার্ভিস (policy-lib + `ONUR` IPC) + QEMU headless smoke (`boot completed` + healthy) + ext4 persistence (2-boot) — সব unit-tested, QEMU-স্তরে বিশ্বাসযোগ্য।
-- HAL পাতলা (C-ABI) + `runtime/nilhal` + FakeHAL; shell dual (Rust OOBE/PIN + legacy C); `nilui-gpu` DRM dumb-buffer।
-- ফাঁক: sandbox-এ ptrace-এর জন্য user-ns/SELinux ও devices cgroup; fscrypt-এর TEE/legacy-dir migration ও suspend-time eviction; ref-board NOT VALIDATED; measured boot/TPM নেই; nilupd-এর remote multi-file fetch ও publisher packaging CLI; 24h soak; Android-compat placeholder।
+- HAL পাতলা (C-ABI reference shims) + `runtime/nilhal` + FakeHAL; shell Rust (`nilshell`, OOBE/PIN/লকস্ক্রিন সহ); `nilui-gpu` DRM dumb-buffer।
+- ফাঁক: sandbox-এ ptrace-এর জন্য user-ns/SELinux ও devices cgroup; fscrypt-এর TEE/legacy-dir migration ও suspend-time eviction; ref-board NOT VALIDATED (ADR-0007 OnePlus 6T বনাম docs-এ PinePhone — মেটাতে হবে); measured boot/TPM নেই; nilupd-এর remote multi-file fetch ও publisher packaging CLI; 24h soak; Android-compat placeholder।
 
 ## পরের 6 (docs/improvement-plan ক্রমে)
 1. `linux-qemu.yml` clean-runner-এ সবুজ (musl + `cargo test` + `qemu-smoke.py`) + failing-test gate।
