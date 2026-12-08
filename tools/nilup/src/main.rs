@@ -8,8 +8,9 @@ use std::process::ExitCode;
 
 use nilpkg::{generate_keypair, hex};
 use nilupd::{
-    sign_payload, sign_update, verify_image, PayloadFile, PayloadManifest, UpdateManifest,
-    PAYLOAD_FORMAT, PAYLOAD_FORMAT_VERSION,
+    capture_source_xattrs, sign_payload, sign_update, validate_payload, verify_image,
+    PayloadDirectory, PayloadFile, PayloadManifest, UpdateManifest, PAYLOAD_FORMAT,
+    PAYLOAD_FORMAT_VERSION,
 };
 use sha2::{Digest, Sha256};
 
@@ -32,6 +33,8 @@ fn print_help() {
     println!("             [--name <name>] [--version <ver>] [--target-slot <A|B>]");
     println!("             [--current-hash <sha256>] [--device <id>] [--rollback-index <n>]");
     println!("        Pack a directory into a signed multi-file payload (payload.json + files/).");
+    println!("        Format v3 records every directory's mode/owner and user.* xattrs, plus");
+    println!("        security.capability / system.posix_acl_* when the packer can read them.");
     println!("  nilup info <update_dir_or_json>");
     println!("        Display parsed update manifest information.");
     println!("=========================================================");
@@ -317,8 +320,10 @@ fn cmd_payload_pack(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("Could not create {}: {e}", files_root.display()))?;
 
     let mut entries = Vec::new();
-    collect_payload_files(&source_dir, &source_dir, &mut entries)?;
+    let mut directories = Vec::new();
+    collect_payload_entries(&source_dir, &source_dir, &mut entries, &mut directories)?;
     entries.sort_by(|a, b| a.0.cmp(&b.0));
+    directories.sort_by(|a, b| a.path.cmp(&b.path));
 
     let mut files = Vec::with_capacity(entries.len());
     for (rel, src, mode) in &entries {
@@ -340,6 +345,7 @@ fn cmd_payload_pack(args: &[String]) -> Result<(), String> {
             mode: *mode,
             uid: file_owner(src).0,
             gid: file_owner(src).1,
+            xattrs: capture_source_xattrs(src)?,
         });
     }
 
@@ -353,9 +359,14 @@ fn cmd_payload_pack(args: &[String]) -> Result<(), String> {
         target_device,
         rollback_index,
         files,
+        directories,
         signature_hex: None,
         public_key_hex: None,
     };
+    // Refuse to sign a payload that could not be applied: an inconsistent
+    // xattr, a missing directory entry or an unsafe mode would be rejected on
+    // the device, and a signed-but-invalid release is worse than a pack error.
+    validate_payload(&manifest)?;
     sign_payload(&mut manifest, &signing_key);
 
     let manifest_path = out_dir.join("payload.json");
@@ -369,8 +380,9 @@ fn cmd_payload_pack(args: &[String]) -> Result<(), String> {
     })?;
 
     println!(
-        "[nilup] Packaged {} file(s) into {}",
+        "[nilup] Packaged {} file(s) and {} directories into {}",
         manifest.files.len(),
+        manifest.directories.len(),
         out_dir.display()
     );
     if let Some(sig) = &manifest.signature_hex {
@@ -382,10 +394,11 @@ fn cmd_payload_pack(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_payload_files(
+fn collect_payload_entries(
     root: &Path,
     dir: &Path,
-    out: &mut Vec<(String, PathBuf, u32)>,
+    files: &mut Vec<(String, PathBuf, u32)>,
+    directories: &mut Vec<PayloadDirectory>,
 ) -> Result<(), String> {
     let mut entries: Vec<_> = fs::read_dir(dir)
         .map_err(|e| format!("Could not read {}: {e}", dir.display()))?
@@ -402,16 +415,24 @@ fn collect_payload_files(
                 path.display()
             ));
         }
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|e| format!("Path {} is outside {}: {e}", path.display(), root.display()))?
+            .to_string_lossy()
+            .replace('\\', "/");
         if meta.is_dir() {
-            collect_payload_files(root, &path, out)?;
+            let (uid, gid) = file_owner(&path);
+            directories.push(PayloadDirectory {
+                path: rel,
+                mode: file_mode(&meta),
+                uid,
+                gid,
+                xattrs: capture_source_xattrs(&path)?,
+            });
+            collect_payload_entries(root, &path, files, directories)?;
         } else if meta.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .map_err(|e| format!("Path {} is outside {}: {e}", path.display(), root.display()))?
-                .to_string_lossy()
-                .replace('\\', "/");
             let mode = file_mode(&meta);
-            out.push((rel, path, mode));
+            files.push((rel, path, mode));
         } else {
             return Err(format!(
                 "Payload source contains a non-regular file: {}",
@@ -429,8 +450,14 @@ fn file_mode(meta: &fs::Metadata) -> u32 {
 }
 
 #[cfg(not(unix))]
-fn file_mode(_meta: &fs::Metadata) -> u32 {
-    0o644
+fn file_mode(meta: &fs::Metadata) -> u32 {
+    if meta.is_dir() {
+        // v3 validation requires owner read+search on every directory; the
+        // Windows packer has no real modes, so report the conventional ones.
+        0o755
+    } else {
+        0o644
+    }
 }
 
 #[cfg(unix)]
@@ -673,6 +700,26 @@ mod tests {
         let manifest = nilupd::verify_payload(&out_dir, &key_dir).unwrap();
         assert_eq!(manifest.files.len(), 2);
         assert_eq!(manifest.format_version, PAYLOAD_FORMAT_VERSION);
+        assert_eq!(manifest.format_version, 3);
+        // v3 must declare every directory, with its mode, so the device can
+        // create it and the digest covers it.
+        for path in ["etc", "usr/bin"] {
+            let dir = manifest
+                .directories
+                .iter()
+                .find(|d| d.path == path)
+                .unwrap_or_else(|| panic!("missing directory entry {path}"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let expected = fs::metadata(source.join(path))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(dir.mode, expected, "directory mode of {path}");
+            }
+        }
         let tool = manifest
             .files
             .iter()
@@ -715,4 +762,141 @@ mod tests {
         let _ = fs::remove_dir_all(temp);
     }
 
+    #[cfg(unix)]
+    fn try_set_user_xattr(path: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let c_name = std::ffi::CString::new("user.test").unwrap();
+        let value = b"value";
+        unsafe {
+            libc::setxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                value.as_ptr() as *const libc::c_void,
+                value.len(),
+                0,
+            ) == 0
+        }
+    }
+
+    /// v3 end to end: pack (source modes + xattrs) → verify → apply, then read
+    /// the applied tree back. Xattr assertions are skipped only when the host
+    /// filesystem refuses `user.*`, which is reported rather than faked.
+    #[cfg(unix)]
+    #[test]
+    fn test_payload_pack_v3_roundtrip_apply() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = std::env::temp_dir().join(format!(
+            "nilup-v3-test-{:x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = temp.join("source");
+        let out_dir = temp.join("payload");
+        let key_path = temp.join("release.key");
+        let key_dir = temp.join("keys");
+        let trusted_dir = key_dir.join("trusted");
+        let install = temp.join("install");
+        fs::create_dir_all(source.join("etc/app")).unwrap();
+        fs::create_dir_all(source.join("usr/bin")).unwrap();
+        fs::create_dir_all(&trusted_dir).unwrap();
+        fs::write(source.join("etc/app/config"), b"key=value\n").unwrap();
+        fs::write(source.join("usr/bin/tool"), b"#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(
+            source.join("etc/app"),
+            fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
+        fs::set_permissions(
+            source.join("usr/bin/tool"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        let xattrs_supported = {
+            let ok = try_set_user_xattr(&source.join("etc/app/config"))
+                && try_set_user_xattr(&source.join("etc/app"));
+            if !ok {
+                eprintln!("[nilup-test] skipping xattr assertions: filesystem refused user.*");
+            }
+            ok
+        };
+
+        cmd_keygen(&[key_path.to_string_lossy().to_string()]).unwrap();
+        let pub_hex = fs::read_to_string(key_path.with_extension("pub")).unwrap();
+        fs::write(trusted_dir.join("release.pub"), pub_hex.trim()).unwrap();
+
+        let initial = b"initial-system-image".to_vec();
+        nilupd::initialize_install_root(&install, &initial).unwrap();
+        let current_hash = nilpkg::compute_sha256(&initial);
+
+        cmd_payload_pack(&[
+            source.to_string_lossy().to_string(),
+            out_dir.to_string_lossy().to_string(),
+            "--key".to_string(),
+            key_path.to_string_lossy().to_string(),
+            "--name".to_string(),
+            "v3 Payload".to_string(),
+            "--version".to_string(),
+            "3.0.0".to_string(),
+            "--current-hash".to_string(),
+            current_hash,
+        ])
+        .unwrap();
+
+        let manifest = nilupd::verify_payload(&out_dir, &key_dir).unwrap();
+        assert_eq!(manifest.format_version, 3);
+        let app_dir = manifest
+            .directories
+            .iter()
+            .find(|d| d.path == "etc/app")
+            .expect("etc/app directory entry");
+        assert_eq!(app_dir.mode, 0o750);
+        if xattrs_supported {
+            let config = manifest
+                .files
+                .iter()
+                .find(|f| f.path == "etc/app/config")
+                .expect("config entry");
+            assert!(
+                config.xattrs.iter().any(|x| x.name == "user.test"),
+                "pack must capture user.* xattrs from the source"
+            );
+            assert!(
+                app_dir.xattrs.iter().any(|x| x.name == "user.test"),
+                "pack must capture directory xattrs"
+            );
+        }
+
+        nilupd::apply_payload(&out_dir, &install, &key_dir).unwrap();
+        let meta = nilupd::check_slot(&install, "B").expect("slot B is complete");
+        assert_eq!(meta.payload_format_version, 3);
+        let tree = install.join("slots/B").join(&meta.tree);
+        assert_eq!(
+            fs::metadata(tree.join("etc/app")).unwrap().permissions().mode() & 0o777,
+            0o750,
+            "the applied directory must keep its mode"
+        );
+        assert_eq!(
+            fs::read(tree.join("usr/bin/tool")).unwrap(),
+            b"#!/bin/sh\necho hi\n"
+        );
+        if xattrs_supported {
+            let xattrs = nilupd::read_xattrs(&tree.join("etc/app")).unwrap();
+            assert!(
+                xattrs.iter().any(|x| x.name == "user.test"),
+                "the applied directory xattr is missing"
+            );
+            let file_xattrs = nilupd::read_xattrs(&tree.join("etc/app/config")).unwrap();
+            assert!(
+                file_xattrs.iter().any(|x| x.name == "user.test"),
+                "the applied file xattr is missing"
+            );
+        }
+
+        let _ = fs::remove_dir_all(temp);
+    }
 }

@@ -45,7 +45,8 @@ pub use fetch::{
     FetchUpdateOptions, FetchedUpdate,
 };
 pub use payload::{
-    apply_payload, sign_payload, verify_payload, PayloadFile, PayloadManifest, PAYLOAD_FORMAT,
+    apply_payload, capture_source_xattrs, read_xattrs, sign_payload, validate_payload,
+    verify_payload, PayloadDirectory, PayloadFile, PayloadManifest, PayloadXattr, PAYLOAD_FORMAT,
     PAYLOAD_FORMAT_VERSION,
 };
 
@@ -149,7 +150,8 @@ pub struct SlotMeta {
     #[serde(default)]
     pub tree: String,
     /// Payload digest format this slot was written with (1 = legacy, 2 =
-    /// mode/uid/gid-aware). Image slots leave the default.
+    /// mode/uid/gid-aware, 3 = directories and xattrs). Image slots leave the
+    /// default.
     #[serde(default = "default_payload_format_version")]
     pub payload_format_version: u32,
 }

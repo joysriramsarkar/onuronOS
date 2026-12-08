@@ -698,10 +698,12 @@ mod tests {
         files: &[(&str, &[u8], u32)],
     ) -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
         use crate::payload::{
-            sign_payload, PayloadFile, PayloadManifest, PAYLOAD_FORMAT, PAYLOAD_FORMAT_VERSION,
+            sign_payload, PayloadDirectory, PayloadFile, PayloadManifest, PAYLOAD_FORMAT,
+            PAYLOAD_FORMAT_VERSION,
         };
         let mut entries = Vec::new();
         let mut bodies = Vec::new();
+        let mut directories: Vec<PayloadDirectory> = Vec::new();
         for (path, data, mode) in files {
             entries.push(PayloadFile {
                 path: (*path).to_string(),
@@ -710,8 +712,26 @@ mod tests {
                 mode: *mode,
                 uid: 0,
                 gid: 0,
+                xattrs: Vec::new(),
             });
             bodies.push(((*path).to_string(), data.to_vec()));
+            let components: Vec<&str> = path.split('/').collect();
+            let mut prefix = String::new();
+            for component in &components[..components.len() - 1] {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(component);
+                if !directories.iter().any(|d| d.path == prefix) {
+                    directories.push(PayloadDirectory {
+                        path: prefix.clone(),
+                        mode: 0o755,
+                        uid: 0,
+                        gid: 0,
+                        xattrs: Vec::new(),
+                    });
+                }
+            }
         }
         let mut manifest = PayloadManifest {
             format: PAYLOAD_FORMAT.to_string(),
@@ -723,6 +743,7 @@ mod tests {
             target_device: String::new(),
             rollback_index: 1,
             files: entries,
+            directories,
             signature_hex: None,
             public_key_hex: None,
         };
