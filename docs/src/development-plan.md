@@ -158,8 +158,11 @@ Tasks:
 - [x] P0-3.3a Payload format v2 (ADR-0024): `mode`/`uid`/`gid` are in the tree
       digest, apply sets ownership (root), slot metadata records the format
       version, and v1 payloads still verify.
-- [ ] P0-3.3b Preserve xattrs, file capabilities, POSIX ACLs, SELinux labels
-      and directory modes; include them in a future digest version.
+- [x] P0-3.3b Payload format v3 (ADR-0025): declared directory entries with
+      mode/owner/xattrs, file xattrs (`user.*`, `security.capability`,
+      `system.posix_acl_*`), xattrs in the digest, child-before-parent directory
+      application, and honest failure when an xattr is refused. SELinux labels
+      (`security.selinux`) remain out of scope until a policy exists.
 - [x] P0-3.4 A real power-cut matrix on QEMU: `build/qemu-powercut-test.py`
       builds a throwaway guest with the `powercut` feature, halts at each of the
       ten boundaries, SIGKILLs QEMU with `cache=none` (actual cache loss), and
@@ -331,11 +334,13 @@ Effort: M (run time dominates).
 
 ### P2-1. Wayland compositor completeness and GPU decision
 
-- [ ] xdg-shell, wl_region clipping, damage-limited redraw, wl_pointer/wl_keyboard,
-      subsurfaces; keep the hand-rolled protocol (no libwayland) per ADR.
+- [x] xdg-shell core: `xdg_wm_base`/`xdg_surface`/`xdg_toplevel`, configure/ack,
+      title/app_id, ping/pong, validated role lifetime (ADR-0026). Still open:
+      popups, wl_pointer/wl_keyboard, wl_region clipping, damage-limited redraw,
+      subsurfaces, xdg-decoration.
 - [ ] linux-dmabuf import (or document the wl_shm-only limit) and the GPU
       backend ADR (Vulkan vs GLES vs software).
-- [ ] A stock GTK/Qt client smoke test once xdg-shell exists.
+- [ ] A stock GTK/Qt client smoke test (blocked by popups + input above).
 - [ ] Physical panel validation on the 6T.
 
 Acceptance: a real toolkit window runs; no-copy path measured or explicitly
@@ -357,11 +362,14 @@ verification is a release gate. Effort: L–XL.
 
 ### P2-3. Release engineering and supply chain
 
+- [x] SBOM: deterministic CycloneDX 1.5 from `Cargo.lock`
+      (`build/gen-sbom.py --check`, checked-in `docs/sbom.cdx.json`, CI gate).
+- [x] Release artifact verification (`build/check-release.py`): checksums,
+      sizes, manifest digests, signature step with explicit skip semantics.
+- [ ] Signed release artifacts: real key ceremony/HSM and a `--require-signature`
+      gate against a populated trust store.
 - [ ] Pin e2fsprogs and the Rust toolchain for cross-machine reproducibility;
       document the remaining variance.
-- [ ] SBOM (cargo-cyclonedx or equivalent) attached to releases.
-- [ ] Signed release artifacts and a verification command; key ceremony
-      documented.
 - [ ] `cargo-deny` sources/licenses gates; remove the pre-existing clippy
       warnings from merged crates.
 

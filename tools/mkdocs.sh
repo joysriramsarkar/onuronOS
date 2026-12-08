@@ -10,7 +10,7 @@ set -euo pipefail
 TOP="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$TOP"
 
-PAGES="architecture boot-process security hardware-support android-compatibility packaging development-plan roadmap"
+PAGES="architecture boot-process security hardware-support android-compatibility packaging development-plan release-verification roadmap"
 
 write_summary() {
   cat > docs/src/SUMMARY.md <<'EOF'
@@ -23,6 +23,7 @@ write_summary() {
 - [Android Compatibility](android-compatibility.md)
 - [Packaging & What Ships](packaging.md)
 - [Development Plan](development-plan.md)
+- [Release Verification](release-verification.md)
 - [Roadmap & Milestones](roadmap.md)
 EOF
 }

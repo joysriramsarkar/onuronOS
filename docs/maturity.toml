@@ -64,8 +64,8 @@ simulated = false
 [[entries]]
 name = "Wayland Compositor (nilui-gpu, hand-rolled protocol)"
 tier = "functional-prototype"
-details = "A Wayland server written directly against the wire protocol (no libwayland): message framing, wl_display/wl_registry/wl_compositor/wl_surface/wl_shm/wl_shm_pool/wl_buffer/wl_callback/wl_output/wl_seat/wl_touch, SCM_RIGHTS descriptor passing, memfd pools, and wl_display.error before close. Committed surfaces are composited on the CPU (scale-to-fit, source-over alpha, fullscreen/tiled layouts) into the existing DRM/KMS present path, with an eventfd wake so a presenter blocks instead of polling. Verified by 101 in-crate tests plus a cross-process test that runs the real `wayland_compositor` and `wayland_surface_producer` binaries against each other over a real socket (and that test was confirmed to fail when compositing is disabled). NOT implemented: linux-dmabuf/GPU buffer import, wl_region clipping, wl_surface damage-limited redraw, pointer/keyboard events, subsurfaces, and xdg-shell. No physical panel has run this"
-evidence = ["runtime/nilui-gpu/src/wayland/wire.rs", "runtime/nilui-gpu/src/wayland/protocol.rs", "runtime/nilui-gpu/src/wayland/shm.rs", "runtime/nilui-gpu/src/wayland/server.rs", "runtime/nilui-gpu/src/wayland/compose.rs", "runtime/nilui-gpu/src/wayland/client.rs", "runtime/nilui-gpu/src/bin/wayland_compositor.rs", "runtime/nilui-gpu/src/bin/wayland_surface_producer.rs", "runtime/nilui-gpu/tests/wayland_cross_process.rs"]
+details = "A Wayland server written directly against the wire protocol (no libwayland): message framing, wl_display/wl_registry/wl_compositor/wl_surface/wl_shm/wl_shm_pool/wl_buffer/wl_callback/wl_output/wl_seat/wl_touch, SCM_RIGHTS descriptor passing, memfd pools, and wl_display.error before close; xdg-shell core (xdg_wm_base/xdg_surface/xdg_toplevel, configure/ack, title/app_id, ping/pong, cascade-safe role lifetime) is implemented. Committed surfaces are composited on the CPU (scale-to-fit, source-over alpha, fullscreen/tiled layouts) into the existing DRM/KMS present path, with an eventfd wake so a presenter blocks instead of polling. Verified by 111 in-crate tests plus a cross-process test that runs the real `wayland_compositor` and `wayland_surface_producer` binaries against each other over a real socket. NOT implemented: xdg popups, linux-dmabuf/GPU buffer import, wl_region clipping, damage-limited redraw, pointer/keyboard events, subsurfaces, xdg-decoration. No stock toolkit has been run and no physical panel has run this"
+evidence = ["runtime/nilui-gpu/src/wayland/wire.rs", "runtime/nilui-gpu/src/wayland/protocol.rs", "runtime/nilui-gpu/src/wayland/shm.rs", "runtime/nilui-gpu/src/wayland/server.rs", "runtime/nilui-gpu/src/wayland/compose.rs", "runtime/nilui-gpu/src/wayland/client.rs", "runtime/nilui-gpu/src/bin/wayland_compositor.rs", "runtime/nilui-gpu/src/bin/wayland_surface_producer.rs", "runtime/nilui-gpu/tests/wayland_cross_process.rs", "docs/adr/0026-xdg-shell-minimal.md"]
 simulated = false
 
 [[entries]]
@@ -258,6 +258,13 @@ name = "Package Manager (nilpkg)"
 tier = "functional-prototype"
 details = "Signed .nilax package format (nilpkg pack), atomic unpack & install, upgrade with rollback, uninstall, crash-recovery journal, cross-process locking, key trust/revocation, and shell integration"
 evidence = ["pkg/nilpkg/"]
+simulated = false
+
+[[entries]]
+name = "SBOM & Release Verification"
+tier = "functional-prototype"
+details = "Deterministic CycloneDX 1.5 SBOM generated from Cargo.lock (sorted components, purl, lock checksums, no timestamps) with a --check drift gate; release directory verification checks checksums.txt digests and sizes, manifest kernel/initramfs digests and sizes, required artifacts, and runs the signed-update verifier when a local nilup/nilupd plus trust store exist. Signature verification is explicitly SKIP (or FAIL with --require-signature) when the tooling is absent; no license resolution or dependency graph yet"
+evidence = ["build/gen-sbom.py", "build/check-release.py", "docs/sbom.cdx.json", "docs/release-verification.md"]
 simulated = false
 
 [[entries]]

@@ -607,7 +607,12 @@ device safely.
   `nilupd apply`/`verify` auto-detect the layout; `apply-payload`/`verify-payload`
   are explicit. **Payload format v2** (ADR-0024) puts `mode`/`uid`/`gid` into the
   tree digest, applies ownership (root apply) and records the format version in
-  slot metadata; v1 payloads still verify with their old digest. **A real
+  slot metadata; v1 payloads still verify with their old digest. **v3**
+  (ADR-0025) adds declared directories, directory modes/owners, and xattrs
+  (`user.*`, `security.capability`, `system.posix_acl_*`) to the digest and the
+  apply, with child-before-parent directory application and a hard failure when
+  an xattr is refused. SELinux labels (`security.selinux`) remain out of scope
+  until a policy exists. **A real
   power-cut matrix now runs in QEMU** (`build/qemu-powercut-test.py`): a guest
   applies the payload with the test-only `powercut` feature, halts at each of
   the ten durable boundaries, and the host SIGKILLs QEMU with `cache=none` so

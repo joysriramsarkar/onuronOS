@@ -7,4 +7,5 @@
 - [Android Compatibility](android-compatibility.md)
 - [Packaging & What Ships](packaging.md)
 - [Development Plan](development-plan.md)
+- [Release Verification](release-verification.md)
 - [Roadmap & Milestones](roadmap.md)

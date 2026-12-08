@@ -35,6 +35,8 @@ jobs:
         run: python3 build/mkinitramfs.py
       - name: Verify image reproducibility
         run: python3 build/check-reproducible.py --real-disk
+      - name: Verify release artifacts (digests + manifest)
+        run: python3 build/check-release.py out/qemu-x86_64
       - name: Persistent-data validation harness
         run: python3 build/persistent-data-test.py
       - name: QEMU boot smoke test

@@ -734,6 +734,14 @@ complete active slot. It caught a real bug in the harness itself: `/proc/cmdline
 values include the trailing newline, so `pc_crash=Point` never matched until the
 value was stripped. All ten boundaries pass.
 
+**v3 metadata (ADR-0025).** Directories are declared entries (`PayloadDirectory`)
+with mode/owner/xattrs; file xattrs are limited to `user.*`,
+`security.capability` and `system.posix_acl_access/default`. The v3 digest
+covers both lists; apply creates dirs parent-first, applies directory xattrs and
+modes child-before-parent, and fails the update when a required xattr is
+refused. `security.selinux` is deliberately refused until a policy exists —
+do not add it as a "just another xattr" without testing an enforcing boot.
+
 Limits, stated in ADR-0021 and not to be papered over: `nilupd fetch` still
 fetches single-image updates only (a payload is applied from a local directory);
 there is no publisher packaging CLI; ownership/xattrs/capabilities/ACLs/SELinux
