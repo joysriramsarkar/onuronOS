@@ -1,0 +1,463 @@
+#!/usr/bin/env python3
+"""F2 — Verify a packaged OnuronOS release directory.
+
+A release directory (as written by ``build/mkinitramfs.py``) contains the
+payload files, a ``checksums.txt`` and a ``manifest.json``. This tool re-derives
+the facts instead of trusting the labels:
+
+  * every ``checksums.txt`` entry names an existing file inside the directory
+    and its SHA-256 matches;
+  * the required artifacts (``checksums.txt``, ``manifest.json`` plus anything
+    passed with ``--require``) exist;
+  * ``manifest.json`` parses, is not marked ``non_release``, and its
+    ``kernel``/``initramfs`` file, digest and size agree with the bytes on disk
+    and with ``checksums.txt``;
+  * a signed update directory, when supplied, is verified by the real
+    ``nilup``/``nilupd`` CLI against a trusted key store.
+
+The signature step is the only step that can be ``[SKIP]``: it needs an update
+directory, a trust store and a locally built verification binary. A skip is
+never reported as a pass — pass ``--require-signature`` to turn it into a
+failure for release gates. The tool never fabricates a signature verdict from
+the manifest alone.
+
+Limitations: this checks *packaging integrity*, not a running image, not
+reproducibility, and not measured boot/TPM.
+
+Usage:
+    python3 build/check-release.py out/qemu-x86_64
+        [--update-dir DIR] [--key-dir DIR]
+        [--nilup PATH] [--nilupd PATH]
+        [--require FILE ...] [--require-signature]
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CHECKSUMS_NAME = "checksums.txt"
+MANIFEST_NAME = "manifest.json"
+DEFAULT_REQUIRED = (CHECKSUMS_NAME, MANIFEST_NAME)
+STATUS_LABELS = {"OK": "[ OK ]", "FAIL": "[FAIL]", "SKIP": "[SKIP]", "WARN": "[WARN]"}
+
+
+class Check:
+    """One verification observation."""
+
+    def __init__(self, status, title, detail=""):
+        assert status in STATUS_LABELS, f"unknown status {status}"
+        self.status = status
+        self.title = title
+        self.detail = detail
+
+    def render(self):
+        text = f"{STATUS_LABELS[self.status]} {self.title}"
+        if self.detail:
+            text += f": {self.detail}"
+        return text
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def safe_relative_path(name):
+    """Reject absolute paths, traversal and backslashes before joining."""
+    if not name or os.path.isabs(name):
+        return None
+    if "\\" in name or "\x00" in name:
+        return None
+    parts = name.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    return os.path.join(*parts)
+
+
+def parse_checksums(text, source=CHECKSUMS_NAME):
+    """Parse sha256sum output into ``[(digest, name)]``; raise ValueError."""
+    entries = []
+    seen = set()
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            raise ValueError(f"{source}:{lineno}: malformed checksum line {raw!r}")
+        digest, name = parts[0], parts[1].strip()
+        if len(digest) != 64 or any(c not in "0123456789abcdefABCDEF" for c in digest):
+            raise ValueError(f"{source}:{lineno}: invalid SHA-256 digest {digest!r}")
+        if name.startswith("*"):
+            name = name[1:]
+        relative = safe_relative_path(name)
+        if relative is None:
+            raise ValueError(f"{source}:{lineno}: unsafe path {name!r}")
+        if name in seen:
+            raise ValueError(f"{source}:{lineno}: duplicate entry {name!r}")
+        seen.add(name)
+        entries.append((digest.lower(), name))
+    if not entries:
+        raise ValueError(f"{source}: no checksum entries")
+    return entries
+
+
+def _manifest_artifacts(manifest):
+    """Yield ``(label, meta)`` for on-disk artifacts described by the manifest."""
+    for label in ("kernel", "initramfs"):
+        meta = manifest.get(label)
+        if meta is not None:
+            yield label, meta
+
+
+def _resolve_binary(explicit, name):
+    """Return (path or None, human-readable search description)."""
+    if explicit:
+        if os.path.isfile(explicit) and os.access(explicit, os.X_OK):
+            return explicit, explicit
+        return None, f"{explicit} is not an executable file"
+    candidates = [
+        os.path.join(TOP, "target", "debug", name),
+        os.path.join(TOP, "target", "release", name),
+    ]
+    on_path = shutil.which(name)
+    if on_path:
+        candidates.append(on_path)
+    for candidate in candidates:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate, candidate
+    return None, f"no executable {name} in target/debug, target/release or PATH"
+
+
+def _run_verifier(command):
+    """Run the release verifier; return (ok, detail)."""
+    try:
+        proc = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=300,
+        )
+    except OSError as exc:
+        return False, f"could not execute {command[0]}: {exc}"
+    except subprocess.TimeoutExpired:
+        return False, f"{command[0]} timed out after 300s"
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    last = lines[-1].strip() if lines else "no output"
+    if proc.returncode == 0:
+        return True, last
+    return False, f"exit {proc.returncode}: {last}"
+
+
+def check_signature(
+    update_dir=None,
+    key_dir=None,
+    nilup_path=None,
+    nilupd_path=None,
+    require_signature=False,
+):
+    """Verify a signed update directory through the real CLI, or report SKIP.
+
+    With ``require_signature`` a skip becomes a failure, so a release gate can
+    never be satisfied by an absent binary or an absent update directory.
+    """
+
+    def skipped(detail):
+        return Check(
+            "FAIL" if require_signature else "SKIP",
+            "signed update verification"
+            + (" (required)" if require_signature else ""),
+            detail,
+        )
+
+    if update_dir is None:
+        return skipped("no --update-dir supplied")
+    if not os.path.isdir(update_dir):
+        return Check("FAIL", "signed update directory", f"not found: {update_dir}")
+
+    nilup, nilup_note = _resolve_binary(nilup_path, "nilup")
+    nilupd, nilupd_note = _resolve_binary(nilupd_path, "nilupd")
+
+    command = None
+    if nilup and key_dir:
+        command = [nilup, "verify", update_dir, "--key-dir", key_dir]
+    elif nilupd and not key_dir:
+        # nilupd verifies against the system trust store (/etc/onuron/keys).
+        command = [nilupd, "verify", update_dir]
+    elif nilup and not key_dir:
+        return skipped(
+            f"{nilup} requires --key-dir; nilupd not available ({nilupd_note})"
+        )
+    elif nilupd and key_dir:
+        return skipped(
+            f"{nilupd} verifies against the system trust store and cannot take "
+            f"--key-dir; build nilup ({nilup_note})"
+        )
+    else:
+        return skipped(f"{nilup_note}; {nilupd_note}")
+
+    ok, detail = _run_verifier(command)
+    if ok:
+        return Check("OK", "signed update verification", detail)
+    return Check("FAIL", "signed update verification", detail)
+
+
+def verify_release(
+    release_dir,
+    required=(),
+    update_dir=None,
+    key_dir=None,
+    nilup_path=None,
+    nilupd_path=None,
+    require_signature=False,
+):
+    """Return the list of checks for a release directory (never raises on data)."""
+    checks = []
+
+    if not os.path.isdir(release_dir):
+        checks.append(Check("FAIL", "release directory", f"not found: {release_dir}"))
+        return checks
+
+    required_files = list(DEFAULT_REQUIRED) + list(required)
+    for name in required_files:
+        path = os.path.join(release_dir, name)
+        if os.path.isfile(path):
+            checks.append(
+                Check(
+                    "OK",
+                    f"required artifact present: {name}",
+                    f"{os.path.getsize(path)} bytes",
+                )
+            )
+        else:
+            checks.append(Check("FAIL", f"required artifact missing: {name}"))
+
+    checksum_entries = []
+    checksums_path = os.path.join(release_dir, CHECKSUMS_NAME)
+    if os.path.isfile(checksums_path):
+        try:
+            with open(checksums_path, "r", encoding="utf-8") as handle:
+                checksum_entries = parse_checksums(handle.read(), CHECKSUMS_NAME)
+            checks.append(
+                Check(
+                    "OK",
+                    f"{CHECKSUMS_NAME} parses",
+                    f"{len(checksum_entries)} entries",
+                )
+            )
+        except (OSError, ValueError) as exc:
+            checks.append(Check("FAIL", f"{CHECKSUMS_NAME} is unreadable", str(exc)))
+    else:
+        checks.append(Check("FAIL", f"{CHECKSUMS_NAME} missing", "cannot verify any digest"))
+
+    checksum_names = {name for _digest, name in checksum_entries}
+    for expected, name in checksum_entries:
+        relative = safe_relative_path(name)
+        path = os.path.join(release_dir, relative) if relative else None
+        if not path or not os.path.isfile(path):
+            checks.append(Check("FAIL", f"checksum entry has no file: {name}"))
+            continue
+        actual = sha256_file(path)
+        if actual != expected:
+            checks.append(
+                Check(
+                    "FAIL",
+                    f"checksum mismatch: {name}",
+                    f"expected {expected[:16]}…, got {actual[:16]}…",
+                )
+            )
+        else:
+            checks.append(Check("OK", f"checksum matches: {name}"))
+
+    manifest = None
+    manifest_path = os.path.join(release_dir, MANIFEST_NAME)
+    if os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as handle:
+                manifest = json.load(handle)
+            if not isinstance(manifest, dict):
+                raise ValueError(f"{MANIFEST_NAME} is not a JSON object")
+            checks.append(Check("OK", f"{MANIFEST_NAME} parses"))
+        except (OSError, ValueError) as exc:
+            checks.append(Check("FAIL", f"{MANIFEST_NAME} is unreadable", str(exc)))
+            manifest = None
+    else:
+        checks.append(Check("FAIL", f"{MANIFEST_NAME} missing"))
+
+    if manifest is not None:
+        if manifest.get("non_release") is True:
+            checks.append(
+                Check(
+                    "FAIL",
+                    "manifest marks this build non_release",
+                    "host-binary fallback is not a release artifact",
+                )
+            )
+        artifacts = list(_manifest_artifacts(manifest))
+        if not artifacts:
+            checks.append(
+                Check("FAIL", "manifest describes no kernel/initramfs artifact")
+            )
+        for label, meta in artifacts:
+            if not isinstance(meta, dict) or not meta.get("file"):
+                checks.append(Check("FAIL", f"manifest {label} has no file entry"))
+                continue
+            name = meta["file"]
+            relative = safe_relative_path(name)
+            path = os.path.join(release_dir, relative) if relative else None
+            if not path or not os.path.isfile(path):
+                checks.append(
+                    Check("FAIL", f"manifest {label} file is missing: {name}")
+                )
+                continue
+            expected = meta.get("sha256")
+            if not isinstance(expected, str) or not expected:
+                checks.append(Check("FAIL", f"manifest {label} has no digest"))
+                continue
+            actual = sha256_file(path)
+            if actual != expected.lower():
+                checks.append(
+                    Check(
+                        "FAIL",
+                        f"manifest {label} digest mismatch: {name}",
+                        f"expected {expected[:16]}…, got {actual[:16]}…",
+                    )
+                )
+            else:
+                checks.append(Check("OK", f"manifest digest matches: {name}"))
+            size = meta.get("size_bytes")
+            if isinstance(size, int):
+                actual_size = os.path.getsize(path)
+                if actual_size != size:
+                    checks.append(
+                        Check(
+                            "FAIL",
+                            f"manifest {label} size mismatch: {name}",
+                            f"expected {size} bytes, got {actual_size}",
+                        )
+                    )
+                else:
+                    checks.append(Check("OK", f"manifest size matches: {name}"))
+            if name not in checksum_names:
+                checks.append(
+                    Check(
+                        "FAIL",
+                        f"manifest {label} is not covered by {CHECKSUMS_NAME}: {name}",
+                    )
+                )
+
+    tracked = set(DEFAULT_REQUIRED) | checksum_names
+    if manifest is not None:
+        tracked |= {
+            meta.get("file")
+            for _label, meta in _manifest_artifacts(manifest)
+            if isinstance(meta, dict) and isinstance(meta.get("file"), str)
+        }
+    try:
+        top_level = sorted(os.listdir(release_dir))
+    except OSError:
+        top_level = []
+    extras = [
+        name
+        for name in top_level
+        if name not in tracked and os.path.isfile(os.path.join(release_dir, name))
+    ]
+    if extras:
+        checks.append(
+            Check(
+                "WARN",
+                "files not covered by checksums/manifest",
+                ", ".join(extras),
+            )
+        )
+
+    checks.append(
+        check_signature(
+            update_dir=update_dir,
+            key_dir=key_dir,
+            nilup_path=nilup_path,
+            nilupd_path=nilupd_path,
+            require_signature=require_signature,
+        )
+    )
+
+    return checks
+
+
+def print_report(checks, release_dir):
+    print(f"==> OnuronOS release verification: {release_dir}")
+    for check in checks:
+        print(check.render())
+    counts = {"OK": 0, "WARN": 0, "SKIP": 0, "FAIL": 0}
+    for check in checks:
+        counts[check.status] += 1
+    result = "FAIL" if counts["FAIL"] else "PASS"
+    print(
+        f"RESULT: {result} "
+        f"({counts['OK']} ok, {counts['WARN']} warnings, "
+        f"{counts['SKIP']} skipped, {counts['FAIL']} failed)"
+    )
+    return 0 if result == "PASS" else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Verify a packaged OnuronOS release directory"
+    )
+    parser.add_argument("release_dir", help="directory containing checksums.txt")
+    parser.add_argument(
+        "--require",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="additional artifact that must exist (repeatable)",
+    )
+    parser.add_argument(
+        "--update-dir",
+        default=None,
+        help="signed update directory to verify with nilup/nilupd",
+    )
+    parser.add_argument(
+        "--key-dir",
+        default=None,
+        help="trusted publisher key directory passed to 'nilup verify'",
+    )
+    parser.add_argument(
+        "--nilup",
+        default=None,
+        help="path to the nilup binary (default: target/debug, target/release, PATH)",
+    )
+    parser.add_argument(
+        "--nilupd",
+        default=None,
+        help="path to the nilupd binary (default: target/debug, target/release, PATH)",
+    )
+    parser.add_argument(
+        "--require-signature",
+        action="store_true",
+        help="turn a skipped signature step into a failure",
+    )
+    args = parser.parse_args(argv)
+
+    checks = verify_release(
+        args.release_dir,
+        required=args.require,
+        update_dir=args.update_dir,
+        key_dir=args.key_dir,
+        nilup_path=args.nilup,
+        nilupd_path=args.nilupd,
+        require_signature=args.require_signature,
+    )
+    return print_report(checks, args.release_dir)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
