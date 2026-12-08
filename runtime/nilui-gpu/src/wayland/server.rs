@@ -222,7 +222,13 @@ struct Request {
 /// Per-client protocol state.
 struct Client {
     id: u64,
+    /// Read side of the connection. The write side is shared with the server
+    /// handle so `WaylandServer::ping` can send a server-initiated event to a
+    /// running client thread; both descriptors refer to the same socket.
     stream: UnixStream,
+    /// Write side, shared and mutex-guarded so a ping from another thread
+    /// cannot interleave bytes with an event built by this thread.
+    write: Arc<Mutex<UnixStream>>,
     /// Objects this client has, keyed by id.
     objects: HashMap<u32, ObjectKind>,
     /// Surfaces this client created: object id -> pending state.
@@ -236,6 +242,17 @@ struct Client {
     /// Objects created through `wl_registry.bind`, so we can tell the client
     /// which globals it bound.
     bound: Vec<(u32, String)>,
+    /// `xdg_surface` objects, keyed by object id.
+    xdg_surfaces: HashMap<u32, XdgSurfaceState>,
+    /// `xdg_toplevel` role objects, keyed by object id.
+    xdg_toplevels: HashMap<u32, ToplevelState>,
+    /// `xdg_positioner` objects, keyed by object id. Stored (and validated) so
+    /// a client that creates one can destroy it again, even though `get_popup`
+    /// is not implemented.
+    xdg_positioners: HashMap<u32, PositionerState>,
+    /// The serial from the most recent `xdg_wm_base.pong`, for diagnostics and
+    /// tests. Pongs are accepted whether or not we are tracking a ping.
+    last_pong: Option<u32>,
     serial: u32,
 }
 
@@ -250,6 +267,50 @@ struct SurfaceState {
     offset: (i32, i32),
 }
 
+/// The `xdg_surface` half of a window: the role base shared by all xdg roles.
+#[derive(Default, Clone)]
+struct XdgSurfaceState {
+    /// The `wl_surface` this xdg_surface was created for.
+    surface: u32,
+    /// The wm_base that created it, so `xdg_wm_base.destroy` can refuse while
+    /// children are alive (`defunct_surfaces`).
+    wm_base: u32,
+    /// The role object id (currently only `xdg_toplevel`).
+    role: Option<u32>,
+    /// `xdg_surface.set_window_geometry` value, in surface-local coordinates.
+    window_geometry: Option<(i32, i32, i32, i32)>,
+    /// The serial of the configure event that is still waiting for an
+    /// `ack_configure`. `None` means no configure is outstanding, which is what
+    /// makes "one configure per ack cycle" true.
+    awaiting_ack: Option<u32>,
+}
+
+/// Window metadata a toplevel carries. Stored even when it has no visual
+/// effect yet: a compositor's task list is built from exactly these fields.
+#[derive(Default, Clone)]
+struct ToplevelState {
+    /// The `xdg_surface` this role object belongs to.
+    xdg_surface: u32,
+    parent: Option<u32>,
+    title: String,
+    app_id: String,
+    min_size: (i32, i32),
+    max_size: (i32, i32),
+}
+
+/// A positioner's rules. Kept for the day `get_popup` exists; the fields are
+/// validated now so a malformed positioner is rejected at the request that
+/// made it malformed rather than later.
+#[derive(Default, Clone)]
+struct PositionerState {
+    size: (i32, i32),
+    anchor_rect: (i32, i32, i32, i32),
+    anchor: u32,
+    gravity: u32,
+    constraint_adjustment: u32,
+    offset: (i32, i32),
+}
+
 /// The listening server.
 pub struct WaylandServer {
     listener: UnixListener,
@@ -259,6 +320,9 @@ pub struct WaylandServer {
     /// Globals offered to clients.
     globals: Vec<Global>,
     client_counter: AtomicU64,
+    /// Write side of each connected client, so a server-initiated event (a
+    /// ping) can reach a thread that is blocked reading requests.
+    writers: Arc<Mutex<HashMap<u64, Arc<Mutex<UnixStream>>>>>,
     /// Output geometry advertised through `wl_output`.
     output: OutputInfo,
     running: Arc<AtomicBool>,
@@ -407,6 +471,11 @@ impl WaylandServer {
                 interface: WL_OUTPUT.to_string(),
                 version: VERSION_OUTPUT,
             },
+            Global {
+                name: 5,
+                interface: XDG_WM_BASE.to_string(),
+                version: VERSION_XDG_WM_BASE,
+            },
         ];
 
         Ok(Self {
@@ -415,6 +484,7 @@ impl WaylandServer {
             state: Arc::new(Mutex::new(CompositorState::default())),
             globals,
             client_counter: AtomicU64::new(1),
+            writers: Arc::new(Mutex::new(HashMap::new())),
             output,
             running: Arc::new(AtomicBool::new(true)),
             wake: Arc::new(WakeHandle::new()?),
@@ -455,27 +525,46 @@ impl WaylandServer {
         }
         let (stream, _addr) = self.listener.accept()?;
         let id = self.client_counter.fetch_add(1, Ordering::SeqCst);
+        // A second descriptor for the same socket: the client thread reads from
+        // `stream`, while `WaylandServer::ping` writes through `write`. Reads
+        // and writes on one socket are independent, and the mutex only orders
+        // writers against each other.
+        let write = Arc::new(Mutex::new(stream.try_clone()?));
+        self.writers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, Arc::clone(&write));
         let state = Arc::clone(&self.state);
         let globals = self.globals.clone();
         let output = self.output;
         let running = Arc::clone(&self.running);
         let wake = Arc::clone(&self.wake);
+        let writers = Arc::clone(&self.writers);
         std::thread::spawn(move || {
             let mut client = Client {
                 id,
                 stream,
+                write,
                 objects: HashMap::new(),
                 surfaces: HashMap::new(),
                 pools: HashMap::new(),
                 buffers: HashMap::new(),
                 callbacks: Vec::new(),
                 bound: Vec::new(),
+                xdg_surfaces: HashMap::new(),
+                xdg_toplevels: HashMap::new(),
+                xdg_positioners: HashMap::new(),
+                last_pong: None,
                 serial: 0,
             };
             client.objects.insert(1, ObjectKind::Display);
             // A protocol error or a dropped connection ends the client; either
             // way the loop stops and the state is cleaned up.
             let _ = client.run(&state, &globals, output, &running, &wake);
+            writers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             let keys: Vec<SurfaceKey> = st
                 .frames()
@@ -488,6 +577,38 @@ impl WaylandServer {
             }
         });
         Ok(Some(id))
+    }
+
+    /// Send `xdg_wm_base.ping` to a connected client.
+    ///
+    /// `client_id` is the value [`accept_one`](Self::accept_one) returned; the
+    /// first connection to a fresh server is id 1. `wm_base` is the object id
+    /// that client bound `xdg_wm_base` to. The client answers with
+    /// `xdg_wm_base.pong`, which the server accepts.
+    ///
+    /// A missing client is a reported error rather than a silent success: a
+    /// compositor that believes it pinged a client it never reached would draw
+    /// the wrong conclusion about responsiveness.
+    pub fn ping(&self, client_id: u64, wm_base: u32, serial: u32) -> io::Result<()> {
+        let writer = self
+            .writers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&client_id)
+            .cloned()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no client with id {client_id}"),
+                )
+            })?;
+        let mut enc = xdg_wm_base_ping_event(wm_base, serial);
+        let msg = enc
+            .finish()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        let mut stream = writer.lock().unwrap_or_else(|e| e.into_inner());
+        stream.write_all(&msg.bytes)?;
+        stream.flush()
     }
 
     /// Stop accepting new clients.
@@ -544,17 +665,18 @@ impl Client {
     /// A transport failure is reported as a `ProtocolError` with code
     /// `IMPLEMENTATION`: it ends the session but is our fault, not the client's.
     fn send(&mut self, mut msg: EncodedMessage) -> Result<(), ProtocolError> {
+        let mut stream = self.write.lock().unwrap_or_else(|e| e.into_inner());
         if msg.fds.is_empty() {
-            self.stream
+            stream
                 .write_all(&msg.bytes)
                 .map_err(|e| self.transport_err(e))?;
-            self.stream.flush().map_err(|e| self.transport_err(e))?;
+            stream.flush().map_err(|e| self.transport_err(e))?;
             return Ok(());
         }
         // An fd can only travel with at least one byte of payload. Every
         // Wayland message has an 8-byte header, so that is satisfied already.
         let fds = std::mem::take(&mut msg.fds);
-        send_with_fds(&self.stream, &msg.bytes, &fds).map_err(|e| self.transport_err(e))?;
+        send_with_fds(&stream, &msg.bytes, &fds).map_err(|e| self.transport_err(e))?;
         for fd in fds {
             // The kernel duplicated each descriptor into the peer's table; ours
             // must be closed or it leaks.
@@ -721,44 +843,13 @@ impl Client {
                 "request on an object the server does not know",
             )
         })?;
-        let sig = match (kind, opcode) {
-            (ObjectKind::Display, display_req::SYNC) => "n",
-            (ObjectKind::Display, display_req::GET_REGISTRY) => "n",
-            (ObjectKind::Registry, registry_req::BIND) => "usun",
-            (ObjectKind::Registry, registry_req::DESTROY) => "",
-            (ObjectKind::Compositor, compositor_req::CREATE_SURFACE) => "n",
-            (ObjectKind::Compositor, compositor_req::CREATE_REGION) => "n",
-            (ObjectKind::Surface, surface_req::DESTROY) => "",
-            (ObjectKind::Surface, surface_req::ATTACH) => "oii",
-            (ObjectKind::Surface, surface_req::DAMAGE) => "iiii",
-            (ObjectKind::Surface, surface_req::FRAME) => "n",
-            (ObjectKind::Surface, surface_req::SET_OPAQUE_REGION) => "o",
-            (ObjectKind::Surface, surface_req::SET_INPUT_REGION) => "o",
-            (ObjectKind::Surface, surface_req::COMMIT) => "",
-            (ObjectKind::Surface, surface_req::SET_BUFFER_TRANSFORM) => "i",
-            (ObjectKind::Surface, surface_req::SET_BUFFER_SCALE) => "i",
-            (ObjectKind::Surface, surface_req::DAMAGE_BUFFER) => "iiii",
-            (ObjectKind::Shm, shm_req::CREATE_POOL) => "nhi",
-            (ObjectKind::ShmPool, shm_pool_req::CREATE_BUFFER) => "niiiiu",
-            (ObjectKind::ShmPool, shm_pool_req::DESTROY) => "",
-            (ObjectKind::ShmPool, shm_pool_req::RESIZE) => "i",
-            (ObjectKind::Buffer, buffer_req::DESTROY) => "",
-            (ObjectKind::Output, output_req::RELEASE) => "",
-            (ObjectKind::Region, _) => "",
-            (ObjectKind::Seat, seat_req::GET_POINTER) => "n",
-            (ObjectKind::Seat, seat_req::GET_KEYBOARD) => "n",
-            (ObjectKind::Seat, seat_req::GET_TOUCH) => "n",
-            (ObjectKind::Seat, seat_req::RELEASE) => "",
-            (ObjectKind::Touch, touch_req::RELEASE) => "",
-            _ => {
-                return Err(self.err(
-                    object,
-                    display_error::INVALID_METHOD,
-                    &format!("unknown opcode {opcode} for this object"),
-                ))
-            }
-        };
-        Ok(sig)
+        request_signature(kind, opcode).ok_or_else(|| {
+            self.err(
+                object,
+                display_error::INVALID_METHOD,
+                &format!("unknown opcode {opcode} for this object"),
+            )
+        })
     }
 
     fn dispatch(
@@ -833,6 +924,10 @@ impl Client {
                     object: req.object,
                 };
                 state.lock().unwrap_or_else(|e| e.into_inner()).destroy(key);
+                // An xdg surface belongs to exactly one wl_surface. Leaving it
+                // behind would keep ids alive that name a destroyed surface, so
+                // the whole role chain goes with it.
+                self.destroy_xdg_for_surface(req.object);
                 self.surfaces.remove(&req.object);
                 self.objects.remove(&req.object);
                 Ok(())
@@ -865,7 +960,9 @@ impl Client {
                 // clients that always send it still work.
                 Ok(())
             }
-            (ObjectKind::Surface, surface_req::COMMIT) => self.commit_surface(req.object, state),
+            (ObjectKind::Surface, surface_req::COMMIT) => {
+                self.commit_surface(req.object, state, output)
+            }
             (ObjectKind::Surface, surface_req::SET_BUFFER_TRANSFORM) => {
                 let t = req.args[0].as_u32().unwrap();
                 if t > transform::FLIPPED_270 {
@@ -1015,6 +1112,348 @@ impl Client {
                 self.objects.remove(&req.object);
                 Ok(())
             }
+            // ── xdg_wm_base ─────────────────────────────────────────────────
+            (ObjectKind::XdgWmBase, xdg_wm_base_req::DESTROY) => {
+                if self.xdg_surfaces.values().any(|s| s.wm_base == req.object) {
+                    return Err(self.err(
+                        req.object,
+                        xdg_wm_base_error::DEFUNCT_SURFACES,
+                        "xdg_wm_base destroyed while an xdg_surface it created is alive",
+                    ));
+                }
+                self.objects.remove(&req.object);
+                Ok(())
+            }
+            (ObjectKind::XdgWmBase, xdg_wm_base_req::CREATE_POSITIONER) => {
+                let id = req.args[0].as_u32().unwrap();
+                self.xdg_positioners.insert(id, PositionerState::default());
+                self.objects.insert(id, ObjectKind::XdgPositioner);
+                Ok(())
+            }
+            (ObjectKind::XdgWmBase, xdg_wm_base_req::GET_XDG_SURFACE) => {
+                let id = req.args[0].as_u32().unwrap();
+                let surface = req.args[1].as_u32().unwrap();
+                if !matches!(self.objects.get(&surface), Some(ObjectKind::Surface)) {
+                    return Err(self.err(
+                        req.object,
+                        display_error::INVALID_OBJECT,
+                        "get_xdg_surface for a wl_surface this server does not know",
+                    ));
+                }
+                // One role chain per wl_surface; a second one is the protocol's
+                // `role` error and would otherwise make the configure target
+                // ambiguous.
+                if self.xdg_surfaces.values().any(|s| s.surface == surface) {
+                    return Err(self.err(
+                        req.object,
+                        xdg_wm_base_error::ROLE,
+                        "the wl_surface already has an xdg_surface",
+                    ));
+                }
+                self.xdg_surfaces.insert(
+                    id,
+                    XdgSurfaceState {
+                        surface,
+                        wm_base: req.object,
+                        ..Default::default()
+                    },
+                );
+                self.objects.insert(id, ObjectKind::XdgSurface);
+                Ok(())
+            }
+            (ObjectKind::XdgWmBase, xdg_wm_base_req::PONG) => {
+                // A pong is accepted unconditionally: it carries an opaque
+                // serial, and treating an unexpected one as fatal would kill
+                // clients over a lost race, which the protocol does not ask for.
+                self.last_pong = req.args[0].as_u32();
+                Ok(())
+            }
+            // ── xdg_positioner ──────────────────────────────────────────────
+            (ObjectKind::XdgPositioner, xdg_positioner_req::DESTROY) => {
+                self.xdg_positioners.remove(&req.object);
+                self.objects.remove(&req.object);
+                Ok(())
+            }
+            (ObjectKind::XdgPositioner, xdg_positioner_req::SET_SIZE) => {
+                let w = req.args[0].as_i32().unwrap();
+                let h = req.args[1].as_i32().unwrap();
+                if w <= 0 || h <= 0 {
+                    return Err(self.err(
+                        req.object,
+                        xdg_positioner_error::INVALID_INPUT,
+                        "positioner size must be positive",
+                    ));
+                }
+                if let Some(p) = self.xdg_positioners.get_mut(&req.object) {
+                    p.size = (w, h);
+                }
+                Ok(())
+            }
+            (ObjectKind::XdgPositioner, xdg_positioner_req::SET_ANCHOR_RECT) => {
+                let (x, y, w, h) = (
+                    req.args[0].as_i32().unwrap(),
+                    req.args[1].as_i32().unwrap(),
+                    req.args[2].as_i32().unwrap(),
+                    req.args[3].as_i32().unwrap(),
+                );
+                if w < 0 || h < 0 {
+                    return Err(self.err(
+                        req.object,
+                        xdg_positioner_error::INVALID_INPUT,
+                        "anchor rectangle must not have a negative size",
+                    ));
+                }
+                if let Some(p) = self.xdg_positioners.get_mut(&req.object) {
+                    p.anchor_rect = (x, y, w, h);
+                }
+                Ok(())
+            }
+            (ObjectKind::XdgPositioner, xdg_positioner_req::SET_ANCHOR)
+            | (ObjectKind::XdgPositioner, xdg_positioner_req::SET_GRAVITY) => {
+                let value = req.args[0].as_u32().unwrap();
+                if value > xdg_positioner_anchor::BOTTOM_RIGHT {
+                    return Err(self.err(
+                        req.object,
+                        xdg_positioner_error::INVALID_INPUT,
+                        "anchor/gravity out of range",
+                    ));
+                }
+                if let Some(p) = self.xdg_positioners.get_mut(&req.object) {
+                    if req.opcode == xdg_positioner_req::SET_ANCHOR {
+                        p.anchor = value;
+                    } else {
+                        p.gravity = value;
+                    }
+                }
+                Ok(())
+            }
+            (ObjectKind::XdgPositioner, xdg_positioner_req::SET_CONSTRAINT_ADJUSTMENT) => {
+                if let Some(p) = self.xdg_positioners.get_mut(&req.object) {
+                    p.constraint_adjustment = req.args[0].as_u32().unwrap();
+                }
+                Ok(())
+            }
+            (ObjectKind::XdgPositioner, xdg_positioner_req::SET_OFFSET) => {
+                if let Some(p) = self.xdg_positioners.get_mut(&req.object) {
+                    p.offset = (req.args[0].as_i32().unwrap(), req.args[1].as_i32().unwrap());
+                }
+                Ok(())
+            }
+            // ── xdg_surface ─────────────────────────────────────────────────
+            (ObjectKind::XdgSurface, xdg_surface_req::DESTROY) => {
+                // The specification asks for the role object to be destroyed
+                // first. Cascading instead of raising `defunct_role_object`
+                // keeps the object table free of ids that name a destroyed
+                // role; a later request on the old role id is then the usual
+                // INVALID_OBJECT, never a use-after-free.
+                let role = self.xdg_surfaces.get(&req.object).and_then(|s| s.role);
+                if let Some(role) = role {
+                    self.xdg_toplevels.remove(&role);
+                    self.objects.remove(&role);
+                }
+                self.xdg_surfaces.remove(&req.object);
+                self.objects.remove(&req.object);
+                Ok(())
+            }
+            (ObjectKind::XdgSurface, xdg_surface_req::GET_TOPLEVEL) => {
+                let id = req.args[0].as_u32().unwrap();
+                let role = self.xdg_surfaces.get(&req.object).and_then(|s| s.role);
+                if role.is_some() {
+                    return Err(self.err(
+                        req.object,
+                        xdg_surface_error::ALREADY_CONSTRUCTED,
+                        "xdg_surface already has a role object",
+                    ));
+                }
+                self.xdg_toplevels.insert(
+                    id,
+                    ToplevelState {
+                        xdg_surface: req.object,
+                        ..Default::default()
+                    },
+                );
+                self.objects.insert(id, ObjectKind::XdgToplevel);
+                if let Some(s) = self.xdg_surfaces.get_mut(&req.object) {
+                    s.role = Some(id);
+                }
+                Ok(())
+            }
+            (ObjectKind::XdgSurface, xdg_surface_req::GET_POPUP) => Err(self.err(
+                req.object,
+                display_error::INVALID_METHOD,
+                "xdg_popup is not implemented; see ADR-0026",
+            )),
+            (ObjectKind::XdgSurface, xdg_surface_req::SET_WINDOW_GEOMETRY) => {
+                let x = req.args[0].as_i32().unwrap();
+                let y = req.args[1].as_i32().unwrap();
+                let w = req.args[2].as_i32().unwrap();
+                let h = req.args[3].as_i32().unwrap();
+                if w <= 0 || h <= 0 {
+                    return Err(self.err(
+                        req.object,
+                        xdg_surface_error::INVALID_SIZE,
+                        "window geometry must have a positive size",
+                    ));
+                }
+                if let Some(s) = self.xdg_surfaces.get_mut(&req.object) {
+                    s.window_geometry = Some((x, y, w, h));
+                }
+                Ok(())
+            }
+            (ObjectKind::XdgSurface, xdg_surface_req::ACK_CONFIGURE) => {
+                let serial = req.args[0].as_u32().unwrap();
+                let awaiting = self
+                    .xdg_surfaces
+                    .get(&req.object)
+                    .and_then(|s| s.awaiting_ack);
+                if awaiting == Some(serial) {
+                    if let Some(s) = self.xdg_surfaces.get_mut(&req.object) {
+                        s.awaiting_ack = None;
+                    }
+                    Ok(())
+                } else {
+                    // Acking a serial that was never sent (or was already
+                    // consumed) is `invalid_serial`: accepting it would let a
+                    // client clear an outstanding configure it never received.
+                    Err(self.err(
+                        req.object,
+                        xdg_surface_error::INVALID_SERIAL,
+                        &format!(
+                            "ack_configure serial {serial} but the outstanding configure is {awaiting:?}"
+                        ),
+                    ))
+                }
+            }
+            // ── xdg_toplevel ────────────────────────────────────────────────
+            (ObjectKind::XdgToplevel, xdg_toplevel_req::DESTROY) => {
+                let xdg = self.xdg_toplevels.get(&req.object).map(|t| t.xdg_surface);
+                self.xdg_toplevels.remove(&req.object);
+                self.objects.remove(&req.object);
+                if let Some(xdg) = xdg {
+                    if let Some(s) = self.xdg_surfaces.get_mut(&xdg) {
+                        if s.role == Some(req.object) {
+                            s.role = None;
+                            // Unmapping resets the configure cycle, so a
+                            // re-created role gets a fresh initial configure.
+                            s.awaiting_ack = None;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            (ObjectKind::XdgToplevel, xdg_toplevel_req::SET_PARENT) => {
+                let parent = req.args[0].as_u32().unwrap();
+                if parent == req.object {
+                    return Err(self.err(
+                        req.object,
+                        xdg_toplevel_error::INVALID_PARENT,
+                        "a toplevel cannot be its own parent",
+                    ));
+                }
+                if parent != 0
+                    && !matches!(self.objects.get(&parent), Some(ObjectKind::XdgToplevel))
+                {
+                    return Err(self.err(
+                        req.object,
+                        xdg_toplevel_error::INVALID_PARENT,
+                        "parent object is not an xdg_toplevel",
+                    ));
+                }
+                if let Some(t) = self.xdg_toplevels.get_mut(&req.object) {
+                    t.parent = if parent == 0 { None } else { Some(parent) };
+                }
+                Ok(())
+            }
+            (ObjectKind::XdgToplevel, xdg_toplevel_req::SET_TITLE) => {
+                let title = req.args[0].as_str().unwrap_or_default().to_string();
+                if let Some(t) = self.xdg_toplevels.get_mut(&req.object) {
+                    t.title = title;
+                }
+                Ok(())
+            }
+            (ObjectKind::XdgToplevel, xdg_toplevel_req::SET_APP_ID) => {
+                let app_id = req.args[0].as_str().unwrap_or_default().to_string();
+                if let Some(t) = self.xdg_toplevels.get_mut(&req.object) {
+                    t.app_id = app_id;
+                }
+                Ok(())
+            }
+            (ObjectKind::XdgToplevel, xdg_toplevel_req::SHOW_WINDOW_MENU) => {
+                // Accepted and ignored: this compositor has no window menu and
+                // no pointer to trigger one from.
+                Ok(())
+            }
+            (ObjectKind::XdgToplevel, xdg_toplevel_req::MOVE) => {
+                // No pointer grab exists, so an interactive move cannot start.
+                Ok(())
+            }
+            (ObjectKind::XdgToplevel, xdg_toplevel_req::RESIZE) => {
+                let edges = req.args[2].as_u32().unwrap();
+                // The resize_edge enum's valid values are exactly these; any
+                // other bit pattern is the protocol's invalid_resize_edge.
+                if !matches!(edges, 0 | 1 | 2 | 4 | 5 | 6 | 8 | 9 | 10) {
+                    return Err(self.err(
+                        req.object,
+                        xdg_toplevel_error::INVALID_RESIZE_EDGE,
+                        "resize edges are not a valid combination",
+                    ));
+                }
+                Ok(())
+            }
+            (ObjectKind::XdgToplevel, xdg_toplevel_req::SET_MAX_SIZE) => {
+                let w = req.args[0].as_i32().unwrap();
+                let h = req.args[1].as_i32().unwrap();
+                let min = self
+                    .xdg_toplevels
+                    .get(&req.object)
+                    .map(|t| t.min_size)
+                    .unwrap_or((0, 0));
+                if w < 0
+                    || h < 0
+                    || (w > 0 && min.0 > 0 && w < min.0)
+                    || (h > 0 && min.1 > 0 && h < min.1)
+                {
+                    return Err(self.err(
+                        req.object,
+                        xdg_toplevel_error::INVALID_SIZE,
+                        "max size is negative or smaller than the min size",
+                    ));
+                }
+                if let Some(t) = self.xdg_toplevels.get_mut(&req.object) {
+                    t.max_size = (w, h);
+                }
+                Ok(())
+            }
+            (ObjectKind::XdgToplevel, xdg_toplevel_req::SET_MIN_SIZE) => {
+                let w = req.args[0].as_i32().unwrap();
+                let h = req.args[1].as_i32().unwrap();
+                let max = self
+                    .xdg_toplevels
+                    .get(&req.object)
+                    .map(|t| t.max_size)
+                    .unwrap_or((0, 0));
+                if w < 0 || h < 0 || (max.0 > 0 && w > max.0) || (max.1 > 0 && h > max.1) {
+                    return Err(self.err(
+                        req.object,
+                        xdg_toplevel_error::INVALID_SIZE,
+                        "min size is negative or larger than the max size",
+                    ));
+                }
+                if let Some(t) = self.xdg_toplevels.get_mut(&req.object) {
+                    t.min_size = (w, h);
+                }
+                Ok(())
+            }
+            (ObjectKind::XdgToplevel, xdg_toplevel_req::SET_MAXIMIZED)
+            | (ObjectKind::XdgToplevel, xdg_toplevel_req::UNSET_MAXIMIZED)
+            | (ObjectKind::XdgToplevel, xdg_toplevel_req::SET_FULLSCREEN)
+            | (ObjectKind::XdgToplevel, xdg_toplevel_req::UNSET_FULLSCREEN)
+            | (ObjectKind::XdgToplevel, xdg_toplevel_req::SET_MINIMIZED) => {
+                // Window state is not modelled yet; there is no shell that
+                // could honour maximize/fullscreen/minimize. The requests are
+                // accepted so a toolkit that sends them is not disconnected.
+                Ok(())
+            }
             _ => Err(self.err(
                 req.object,
                 display_error::INVALID_METHOD,
@@ -1063,6 +1502,7 @@ impl Client {
             WL_SHM => Some((ObjectKind::Shm, VERSION_SHM)),
             WL_SEAT => Some((ObjectKind::Seat, VERSION_SEAT)),
             WL_OUTPUT => Some((ObjectKind::Output, VERSION_OUTPUT)),
+            XDG_WM_BASE => Some((ObjectKind::XdgWmBase, VERSION_XDG_WM_BASE)),
             _ => None,
         };
         let (kind, max_version) = match known {
@@ -1126,11 +1566,111 @@ impl Client {
             .unwrap_or(1)
     }
 
+    /// The `xdg_surface` bound to `surface`, if any.
+    fn xdg_surface_for(&self, surface: u32) -> Option<u32> {
+        self.xdg_surfaces
+            .iter()
+            .find(|(_, s)| s.surface == surface)
+            .map(|(id, _)| *id)
+    }
+
+    /// Tear down every xdg object attached to a `wl_surface`.
+    fn destroy_xdg_for_surface(&mut self, surface: u32) {
+        let xdgs: Vec<u32> = self
+            .xdg_surfaces
+            .iter()
+            .filter(|(_, s)| s.surface == surface)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in xdgs {
+            if let Some(role) = self.xdg_surfaces.get(&id).and_then(|s| s.role) {
+                self.xdg_toplevels.remove(&role);
+                self.objects.remove(&role);
+            }
+            self.xdg_surfaces.remove(&id);
+            self.objects.remove(&id);
+        }
+    }
+
+    /// The size a toplevel should be configured to.
+    ///
+    /// Prefer the last committed buffer, in window-geometry coordinates (so
+    /// divided by the surface's buffer scale). Before the first buffer, use the
+    /// output size: zero would mean "the compositor has no preference", and a
+    /// toolkit lays out far more predictably when told the panel size up front.
+    fn configure_size(&self, surface: u32, output: OutputInfo) -> (i32, i32) {
+        let state = self.surfaces.get(&surface);
+        let buffer = state.and_then(|s| s.current_buffer);
+        let scale = state.map(|s| s.buffer_scale.max(1)).unwrap_or(1);
+        if let Some(layout) = buffer
+            .and_then(|b| self.buffers.get(&b))
+            .map(|(_, layout, _)| *layout)
+        {
+            if layout.width > 0 && layout.height > 0 {
+                return (
+                    (layout.width / scale as u32).max(1) as i32,
+                    (layout.height / scale as u32).max(1) as i32,
+                );
+            }
+        }
+        (output.width as i32, output.height as i32)
+    }
+
+    /// Emit a configure sequence for a surface that has an xdg role and no
+    /// buffer yet.
+    ///
+    /// Exactly one sequence is outstanding at a time: the next one is only sent
+    /// after `ack_configure` consumed the previous serial. That is what makes
+    /// "one configure per ack cycle" true, and it is why the state keeps the
+    /// outstanding serial rather than a counter.
+    fn maybe_configure_xdg(
+        &mut self,
+        surface: u32,
+        output: OutputInfo,
+    ) -> Result<(), ProtocolError> {
+        let Some(xdg) = self.xdg_surface_for(surface) else {
+            return Ok(());
+        };
+        // A role must exist before the surface can be configured: a configure
+        // with no toplevel would be a sequence the client cannot act on.
+        let Some(role) = self.xdg_surfaces.get(&xdg).and_then(|s| s.role) else {
+            return Ok(());
+        };
+        if self
+            .xdg_surfaces
+            .get(&xdg)
+            .and_then(|s| s.awaiting_ack)
+            .is_some()
+        {
+            return Ok(());
+        }
+        let has_buffer = self
+            .surfaces
+            .get(&surface)
+            .map(|s| s.current_buffer.is_some())
+            .unwrap_or(false);
+        if has_buffer {
+            return Ok(());
+        }
+        let serial = self.serial;
+        self.serial = self.serial.wrapping_add(1);
+        // xdg_toplevel.configure must precede xdg_surface.configure: the latter
+        // is the event that closes the sequence.
+        let (w, h) = self.configure_size(surface, output);
+        self.emit(xdg_toplevel_configure_event(role, w, h, &[]))?;
+        self.emit(xdg_surface_configure_event(xdg, serial))?;
+        if let Some(s) = self.xdg_surfaces.get_mut(&xdg) {
+            s.awaiting_ack = Some(serial);
+        }
+        Ok(())
+    }
+
     /// Apply a `wl_surface.commit`.
     fn commit_surface(
         &mut self,
         surface: u32,
         state: &Arc<Mutex<CompositorState>>,
+        output: OutputInfo,
     ) -> Result<(), ProtocolError> {
         // The buffer stays current across commits: `attach` sets it and only a
         // later `attach` (or a null attach) replaces it. Taking it here would
@@ -1190,6 +1730,11 @@ impl Client {
             // We have copied everything we need, so the client may reuse it.
             self.emit(buffer_release_event(buffer_id))?;
         }
+
+        // An xdg surface commits its role state and asks to be configured
+        // before it draws. A commit with a buffer is a mapped update and needs
+        // no configure.
+        self.maybe_configure_xdg(surface, output)?;
 
         // Complete any frame callbacks requested on this surface.
         let callbacks = std::mem::take(&mut self.callbacks);
@@ -1366,6 +1911,43 @@ pub fn request_signature(kind: &ObjectKind, opcode: u16) -> Option<&'static str>
         (ObjectKind::Seat, seat_req::GET_TOUCH) => "n",
         (ObjectKind::Seat, seat_req::RELEASE) => "",
         (ObjectKind::Touch, touch_req::RELEASE) => "",
+        // `wl_region` requests are accepted and ignored: the object is tracked
+        // but clipping is not implemented.
+        (ObjectKind::Region, _) => "",
+        // xdg_wm_base
+        (ObjectKind::XdgWmBase, xdg_wm_base_req::DESTROY) => "",
+        (ObjectKind::XdgWmBase, xdg_wm_base_req::CREATE_POSITIONER) => "n",
+        (ObjectKind::XdgWmBase, xdg_wm_base_req::GET_XDG_SURFACE) => "no",
+        (ObjectKind::XdgWmBase, xdg_wm_base_req::PONG) => "u",
+        // xdg_positioner (version 1: no set_reactive/set_parent_size yet)
+        (ObjectKind::XdgPositioner, xdg_positioner_req::DESTROY) => "",
+        (ObjectKind::XdgPositioner, xdg_positioner_req::SET_SIZE) => "ii",
+        (ObjectKind::XdgPositioner, xdg_positioner_req::SET_ANCHOR_RECT) => "iiii",
+        (ObjectKind::XdgPositioner, xdg_positioner_req::SET_ANCHOR) => "u",
+        (ObjectKind::XdgPositioner, xdg_positioner_req::SET_GRAVITY) => "u",
+        (ObjectKind::XdgPositioner, xdg_positioner_req::SET_CONSTRAINT_ADJUSTMENT) => "u",
+        (ObjectKind::XdgPositioner, xdg_positioner_req::SET_OFFSET) => "ii",
+        // xdg_surface
+        (ObjectKind::XdgSurface, xdg_surface_req::DESTROY) => "",
+        (ObjectKind::XdgSurface, xdg_surface_req::GET_TOPLEVEL) => "n",
+        (ObjectKind::XdgSurface, xdg_surface_req::GET_POPUP) => "noo",
+        (ObjectKind::XdgSurface, xdg_surface_req::SET_WINDOW_GEOMETRY) => "iiii",
+        (ObjectKind::XdgSurface, xdg_surface_req::ACK_CONFIGURE) => "u",
+        // xdg_toplevel
+        (ObjectKind::XdgToplevel, xdg_toplevel_req::DESTROY) => "",
+        (ObjectKind::XdgToplevel, xdg_toplevel_req::SET_PARENT) => "o",
+        (ObjectKind::XdgToplevel, xdg_toplevel_req::SET_TITLE) => "s",
+        (ObjectKind::XdgToplevel, xdg_toplevel_req::SET_APP_ID) => "s",
+        (ObjectKind::XdgToplevel, xdg_toplevel_req::SHOW_WINDOW_MENU) => "ouii",
+        (ObjectKind::XdgToplevel, xdg_toplevel_req::MOVE) => "ou",
+        (ObjectKind::XdgToplevel, xdg_toplevel_req::RESIZE) => "ouu",
+        (ObjectKind::XdgToplevel, xdg_toplevel_req::SET_MAX_SIZE) => "ii",
+        (ObjectKind::XdgToplevel, xdg_toplevel_req::SET_MIN_SIZE) => "ii",
+        (ObjectKind::XdgToplevel, xdg_toplevel_req::SET_MAXIMIZED) => "",
+        (ObjectKind::XdgToplevel, xdg_toplevel_req::UNSET_MAXIMIZED) => "",
+        (ObjectKind::XdgToplevel, xdg_toplevel_req::SET_FULLSCREEN) => "o",
+        (ObjectKind::XdgToplevel, xdg_toplevel_req::UNSET_FULLSCREEN) => "",
+        (ObjectKind::XdgToplevel, xdg_toplevel_req::SET_MINIMIZED) => "",
         _ => return None,
     })
 }
@@ -1425,6 +2007,17 @@ mod tests {
         assert!(names.contains(&WL_SHM));
         assert!(names.contains(&WL_SEAT));
         assert!(names.contains(&WL_OUTPUT));
+        assert!(names.contains(&XDG_WM_BASE));
+
+        // A toolkit checks this version before it decides whether to use the
+        // stable xdg-shell at all, so the version is as load-bearing as the
+        // name. Popups and reactive positioners are version-gated, hence 1.
+        let xdg = server
+            .globals()
+            .iter()
+            .find(|g| g.interface == XDG_WM_BASE)
+            .unwrap();
+        assert_eq!(xdg.version, 1);
     }
 
     #[test]
@@ -1602,6 +2195,123 @@ mod tests {
         }
     }
 
+    /// Send a `wl_registry.bind`.
+    fn send_bind(c: &mut TestClient, registry: u32, name: u32, iface: &str, version: u32, id: u32) {
+        let mut e = wire::Encoder::begin(registry, registry_req::BIND);
+        e.put_uint(name)
+            .put_string(iface)
+            .put_uint(version)
+            .put_new_id(id);
+        c.send(e);
+    }
+
+    /// Read the registry's globals until a `wl_display.sync` round trip proves
+    /// the burst is over.
+    ///
+    /// Counting globals is fragile in exactly the way that bit this suite when
+    /// `xdg_wm_base` was added: a leftover `global` event was then decoded
+    /// against the next event's signature. A sync is ordered after every
+    /// global, so its `delete_id` is a real end marker.
+    fn drain_globals(c: &mut TestClient, registry: u32) -> Vec<Global> {
+        const SYNC_ID: u32 = 0x4000_0000;
+        let mut e = wire::Encoder::begin(1, display_req::GET_REGISTRY);
+        e.put_new_id(registry);
+        c.send(e);
+        let mut e = wire::Encoder::begin(1, display_req::SYNC);
+        e.put_new_id(SYNC_ID);
+        c.send(e);
+
+        let mut globals = Vec::new();
+        loop {
+            let (obj, op, body) = c.recv_raw();
+            if obj == registry && op == registry_ev::GLOBAL {
+                let args = wire::decode_body("usu", &body, &[]).unwrap();
+                globals.push(Global {
+                    name: args[0].as_u32().unwrap(),
+                    interface: args[1].as_str().unwrap().to_string(),
+                    version: args[2].as_u32().unwrap(),
+                });
+            }
+            if obj == 1 && op == display_ev::DELETE_ID {
+                return globals;
+            }
+        }
+    }
+
+    /// Read messages until `want` matches, skipping unrelated events such as
+    /// `wl_surface.enter`.
+    fn recv_until(
+        c: &mut TestClient,
+        want: impl Fn(u32, u16, &[u8]) -> bool,
+    ) -> (u32, u16, Vec<u8>) {
+        loop {
+            let (obj, op, body) = c.recv_raw();
+            if want(obj, op, &body) {
+                return (obj, op, body);
+            }
+        }
+    }
+
+    /// Bind `wl_compositor` (id 3) and `xdg_wm_base` (id 4).
+    fn bind_compositor_and_xdg(c: &mut TestClient) -> (u32, u32) {
+        let globals = drain_globals(c, 2);
+        let compositor = globals
+            .iter()
+            .find(|g| g.interface == WL_COMPOSITOR)
+            .expect("wl_compositor global")
+            .name;
+        let wm_base = globals
+            .iter()
+            .find(|g| g.interface == XDG_WM_BASE)
+            .expect("xdg_wm_base global")
+            .name;
+        send_bind(c, 2, compositor, WL_COMPOSITOR, VERSION_COMPOSITOR, 3);
+        send_bind(c, 2, wm_base, XDG_WM_BASE, VERSION_XDG_WM_BASE, 4);
+        (3, 4)
+    }
+
+    /// `wl_compositor.create_surface`.
+    fn create_surface(c: &mut TestClient, compositor: u32, id: u32) {
+        let mut e = wire::Encoder::begin(compositor, compositor_req::CREATE_SURFACE);
+        e.put_new_id(id);
+        c.send(e);
+    }
+
+    /// `wl_surface.commit`.
+    fn commit(c: &mut TestClient, surface: u32) {
+        let e = wire::Encoder::begin(surface, surface_req::COMMIT);
+        c.send(e);
+    }
+
+    /// Drive the full role chain (registry → compositor + xdg_wm_base →
+    /// wl_surface → xdg_surface → xdg_toplevel), commit once without a buffer,
+    /// and return the `xdg_surface.configure` serial.
+    fn open_toplevel(c: &mut TestClient) -> u32 {
+        let (compositor, wm_base) = bind_compositor_and_xdg(c);
+        create_surface(c, compositor, 5);
+
+        let mut e = wire::Encoder::begin(wm_base, xdg_wm_base_req::GET_XDG_SURFACE);
+        e.put_new_id(6).put_object(5);
+        c.send(e);
+        let mut e = wire::Encoder::begin(6, xdg_surface_req::GET_TOPLEVEL);
+        e.put_new_id(7);
+        c.send(e);
+        commit(c, 5);
+
+        let mut serial = None;
+        while serial.is_none() {
+            let (obj, op, body) = c.recv_raw();
+            if obj == 6 && op == xdg_surface_ev::CONFIGURE {
+                serial = Some(
+                    wire::decode_body("u", &body, &[]).unwrap()[0]
+                        .as_u32()
+                        .unwrap(),
+                );
+            }
+        }
+        serial.unwrap()
+    }
+
     /// Whether this round's pool descriptor is still open anywhere in the
     /// process, verified by inode **and** by the magic this round wrote into
     /// the pool.
@@ -1662,33 +2372,16 @@ mod tests {
 
         /// Run the handshake up to a bound wl_shm, draining every global.
         fn bind_shm(c: &mut TestClient) {
-            let mut e = wire::Encoder::begin(1, display_req::GET_REGISTRY);
-            e.put_new_id(2);
-            c.send(e);
-            // Every global is drained; binding before the server has finished
-            // announcing them would leave later events to be mistaken for
+            // Every global is drained before binding; binding while the burst
+            // is still arriving would leave later events to be mistaken for
             // replies.
-            let mut shm_name = None;
-            let mut seen = 0;
-            while shm_name.is_none() || seen < 4 {
-                let (obj, op, body) = c.recv_raw();
-                if obj == 2 && op == registry_ev::GLOBAL {
-                    let args = wire::decode_body("usu", &body, &[]).unwrap();
-                    if args[1].as_str() == Some(WL_SHM) {
-                        shm_name = args[0].as_u32();
-                    }
-                    seen += 1;
-                    if seen >= 4 && shm_name.is_some() {
-                        break;
-                    }
-                }
-            }
-            let mut e = wire::Encoder::begin(2, registry_req::BIND);
-            e.put_uint(shm_name.unwrap())
-                .put_string(WL_SHM)
-                .put_uint(VERSION_SHM)
-                .put_new_id(3);
-            c.send(e);
+            let globals = drain_globals(c, 2);
+            let shm_name = globals
+                .iter()
+                .find(|g| g.interface == WL_SHM)
+                .expect("wl_shm global")
+                .name;
+            send_bind(c, 2, shm_name, WL_SHM, VERSION_SHM, 3);
             // Drain the two format events.
             let _ = c.recv("u");
             let _ = c.recv("u");
@@ -1819,48 +2512,20 @@ mod tests {
 
         let mut client = TestClient::connect(&path);
 
-        // 1. wl_display.get_registry
-        let mut e = wire::Encoder::begin(1, display_req::GET_REGISTRY);
-        e.put_new_id(2);
-        client.send(e);
-
-        // 2. Read the globals until the compositor and shm appear.
-        let mut compositor_name = None;
-        let mut shm_name = None;
-        let mut registry_done = false;
-        while !registry_done {
-            let (obj, op, body) = client.recv_raw();
-            if obj == 2 && op == registry_ev::GLOBAL {
-                let args = wire::decode_body("usu", &body, &[]).unwrap();
-                let name = args[0].as_u32().unwrap();
-                let iface = args[1].as_str().unwrap().to_string();
-                match iface.as_str() {
-                    WL_COMPOSITOR => compositor_name = Some(name),
-                    WL_SHM => shm_name = Some(name),
-                    _ => {}
-                }
-            }
-            // Four globals are advertised; after reading them all we can bind.
-            if compositor_name.is_some() && shm_name.is_some() {
-                registry_done = true;
-            }
-        }
+        // 1–2. Registry, globals, and the two globals this surface needs.
+        let globals = drain_globals(&mut client, 2);
+        let compositor_name = globals
+            .iter()
+            .find(|g| g.interface == WL_COMPOSITOR)
+            .unwrap()
+            .name;
+        let shm_name = globals.iter().find(|g| g.interface == WL_SHM).unwrap().name;
 
         // 3. Bind wl_compositor -> id 3
-        let mut e = wire::Encoder::begin(2, registry_req::BIND);
-        e.put_uint(compositor_name.unwrap())
-            .put_string(WL_COMPOSITOR)
-            .put_uint(4)
-            .put_new_id(3);
-        client.send(e);
+        send_bind(&mut client, 2, compositor_name, WL_COMPOSITOR, 4, 3);
 
         // 4. Bind wl_shm -> id 4, and read the two format events.
-        let mut e = wire::Encoder::begin(2, registry_req::BIND);
-        e.put_uint(shm_name.unwrap())
-            .put_string(WL_SHM)
-            .put_uint(1)
-            .put_new_id(4);
-        client.send(e);
+        send_bind(&mut client, 2, shm_name, WL_SHM, 1, 4);
         let mut formats = Vec::new();
         while formats.len() < 2 {
             let (obj, op, body) = client.recv_raw();
@@ -1979,25 +2644,9 @@ mod tests {
         let mut client = TestClient::connect(&path);
 
         // Get registry and bind shm.
-        let mut e = wire::Encoder::begin(1, display_req::GET_REGISTRY);
-        e.put_new_id(2);
-        client.send(e);
-        let mut shm_name = None;
-        for _ in 0..4 {
-            let (obj, op, body) = client.recv_raw();
-            if obj == 2 && op == registry_ev::GLOBAL {
-                let args = wire::decode_body("usu", &body, &[]).unwrap();
-                if args[1].as_str() == Some(WL_SHM) {
-                    shm_name = args[0].as_u32();
-                }
-            }
-        }
-        let mut e = wire::Encoder::begin(2, registry_req::BIND);
-        e.put_uint(shm_name.unwrap())
-            .put_string(WL_SHM)
-            .put_uint(1)
-            .put_new_id(4);
-        client.send(e);
+        let globals = drain_globals(&mut client, 2);
+        let shm_name = globals.iter().find(|g| g.interface == WL_SHM).unwrap().name;
+        send_bind(&mut client, 2, shm_name, WL_SHM, 1, 4);
         for _ in 0..2 {
             client.recv_raw();
         }
@@ -2060,6 +2709,415 @@ mod tests {
             closed,
             "the server must close the connection after the error"
         );
+
+        server.shutdown();
+    }
+
+    // ─── xdg-shell ───────────────────────────────────────────────────────────
+
+    /// A configure sequence must be `xdg_toplevel.configure` first and
+    /// `xdg_surface.configure` last, with a serial the client can ack.
+    #[test]
+    fn xdg_toplevel_is_configured_after_a_bufferless_commit() {
+        let path = temp_socket("xdg-configure");
+        let output = OutputInfo {
+            width: 720,
+            height: 1280,
+            refresh_mhz: 60_000,
+        };
+        let server = spawn_server(path.clone(), output);
+        let mut client = TestClient::connect(&path);
+        let (compositor, wm_base) = bind_compositor_and_xdg(&mut client);
+        create_surface(&mut client, compositor, 5);
+
+        let mut e = wire::Encoder::begin(wm_base, xdg_wm_base_req::GET_XDG_SURFACE);
+        e.put_new_id(6).put_object(5);
+        client.send(e);
+        let mut e = wire::Encoder::begin(6, xdg_surface_req::GET_TOPLEVEL);
+        e.put_new_id(7);
+        client.send(e);
+        commit(&mut client, 5);
+
+        // Collect the two configure events in arrival order (skipping the
+        // surface.enter sent at surface creation).
+        let mut sequence = Vec::new();
+        while sequence.len() < 2 {
+            let (obj, op, body) = client.recv_raw();
+            if op == xdg_toplevel_ev::CONFIGURE && obj == 7 {
+                sequence.push(("toplevel", body));
+            } else if op == xdg_surface_ev::CONFIGURE && obj == 6 {
+                sequence.push(("surface", body));
+            }
+        }
+        assert_eq!(
+            sequence[0].0, "toplevel",
+            "xdg_toplevel.configure must precede xdg_surface.configure"
+        );
+        assert_eq!(sequence[1].0, "surface");
+
+        let args = wire::decode_body("iia", &sequence[0].1, &[]).unwrap();
+        assert_eq!(
+            args[0].as_i32(),
+            Some(720),
+            "configured to the output width"
+        );
+        assert_eq!(args[1].as_i32(), Some(1280));
+        assert!(
+            args[2].as_array().unwrap().is_empty(),
+            "no window state is claimed"
+        );
+
+        let serial = wire::decode_body("u", &sequence[1].1, &[]).unwrap()[0]
+            .as_u32()
+            .unwrap();
+        assert!(serial > 0, "configure carries a usable serial");
+
+        server.shutdown();
+    }
+
+    /// One configure per ack cycle: a second bufferless commit while the first
+    /// configure is unacked must not send another one, and an ack must open the
+    /// door for exactly one new configure with a fresh serial.
+    #[test]
+    fn xdg_configure_is_sent_once_per_ack_cycle() {
+        const SYNC_ID: u32 = 0x4000_0000;
+        let path = temp_socket("xdg-ack");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let mut client = TestClient::connect(&path);
+        let first = open_toplevel(&mut client);
+
+        // A second bufferless commit before acking must not configure again.
+        commit(&mut client, 5);
+        let mut e = wire::Encoder::begin(6, xdg_surface_req::ACK_CONFIGURE);
+        e.put_uint(first);
+        client.send(e);
+        commit(&mut client, 5);
+
+        // A sync after the ack+commit bounds the window: any configure the
+        // server emitted for the second commit arrives before the sync reply.
+        let mut e = wire::Encoder::begin(1, display_req::SYNC);
+        e.put_new_id(SYNC_ID);
+        client.send(e);
+
+        let mut serials = Vec::new();
+        loop {
+            let (obj, op, body) = client.recv_raw();
+            if obj == 6 && op == xdg_surface_ev::CONFIGURE {
+                serials.push(
+                    wire::decode_body("u", &body, &[]).unwrap()[0]
+                        .as_u32()
+                        .unwrap(),
+                );
+            }
+            if obj == 1 && op == display_ev::DELETE_ID {
+                break;
+            }
+        }
+        assert_eq!(
+            serials.len(),
+            1,
+            "exactly one configure per ack cycle, got {serials:?}"
+        );
+        assert_ne!(serials[0], first, "the new cycle uses a new serial");
+
+        server.shutdown();
+    }
+
+    /// Acking a serial that was never sent is `xdg_surface.invalid_serial`, and
+    /// the offending object named in `wl_display.error` is the xdg_surface.
+    #[test]
+    fn xdg_ack_with_an_unknown_serial_is_a_protocol_error() {
+        let path = temp_socket("xdg-badack");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let mut client = TestClient::connect(&path);
+        let serial = open_toplevel(&mut client);
+
+        let mut e = wire::Encoder::begin(6, xdg_surface_req::ACK_CONFIGURE);
+        e.put_uint(serial.wrapping_add(7));
+        client.send(e);
+
+        let (obj, op, body) = recv_until(&mut client, |o, op, _| o == 1 && op == display_ev::ERROR);
+        assert_eq!((obj, op), (1, display_ev::ERROR));
+        let args = wire::decode_body("ous", &body, &[]).unwrap();
+        assert_eq!(args[0].as_u32(), Some(6), "error names the xdg_surface");
+        assert_eq!(
+            args[1].as_u32(),
+            Some(xdg_surface_error::INVALID_SERIAL),
+            "code is invalid_serial"
+        );
+
+        server.shutdown();
+    }
+
+    /// A ping emitted by the compositor reaches the client, and the client's
+    /// pong is accepted: the connection still answers a later sync.
+    #[test]
+    fn xdg_ping_is_answered_by_pong_without_an_error() {
+        const SYNC_ID: u32 = 0x4000_0000;
+        let path = temp_socket("xdg-ping");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let mut client = TestClient::connect(&path);
+        let (_compositor, wm_base) = bind_compositor_and_xdg(&mut client);
+
+        // This is the first connection to a fresh server, so its id is 1.
+        server
+            .ping(1, wm_base, 4242)
+            .expect("the compositor can reach a connected client");
+
+        let (obj, op, body) = recv_until(&mut client, |o, op, _| {
+            o == wm_base && op == xdg_wm_base_ev::PING
+        });
+        assert_eq!((obj, op), (wm_base, xdg_wm_base_ev::PING));
+        assert_eq!(
+            wire::decode_body("u", &body, &[]).unwrap()[0].as_u32(),
+            Some(4242)
+        );
+
+        let mut e = wire::Encoder::begin(wm_base, xdg_wm_base_req::PONG);
+        e.put_uint(4242);
+        client.send(e);
+        let mut e = wire::Encoder::begin(1, display_req::SYNC);
+        e.put_new_id(SYNC_ID);
+        client.send(e);
+
+        // If the pong had been rejected the server would have closed the
+        // connection after a display error instead of completing this sync.
+        let (obj, op, _) = recv_until(&mut client, |o, op, _| {
+            o == 1 && op == display_ev::DELETE_ID
+        });
+        assert_eq!((obj, op), (1, display_ev::DELETE_ID));
+
+        server.shutdown();
+    }
+
+    /// A client over an in-memory socket pair, for dispatch-level tests that do
+    /// not need the accept loop.
+    fn bare_client() -> (Client, UnixStream) {
+        let (server_side, client_side) = UnixStream::pair().unwrap();
+        let write = Arc::new(Mutex::new(server_side.try_clone().unwrap()));
+        let mut c = Client {
+            id: 1,
+            stream: server_side,
+            write,
+            objects: HashMap::new(),
+            surfaces: HashMap::new(),
+            pools: HashMap::new(),
+            buffers: HashMap::new(),
+            callbacks: Vec::new(),
+            bound: Vec::new(),
+            xdg_surfaces: HashMap::new(),
+            xdg_toplevels: HashMap::new(),
+            xdg_positioners: HashMap::new(),
+            last_pong: None,
+            serial: 0,
+        };
+        c.objects.insert(1, ObjectKind::Display);
+        (c, client_side)
+    }
+
+    fn dispatch_request(
+        c: &mut Client,
+        object: u32,
+        opcode: u16,
+        args: Vec<Arg>,
+    ) -> Result<(), ProtocolError> {
+        let state = Arc::new(Mutex::new(CompositorState::default()));
+        c.dispatch(
+            Request {
+                object,
+                opcode,
+                args,
+                fds: Vec::new(),
+            },
+            &state,
+            &[],
+            OutputInfo::default(),
+        )
+    }
+
+    /// Dispatch-level assertions: metadata is really stored, and destroying a
+    /// role or its xdg_surface leaves no id naming a dead object.
+    #[test]
+    fn xdg_toplevel_metadata_is_stored_and_destroy_clears_the_chain() {
+        let (mut c, _peer) = bare_client();
+        c.objects.insert(3, ObjectKind::Compositor);
+        dispatch_request(
+            &mut c,
+            3,
+            compositor_req::CREATE_SURFACE,
+            vec![Arg::NewId(5)],
+        )
+        .unwrap();
+
+        c.objects.insert(4, ObjectKind::XdgWmBase);
+        dispatch_request(
+            &mut c,
+            4,
+            xdg_wm_base_req::GET_XDG_SURFACE,
+            vec![Arg::NewId(6), Arg::Object(5)],
+        )
+        .unwrap();
+        dispatch_request(
+            &mut c,
+            6,
+            xdg_surface_req::GET_TOPLEVEL,
+            vec![Arg::NewId(7)],
+        )
+        .unwrap();
+
+        dispatch_request(
+            &mut c,
+            7,
+            xdg_toplevel_req::SET_TITLE,
+            vec![Arg::Str("Notes".into())],
+        )
+        .unwrap();
+        dispatch_request(
+            &mut c,
+            7,
+            xdg_toplevel_req::SET_APP_ID,
+            vec![Arg::Str("org.onuron.notes".into())],
+        )
+        .unwrap();
+        dispatch_request(
+            &mut c,
+            7,
+            xdg_toplevel_req::SET_MIN_SIZE,
+            vec![Arg::Int(320), Arg::Int(240)],
+        )
+        .unwrap();
+        dispatch_request(
+            &mut c,
+            7,
+            xdg_toplevel_req::SET_MAX_SIZE,
+            vec![Arg::Int(1920), Arg::Int(1080)],
+        )
+        .unwrap();
+
+        {
+            let t = &c.xdg_toplevels[&7];
+            assert_eq!(t.xdg_surface, 6);
+            assert_eq!(t.title, "Notes");
+            assert_eq!(t.app_id, "org.onuron.notes");
+            assert_eq!(t.min_size, (320, 240));
+            assert_eq!(t.max_size, (1920, 1080));
+        }
+
+        // A second role object on the same xdg_surface is refused.
+        let err = dispatch_request(
+            &mut c,
+            6,
+            xdg_surface_req::GET_TOPLEVEL,
+            vec![Arg::NewId(8)],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, xdg_surface_error::ALREADY_CONSTRUCTED);
+
+        // Popups are refused loudly rather than silently half-implemented.
+        let err = dispatch_request(
+            &mut c,
+            6,
+            xdg_surface_req::GET_POPUP,
+            vec![Arg::NewId(9), Arg::Object(0), Arg::Object(0)],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, display_error::INVALID_METHOD);
+
+        // A same-surface xdg_surface is the wm_base `role` error.
+        let err = dispatch_request(
+            &mut c,
+            4,
+            xdg_wm_base_req::GET_XDG_SURFACE,
+            vec![Arg::NewId(10), Arg::Object(5)],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, xdg_wm_base_error::ROLE);
+
+        // A positioner is accepted, validated, and destroyable.
+        dispatch_request(
+            &mut c,
+            4,
+            xdg_wm_base_req::CREATE_POSITIONER,
+            vec![Arg::NewId(11)],
+        )
+        .unwrap();
+        dispatch_request(
+            &mut c,
+            11,
+            xdg_positioner_req::SET_SIZE,
+            vec![Arg::Int(100), Arg::Int(50)],
+        )
+        .unwrap();
+        assert_eq!(c.xdg_positioners[&11].size, (100, 50));
+        let err = dispatch_request(
+            &mut c,
+            11,
+            xdg_positioner_req::SET_SIZE,
+            vec![Arg::Int(0), Arg::Int(50)],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, xdg_positioner_error::INVALID_INPUT);
+        dispatch_request(&mut c, 11, xdg_positioner_req::DESTROY, vec![]).unwrap();
+        assert!(c.objects.get(&11).is_none());
+
+        // Destroying the wm_base while an xdg_surface it created is alive is
+        // defunct_surfaces.
+        let err = dispatch_request(&mut c, 4, xdg_wm_base_req::DESTROY, vec![]).unwrap_err();
+        assert_eq!(err.code, xdg_wm_base_error::DEFUNCT_SURFACES);
+
+        // Destroying the toplevel removes the role and its id; using the old
+        // id is an unknown-object error, never a stale lookup.
+        dispatch_request(&mut c, 7, xdg_toplevel_req::DESTROY, vec![]).unwrap();
+        assert!(c.objects.get(&7).is_none());
+        assert!(c.xdg_toplevels.get(&7).is_none());
+        assert_eq!(c.xdg_surfaces[&6].role, None);
+        let err = dispatch_request(
+            &mut c,
+            7,
+            xdg_toplevel_req::SET_TITLE,
+            vec![Arg::Str("late".into())],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, display_error::INVALID_OBJECT);
+
+        // Double destroy of the xdg_surface is an error too.
+        dispatch_request(&mut c, 6, xdg_surface_req::DESTROY, vec![]).unwrap();
+        let err = dispatch_request(&mut c, 6, xdg_surface_req::DESTROY, vec![]).unwrap_err();
+        assert_eq!(err.code, display_error::INVALID_OBJECT);
+
+        // With no children left, the wm_base can be destroyed.
+        dispatch_request(&mut c, 4, xdg_wm_base_req::DESTROY, vec![]).unwrap();
+        assert!(c.objects.get(&4).is_none());
+    }
+
+    /// Destroying an xdg_toplevel must not leave the xdg_surface configured
+    /// against a dead role: the next bufferless commit has to start a fresh
+    /// configure cycle.
+    #[test]
+    fn xdg_role_destroy_resets_the_configure_cycle() {
+        let path = temp_socket("xdg-recreate");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let mut client = TestClient::connect(&path);
+        let first = open_toplevel(&mut client);
+
+        // Destroy the role, create a new one on the same xdg_surface, and
+        // commit again: the client must be configured without first acking the
+        // old serial.
+        let e = wire::Encoder::begin(7, xdg_toplevel_req::DESTROY);
+        client.send(e);
+        let mut e = wire::Encoder::begin(6, xdg_surface_req::GET_TOPLEVEL);
+        e.put_new_id(8);
+        client.send(e);
+        commit(&mut client, 5);
+
+        let (obj, op, body) = recv_until(&mut client, |o, op, _| {
+            o == 6 && op == xdg_surface_ev::CONFIGURE
+        });
+        assert_eq!((obj, op), (6, xdg_surface_ev::CONFIGURE));
+        let second = wire::decode_body("u", &body, &[]).unwrap()[0]
+            .as_u32()
+            .unwrap();
+        assert_ne!(second, first);
 
         server.shutdown();
     }
