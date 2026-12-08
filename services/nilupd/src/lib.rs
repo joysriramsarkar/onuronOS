@@ -1031,6 +1031,14 @@ impl VerifiedUpdate {
         }
     }
 
+    /// The publisher key that signed the verified manifest, when present.
+    pub fn public_key_hex(&self) -> Option<&str> {
+        match self {
+            VerifiedUpdate::Image(m) => m.public_key_hex.as_deref(),
+            VerifiedUpdate::Payload(m) => m.public_key_hex.as_deref(),
+        }
+    }
+
     /// The digest the next update's `current_image_sha256` must name.
     pub fn digest(&self) -> Result<String, String> {
         match self {

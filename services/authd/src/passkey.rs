@@ -214,8 +214,9 @@ impl PasskeyStore {
             .map_err(|_| "invalid signature length".to_string())?;
         let sig = Signature::from_bytes(&sig_arr);
 
-        let mut signed_msg =
-            Vec::with_capacity(assertion.authenticator_data.len() + assertion.client_data_hash.len());
+        let mut signed_msg = Vec::with_capacity(
+            assertion.authenticator_data.len() + assertion.client_data_hash.len(),
+        );
         signed_msg.extend_from_slice(&assertion.authenticator_data);
         signed_msg.extend_from_slice(&assertion.client_data_hash);
 

@@ -1,3 +1,16 @@
-;; policy/90-neverallow.cil — Inviolate Security Constitution
-;; Apps can never modify immutable /system binaries
-(neverallow nilos_app_t nilinit_t (process (transition)))
+;; policy/90-neverallow.cil — Inviolate security constraints.
+;;
+;; These are compile-time checks: secilc refuses a policy that grants any of
+;; them. The app domain currently has no allow rules at all, so every rule
+;; below holds trivially; they exist to constrain the app model as it is
+;; implemented (ADR-0031).
+
+;; Apps never transition into PID 1.
+(neverallow nilos_app_t init_t (process (transition)))
+
+;; Apps never get raw device access, including input and block devices.
+(neverallow nilos_app_t device_t (chr_file (open read write ioctl)))
+(neverallow nilos_app_t input_dev_t (chr_file (open read ioctl)))
+
+;; Apps never write the native data store (their own data is a different type).
+(neverallow nilos_app_t nilos_data_t (file (write create unlink rename)))

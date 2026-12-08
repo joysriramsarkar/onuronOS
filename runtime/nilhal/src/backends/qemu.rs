@@ -1,5 +1,6 @@
 // runtime/nilhal/src/backends/qemu.rs — QEMU / Simulated Hardware Backend
 use crate::traits::*;
+use crate::value::{CapabilityMatrix, HalValue, Provenance};
 
 pub struct QemuDisplay {
     width: u32,
@@ -42,6 +43,18 @@ impl DisplayHal for QemuDisplay {
     fn get_brightness(&self) -> u8 {
         self.brightness
     }
+
+    fn dimensions_status(&self) -> HalValue<(u32, u32)> {
+        HalValue::Simulated((self.width, self.height))
+    }
+
+    fn refresh_rate_status(&self) -> HalValue<u32> {
+        HalValue::Simulated(self.refresh_rate)
+    }
+
+    fn brightness_status(&self) -> HalValue<u8> {
+        HalValue::Simulated(self.brightness)
+    }
 }
 
 pub struct QemuInput {
@@ -67,6 +80,10 @@ impl InputHal for QemuInput {
     fn send_event(&mut self, event: HalInputEvent) -> Result<(), HalError> {
         self.queue.push(event);
         Ok(())
+    }
+
+    fn input_status(&self) -> HalValue<InputSource> {
+        HalValue::Simulated(InputSource::default())
     }
 }
 
@@ -310,4 +327,19 @@ impl SensorHal for QemuSensors {
     fn get_gps_coordinates(&self) -> Option<(f64, f64, f32)> {
         Some((22.5726, 88.3639, 11.0)) // Kolkata coordinates as default lab test location
     }
+}
+
+// ─── Capability matrix ──────────────────────────────────────────────────────
+
+/// QEMU is a simulator: every value is fabricated on purpose, never telemetry.
+pub fn capability_matrix() -> CapabilityMatrix {
+    let mut matrix = CapabilityMatrix::new(crate::backends::BackendType::Qemu.to_string());
+    for subsystem in crate::backends::fake::SUBSYSTEMS {
+        matrix = matrix.with(
+            *subsystem,
+            Provenance::Simulated,
+            "QEMU/simulated backend; values are virtual, not device readings",
+        );
+    }
+    matrix
 }

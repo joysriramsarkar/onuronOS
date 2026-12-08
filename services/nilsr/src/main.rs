@@ -56,7 +56,6 @@ pub struct SrStatusInfo {
     pub lang: String,
 }
 
-
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct AccessibilityNode {
     pub id: u64,
@@ -314,10 +313,9 @@ impl ScreenReaderService {
                     self.on_focus_node(&req.node);
                     nilsd::ipc::json_frame(SR_STATUS_INFO, frame.request_id, &self.status_info())
                 }
-                Err(e) => nilsd::ipc::error_frame(
-                    frame.request_id,
-                    format!("invalid focus payload: {e}"),
-                ),
+                Err(e) => {
+                    nilsd::ipc::error_frame(frame.request_id, format!("invalid focus payload: {e}"))
+                }
             },
             SR_NEXT => nilsd::ipc::json_frame(
                 SR_ANNOUNCEMENT,

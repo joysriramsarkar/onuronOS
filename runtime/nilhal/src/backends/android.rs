@@ -1,6 +1,7 @@
 // runtime/nilhal/src/backends/android.rs — Android Hosted Backend (Samsung Galaxy S25 / Android Mobile Runtime)
 #![allow(dead_code)]
 use crate::traits::*;
+use crate::value::{CapabilityMatrix, HalValue, Provenance};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -106,6 +107,19 @@ impl DisplayHal for AndroidDisplay {
     fn get_brightness(&self) -> u8 {
         self.brightness
     }
+
+    fn dimensions_status(&self) -> HalValue<(u32, u32)> {
+        // Hardcoded S25 panel specs; the bridge is not queried.
+        HalValue::Simulated((self.width, self.height))
+    }
+
+    fn refresh_rate_status(&self) -> HalValue<u32> {
+        HalValue::Simulated(self.refresh_rate)
+    }
+
+    fn brightness_status(&self) -> HalValue<u8> {
+        HalValue::Simulated(self.brightness)
+    }
 }
 
 pub struct AndroidInput {
@@ -138,6 +152,10 @@ impl InputHal for AndroidInput {
         } else {
             Err(HalError::HardwareBusy)
         }
+    }
+
+    fn input_status(&self) -> HalValue<InputSource> {
+        HalValue::Simulated(InputSource::default())
     }
 }
 
@@ -512,6 +530,22 @@ impl SensorHal for AndroidSensors {
     fn get_gps_coordinates(&self) -> Option<(f64, f64, f32)> {
         Some((22.5726, 88.3639, 12.0))
     }
+}
+
+// ─── Capability matrix ──────────────────────────────────────────────────────
+
+/// The Android-host backend is a scaffold: it answers from hardcoded specs and
+/// in-memory queues, so every entry is `Simulated`, not `Available`.
+pub fn capability_matrix() -> CapabilityMatrix {
+    let mut matrix = CapabilityMatrix::new(crate::backends::BackendType::Android.to_string());
+    for subsystem in crate::backends::fake::SUBSYSTEMS {
+        matrix = matrix.with(
+            *subsystem,
+            Provenance::Simulated,
+            "Android host bridge scaffold; values are hardcoded or in-memory, no bridge request is made",
+        );
+    }
+    matrix
 }
 
 #[cfg(test)]

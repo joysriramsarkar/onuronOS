@@ -21,10 +21,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-use crate::{verify_image, verify_manifest_trust, UpdateManifest, MAX_IMAGE_BYTES, MAX_MANIFEST_BYTES};
 use crate::payload::{
-    verify_payload, verify_payload_manifest_bytes, MAX_PAYLOAD_MANIFEST_BYTES,
-    PAYLOAD_FILES_DIR, PAYLOAD_MANIFEST_FILE,
+    verify_payload, verify_payload_manifest_bytes, MAX_PAYLOAD_MANIFEST_BYTES, PAYLOAD_FILES_DIR,
+    PAYLOAD_MANIFEST_FILE,
+};
+use crate::{
+    verify_image, verify_manifest_trust, UpdateManifest, MAX_IMAGE_BYTES, MAX_MANIFEST_BYTES,
 };
 use nilpkg::durable::{sync_dir, write_file_atomic};
 
@@ -69,7 +71,9 @@ fn validate_url(url: &str, allow_insecure: bool) -> Result<(), String> {
             "Refusing to fetch over insecure URL '{url}': use HTTPS or pass --allow-insecure"
         ));
     }
-    Err(format!("Unsupported URL scheme in '{url}': expected https://"))
+    Err(format!(
+        "Unsupported URL scheme in '{url}': expected https://"
+    ))
 }
 
 /// Derive the image URL from a manifest URL when no explicit `--image` URL was given.
@@ -89,7 +93,11 @@ pub fn derive_image_url(manifest_url: &str) -> String {
     }
 }
 
-fn read_bounded_bytes(response: ureq::Response, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
+fn read_bounded_bytes(
+    response: ureq::Response,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
     let mut reader = response.into_reader();
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -114,7 +122,11 @@ fn next_staging_dir(staging_root: &Path) -> PathBuf {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    staging_root.join(format!(".nilupd-fetch-{}-{}-{seq}", std::process::id(), nanos))
+    staging_root.join(format!(
+        ".nilupd-fetch-{}-{}-{seq}",
+        std::process::id(),
+        nanos
+    ))
 }
 
 /// Fetch a signed update manifest and image over HTTPS, verify signature,
@@ -127,7 +139,14 @@ pub fn fetch_update(
     key_dir: &Path,
     opts: &FetchUpdateOptions,
 ) -> Result<FetchedUpdate, String> {
-    fetch_update_with_agent(default_agent(), manifest_url, image_url, staging_root, key_dir, opts)
+    fetch_update_with_agent(
+        default_agent(),
+        manifest_url,
+        image_url,
+        staging_root,
+        key_dir,
+        opts,
+    )
 }
 
 /// Same as [`fetch_update`], using a caller-provided [`ureq::Agent`] (used in tests
@@ -153,7 +172,9 @@ pub fn fetch_update_with_agent(
         .map_err(|e| format!("Failed to fetch update manifest {manifest_url}: {e}"))?;
     let m_status = manifest_resp.status();
     if !(200..300).contains(&m_status) {
-        return Err(format!("HTTP {m_status} fetching update manifest {manifest_url}"));
+        return Err(format!(
+            "HTTP {m_status} fetching update manifest {manifest_url}"
+        ));
     }
     let manifest_bytes = read_bounded_bytes(manifest_resp, MAX_MANIFEST_BYTES, "Update manifest")?;
     let manifest: UpdateManifest = serde_json::from_slice(&manifest_bytes)
@@ -168,8 +189,12 @@ pub fn fetch_update_with_agent(
     fs::create_dir_all(staging_root)
         .map_err(|e| format!("Could not create update staging root: {e}"))?;
     let staging_dir = next_staging_dir(staging_root);
-    fs::create_dir_all(&staging_dir)
-        .map_err(|e| format!("Could not create staging dir {}: {e}", staging_dir.display()))?;
+    fs::create_dir_all(&staging_dir).map_err(|e| {
+        format!(
+            "Could not create staging dir {}: {e}",
+            staging_dir.display()
+        )
+    })?;
 
     let outcome = (|| -> Result<FetchedUpdate, String> {
         // 3. Stream the image payload to disk while computing SHA-256.
@@ -300,15 +325,18 @@ pub fn fetch_payload_with_agent(
             "HTTP {status} fetching payload manifest {manifest_url}"
         ));
     }
-    let manifest_bytes =
-        read_bounded_bytes(resp, MAX_PAYLOAD_MANIFEST_BYTES, "Payload manifest")?;
+    let manifest_bytes = read_bounded_bytes(resp, MAX_PAYLOAD_MANIFEST_BYTES, "Payload manifest")?;
     let manifest = verify_payload_manifest_bytes(&manifest_bytes, key_dir)?;
 
     fs::create_dir_all(staging_root)
         .map_err(|e| format!("Could not create update staging root: {e}"))?;
     let staging_dir = next_staging_dir(staging_root);
-    fs::create_dir_all(&staging_dir)
-        .map_err(|e| format!("Could not create staging dir {}: {e}", staging_dir.display()))?;
+    fs::create_dir_all(&staging_dir).map_err(|e| {
+        format!(
+            "Could not create staging dir {}: {e}",
+            staging_dir.display()
+        )
+    })?;
 
     let outcome = (|| -> Result<PathBuf, String> {
         let manifest_path = staging_dir.join(PAYLOAD_MANIFEST_FILE);
@@ -389,7 +417,8 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            let p = std::env::temp_dir().join(format!("nilupd-fetch-{label}-{}-{n}", std::process::id()));
+            let p = std::env::temp_dir()
+                .join(format!("nilupd-fetch-{label}-{}-{n}", std::process::id()));
             fs::create_dir_all(&p).unwrap();
             Self(p)
         }
@@ -567,7 +596,9 @@ mod tests {
             None,
             tmp.path(),
             tmp.path(),
-            &FetchUpdateOptions { allow_insecure: true },
+            &FetchUpdateOptions {
+                allow_insecure: true,
+            },
         )
         .unwrap_err();
         assert!(err2.contains("Unsupported URL scheme"));
@@ -646,7 +677,10 @@ mod tests {
         let agent = test_agent(srv.cert_der);
 
         // 1. Untrusted signer rejected before image download
-        let u_url = format!("https://127.0.0.1:{}/untrusted/update.json", srv.addr.port());
+        let u_url = format!(
+            "https://127.0.0.1:{}/untrusted/update.json",
+            srv.addr.port()
+        );
         assert!(fetch_update_with_agent(
             agent.clone(),
             &u_url,
@@ -809,7 +843,9 @@ mod tests {
             None,
             &staging,
             &keys,
-            &FetchUpdateOptions { allow_insecure: true },
+            &FetchUpdateOptions {
+                allow_insecure: true,
+            },
         )
         .expect("fetch payload");
         assert!(staged.join("payload.json").is_file());
@@ -834,7 +870,10 @@ mod tests {
         let (manifest, _) = signed_payload_bytes(&sk, files);
         let base = spawn_http_server(vec![
             ("/payload.json".to_string(), manifest),
-            ("/files/etc/os-release".to_string(), b"NAME=EvilOS!!\n".to_vec()),
+            (
+                "/files/etc/os-release".to_string(),
+                b"NAME=EvilOS!!\n".to_vec(),
+            ),
         ]);
 
         let err = fetch_payload(
@@ -842,7 +881,9 @@ mod tests {
             None,
             &staging,
             &keys,
-            &FetchUpdateOptions { allow_insecure: true },
+            &FetchUpdateOptions {
+                allow_insecure: true,
+            },
         )
         .unwrap_err();
         assert!(err.contains("SHA-256"), "unexpected error: {err}");
@@ -851,5 +892,4 @@ mod tests {
             .unwrap_or_default();
         assert!(leftovers.is_empty(), "staging not cleaned: {leftovers:?}");
     }
-
 }

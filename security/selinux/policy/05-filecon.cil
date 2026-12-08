@@ -1,0 +1,57 @@
+;; policy/05-filecon.cil — File contexts (the source of the generated
+;; file_contexts file; secilc -f writes them out).
+;;
+;; These labels cover exactly the paths the native services touch. They are
+;; applied at image-build time (setfiles/restorecon are not wired yet), so a
+;; running image without labeling still sees the filesystem-default types.
+
+;; --- PID 1 / init -----------------------------------------------------------
+(filecon "/init" any (system_u object_r init_exec_t ((s0) (s0))))
+(filecon "/sbin/init" any (system_u object_r init_exec_t ((s0) (s0))))
+(filecon "/usr/bin/nilinit" any (system_u object_r init_exec_t ((s0) (s0))))
+
+;; --- native service binaries ------------------------------------------------
+(filecon "/usr/bin/nild" any (system_u object_r nild_exec_t ((s0) (s0))))
+(filecon "/usr/bin/inputd" any (system_u object_r inputd_exec_t ((s0) (s0))))
+(filecon "/usr/bin/netd" any (system_u object_r netd_exec_t ((s0) (s0))))
+(filecon "/usr/bin/powerd" any (system_u object_r powerd_exec_t ((s0) (s0))))
+(filecon "/usr/bin/nilkeyd" any (system_u object_r nilkeyd_exec_t ((s0) (s0))))
+
+;; --- runtime state ----------------------------------------------------------
+(filecon "/run/nilos(/.*)?" any (system_u object_r nilos_run_t ((s0) (s0))))
+(filecon "/run/onuron(/.*)?" any (system_u object_r nilos_run_t ((s0) (s0))))
+
+;; --- persistent data --------------------------------------------------------
+;; fscrypt target dirs from nilkeyd's default target list.
+(filecon "/data/user(/.*)?" any (system_u object_r nilos_user_data_t ((s0) (s0))))
+(filecon "/data/data(/.*)?" any (system_u object_r nilos_user_data_t ((s0) (s0))))
+(filecon "/data/notes(/.*)?" any (system_u object_r nilos_user_data_t ((s0) (s0))))
+(filecon "/data/sms(/.*)?" any (system_u object_r nilos_user_data_t ((s0) (s0))))
+(filecon "/data/contacts(/.*)?" any (system_u object_r nilos_user_data_t ((s0) (s0))))
+(filecon "/data/calls(/.*)?" any (system_u object_r nilos_user_data_t ((s0) (s0))))
+(filecon "/data/media(/.*)?" any (system_u object_r nilos_user_data_t ((s0) (s0))))
+(filecon "/data/dcim(/.*)?" any (system_u object_r nilos_user_data_t ((s0) (s0))))
+(filecon "/data/music(/.*)?" any (system_u object_r nilos_user_data_t ((s0) (s0))))
+(filecon "/data/vpn(/.*)?" any (system_u object_r nilos_user_data_t ((s0) (s0))))
+;; Installed native application payloads.
+(filecon "/data/app(/.*)?" any (system_u object_r nilos_app_data_t ((s0) (s0))))
+;; nilkeyd records / device secret and the boot-time metadata dirs nilinit
+;; creates; no catch-all /data rule, so these specs cannot overlap.
+(filecon "/data" any (system_u object_r nilos_data_t ((s0) (s0))))
+(filecon "/data/nilos(/.*)?" any (system_u object_r nilos_data_t ((s0) (s0))))
+(filecon "/data/system(/.*)?" any (system_u object_r nilos_data_t ((s0) (s0))))
+(filecon "/data/config(/.*)?" any (system_u object_r nilos_data_t ((s0) (s0))))
+(filecon "/data/logs(/.*)?" any (system_u object_r nilos_data_t ((s0) (s0))))
+(filecon "/data/.fscrypt" any (system_u object_r nilos_data_t ((s0) (s0))))
+
+;; --- configuration ----------------------------------------------------------
+(filecon "/etc/nilos(/.*)?" any (system_u object_r nilos_etc_t ((s0) (s0))))
+(filecon "/etc/resolv.conf" any (system_u object_r net_conf_t ((s0) (s0))))
+
+;; --- devices ----------------------------------------------------------------
+;; /dev/input/event* is a directory + char nodes; both carry the same type.
+(filecon "/dev/input(/.*)?" any (system_u object_r input_dev_t ((s0) (s0))))
+(filecon "/dev/null" any (system_u object_r devnull_t ((s0) (s0))))
+(filecon "/dev/kmsg" any (system_u object_r kmsg_t ((s0) (s0))))
+(filecon "/dev/console" any (system_u object_r console_t ((s0) (s0))))
+(filecon "/dev/ttyS0" any (system_u object_r console_t ((s0) (s0))))

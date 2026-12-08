@@ -2018,7 +2018,10 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
     if id == "oobe_done" {
         if state.oobe_pin.chars().count() == 4 {
             let pin = state.oobe_pin.clone();
-            state.set_pin(&pin);
+            if !state.set_pin(&pin) {
+                state.toast("পিন সংরক্ষণ ব্যর্থ");
+                return true;
+            }
             state.oobe_pin.clear();
             state.prefs_dirty = true;
             state.save_prefs();
@@ -3048,9 +3051,15 @@ mod tests {
         assert!(!ids
             .iter()
             .any(|(id, _, y, _, _)| id == "browser:forward" && *y == 40));
-        assert!(ids.iter().any(|(id, _, y, _, _)| id == "browser:close" && *y == 40));
-        assert!(ids.iter().any(|(id, _, y, _, _)| id == "browser:reload" && *y >= 714));
-        assert!(ids.iter().any(|(id, _, y, _, _)| id == "browser:save" && *y >= 714));
+        assert!(ids
+            .iter()
+            .any(|(id, _, y, _, _)| id == "browser:close" && *y == 40));
+        assert!(ids
+            .iter()
+            .any(|(id, _, y, _, _)| id == "browser:reload" && *y >= 714));
+        assert!(ids
+            .iter()
+            .any(|(id, _, y, _, _)| id == "browser:save" && *y >= 714));
 
         // With real history available the forward chevron appears and the
         // omnibar moves right instead of overlapping it.

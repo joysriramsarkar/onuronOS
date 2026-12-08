@@ -6,6 +6,7 @@ Runs completely cross-platform without requiring external 'cpio' or 'mknod'.
 """
 
 import os
+import re
 import sys
 import gzip
 import hashlib
@@ -69,11 +70,15 @@ STORAGE_MODULE_NAMES = [
     "ext4.ko",
 ]
 
-# Every binary copied into the initramfs. Rule: anything nilinit may exec from
+# Every binary the image MUST contain. Rule: anything nilinit may exec from
 # etc/nilos/services.toml must be here, or the daemon is silently unavailable on
-# a clean image (nilinit only logs "Service ... not available"). A new daemon or
-# app binary must be added to this list; build/test_mkinitramfs.py enforces the
-# services.toml subset.
+# a clean image (nilinit only logs "Service ... not available"). A missing entry
+# is fatal: prepare_rootfs() refuses to package before it wipes the rootfs, and
+# main() exits non-zero, so a renamed or broken binary cannot vanish behind an
+# [OK]. A new daemon or app binary must be added to this list;
+# build/test_mkinitramfs.py enforces the services.toml subset. Do not list a
+# library crate (runtime/nilrt) here: cargo produces no executable with that
+# name and a missing entry would now fail the image build.
 SHIPPED_BINS = [
     "nilinit", "nild", "nilkeyd", "nilbus", "nilshell",
     "inputd", "netd", "audiod", "powerd", "notifyd", "nilpkg",
@@ -83,11 +88,127 @@ SHIPPED_BINS = [
     "userd", "crashd", "nilandroidd", "nilinstall", "nilup", "nilperf",
     "nilsoak", "nilrt-sandbox-helper",
     "backupd", "dnsd", "mediad", "nilsr", "nilstore", "niltrace",
-    "nilc", "nilrt-launch", "nilrt", "nilrecovery",
+    "nilc", "nilrt-launch", "nilrecovery",
     "a11y", "backup", "bluetooth", "browser", "calculator", "camera",
     "display", "files", "language", "messages", "music", "notes",
     "phone", "security", "sound", "sysupdate", "vpn", "wifi",
 ]
+
+# Explicitly optional extras: demos and developer tools that no supervised
+# service and no documented boot flow depends on. A missing optional binary is a
+# [WARN] and a manifest record (`optional_not_installed`), never a failed image.
+# A service binary must never live here: test_mkinitramfs.py asserts
+# SHIPPED_BINS and OPTIONAL_BINS are disjoint and that no services.toml exec is
+# optional. Demos that are currently backlogged (lockscreen, nilfastbootd, …)
+# are listed so their absence is reported instead of silently skipped.
+OPTIONAL_BINS = [
+    "animdemo", "bootsplash", "bridgedemo", "busdemo", "camdemo",
+    "clockwidget", "halctl", "lockscreen", "nilfastbootd", "nilverify",
+    "present_demo", "touch_compositor", "wayland_compositor",
+    "wayland_surface_producer",
+]
+
+# Binaries that are shipped but not supervised by nilinit: PID 1 itself, package
+# and update tools, the sandbox helper, recovery, and the launcher/UI apps.
+# SHIPPED_BINS must equal exactly the services.toml set plus this list; the test
+# suite asserts the equality in both directions, so a daemon cannot be dropped
+# from supervision or a tool silently forgotten.
+REQUIRED_NON_SERVICE_BINS = [
+    "nilinit", "nilpkg", "settings", "oobe", "hello", "launcher",
+    "nilinstall", "nilup", "nilsoak", "nilrt-sandbox-helper",
+    "nilc", "nilrt-launch", "nilrecovery",
+    "a11y", "backup", "bluetooth", "browser", "calculator", "camera",
+    "display", "files", "language", "messages", "music", "notes",
+    "phone", "security", "sound", "sysupdate", "vpn", "wifi",
+]
+
+SERVICES_TOML = os.path.join(TOP, "etc", "nilos", "services.toml")
+
+
+class MissingRequiredBinaries(RuntimeError):
+    """A required binary is absent from the cargo output; no image is written."""
+
+    def __init__(self, missing, release_dir, fallback_dir=None, fallback_allowed=False):
+        self.missing = tuple(missing)
+        self.release_dir = release_dir
+        lines = [
+            f"{len(self.missing)} required initramfs binaries are missing; refusing "
+            "to package an incomplete image:",
+        ]
+        for name in self.missing:
+            expected = os.path.join(release_dir, name)
+            if fallback_allowed and fallback_dir:
+                expected += f" (or host fallback {os.path.join(fallback_dir, name)})"
+            lines.append(f"  {name}: expected {expected}")
+        lines.append(
+            "Run 'cargo build --release --workspace' (or with the target triple) "
+            "before packaging the initramfs."
+        )
+        super().__init__("\n".join(lines))
+
+
+def load_supervised_bins(services_path=None):
+    """Return the binary basenames nilinit execs, parsed from services.toml.
+
+    This is the runtime half of the packaging contract: every name returned here
+    must also be in ``SHIPPED_BINS`` or the service fails at boot with only a
+    logged "not available". ``prepare_rootfs`` refuses to package such an image.
+    """
+    path = services_path or SERVICES_TOML
+    with open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    execs = re.findall(r'exec = "([^"]+)"', text)
+    if not execs:
+        raise RuntimeError(
+            f"{path} declares no exec entries; refusing to package an image "
+            "nilinit has nothing to supervise"
+        )
+    return sorted({os.path.basename(exec_path) for exec_path in execs})
+
+
+def release_dirs(arch, allow_host_fallback=False):
+    """Return ``(primary, fallback, fallback_allowed)`` cargo output directories."""
+    norm_arch = "aarch64" if arch in ("aarch64", "arm64") else "x86_64"
+    triple = ARCH_CONFIGS[norm_arch]["target_triple"]
+    primary = os.path.join(TOP, "target", triple, "release")
+    fallback = os.path.join(TOP, "target", "release")
+    # A host-fallback copy into an aarch64 image is prohibited unless a test
+    # explicitly opts in (it would boot the wrong machine code).
+    return primary, fallback, (norm_arch == "x86_64") or allow_host_fallback
+
+
+def resolve_binaries(names, release_dir, fallback_dir, fallback_allowed):
+    """Map each name to ``(source_path, source_label)`` or ``None`` when absent."""
+    resolved = {}
+    for name in names:
+        primary = os.path.join(release_dir, name)
+        fallback = os.path.join(fallback_dir, name)
+        if os.path.isfile(primary):
+            resolved[name] = (primary, "musl")
+        elif fallback_allowed and os.path.isfile(fallback):
+            resolved[name] = (fallback, "host-fallback")
+        else:
+            resolved[name] = None
+    return resolved
+
+
+def _install_binary(name, source, label, target_rootfs, arch):
+    """Copy one binary to ``usr/bin``+``bin`` and return its manifest record."""
+    elf_type = validate_elf_architecture(source, arch)
+    target_path = os.path.join(target_rootfs, "usr", "bin", name)
+    shutil.copy2(source, target_path)
+    shutil.copy2(source, os.path.join(target_rootfs, "bin", name))
+    return {
+        "path": f"usr/bin/{name}",
+        # Hash the packaged bytes, not the source: the manifest describes the
+        # image, and a copy that changed on the way in would be visible here.
+        "sha256": compute_file_sha256(target_path),
+        "elf_machine": elf_type or "script/native",
+        "source": label,
+        "installed": True,
+        "present": True,
+        "status": "installed",
+    }
 
 
 def provision_storage_modules(arch, rootfs_dir, out_dir):
@@ -414,11 +535,47 @@ def clean_rootfs(target_rootfs):
 
 
 def prepare_rootfs(arch="x86_64", rootfs_dir=None, allow_host_fallback=False):
+    """Populate a rootfs with the required and optional shipped binaries.
+
+    Everything that can fail is checked *before* the previous rootfs is wiped:
+    a missing required binary, a supervised binary that is not shipped, or a
+    name that is both required and optional raises ``MissingRequiredBinaries`` /
+    ``RuntimeError`` and leaves the old tree untouched. The returned mapping
+    holds one record per required binary plus every optional binary that was
+    built; optional binaries that were not built are recorded as not installed.
+    """
     norm_arch = "aarch64" if arch in ("aarch64", "arm64") else ("x86_64" if arch in ("x86_64", "amd64") else None)
     if not norm_arch or norm_arch not in ARCH_CONFIGS:
         raise ValueError(f"Unknown or unsupported architecture: {arch}")
 
     target_rootfs = rootfs_dir or ROOTFS
+
+    # The packaging contract is checked before any destructive step. A daemon
+    # nilinit starts but the image does not carry is a silent boot failure.
+    supervised = set(load_supervised_bins())
+    unshipped = sorted(supervised - set(SHIPPED_BINS))
+    if unshipped:
+        raise RuntimeError(
+            "etc/nilos/services.toml supervises binaries that SHIPPED_BINS does "
+            f"not ship: {', '.join(unshipped)}. Add them to SHIPPED_BINS or "
+            "remove the service entry."
+        )
+    overlap = sorted(set(SHIPPED_BINS) & set(OPTIONAL_BINS))
+    if overlap:
+        raise RuntimeError(
+            f"binaries cannot be both required and optional: {', '.join(overlap)}"
+        )
+
+    release_dir, fallback_release, allow_fallback = release_dirs(norm_arch, allow_host_fallback)
+    resolved_required = resolve_binaries(SHIPPED_BINS, release_dir, fallback_release, allow_fallback)
+    missing_required = [name for name, src in resolved_required.items() if src is None]
+    if missing_required:
+        raise MissingRequiredBinaries(
+            missing_required, release_dir, fallback_release, allow_fallback
+        )
+
+    resolved_optional = resolve_binaries(OPTIONAL_BINS, release_dir, fallback_release, allow_fallback)
+
     # Rebuild from a clean tree so removed binaries cannot linger.
     clean_rootfs(target_rootfs)
     os.makedirs(target_rootfs, exist_ok=True)
@@ -437,60 +594,67 @@ def prepare_rootfs(arch="x86_64", rootfs_dir=None, allow_host_fallback=False):
     if os.path.exists(etc_src):
         shutil.copytree(etc_src, os.path.join(target_rootfs, "etc", "nilos"), dirs_exist_ok=True)
 
-    # Target-specific release directories
-    triple = ARCH_CONFIGS[norm_arch]["target_triple"]
-    release_dir = os.path.join(TOP, "target", triple, "release")
-    fallback_release = os.path.join(TOP, "target", "release")
+    records = {}
+    for name in SHIPPED_BINS:
+        source, label = resolved_required[name]
+        records[name] = _install_binary(name, source, label, target_rootfs, norm_arch)
+        src_label = f"musl ({norm_arch})" if label == "musl" else label
+        print(f"[+] Installed {src_label} binary: {name}")
 
-    bins = SHIPPED_BINS
-    installed_bins = {}
-
-    # Cross-architecture check: if target is aarch64, fallback to host target/release is prohibited unless explicitly allowed
-    allow_fallback = (norm_arch == "x86_64") or allow_host_fallback
-
-    for b in bins:
-        target_path = os.path.join(target_rootfs, "usr", "bin", b)
-        src_musl = os.path.join(release_dir, b)
-        src_fb = os.path.join(fallback_release, b)
-
-        chosen_src = None
-        if os.path.exists(src_musl):
-            chosen_src = src_musl
-        elif allow_fallback and os.path.exists(src_fb):
-            chosen_src = src_fb
-
-        if chosen_src:
-            # Validate ELF machine type if it's an ELF file
-            elf_type = validate_elf_architecture(chosen_src, norm_arch)
-            shutil.copy2(chosen_src, target_path)
-            shutil.copy2(chosen_src, os.path.join(target_rootfs, "bin", b))
-            b_hash = compute_file_sha256(chosen_src)
-            installed_bins[b] = {
-                "path": f"usr/bin/{b}",
-                "sha256": b_hash,
-                "elf_machine": elf_type or "script/native",
-                "source": "musl" if chosen_src == src_musl else "host-fallback",
+    for name in OPTIONAL_BINS:
+        resolved = resolved_optional[name]
+        if resolved is None:
+            print(
+                f"[WARN] optional binary not built, recorded as not installed: {name} "
+                f"(expected {os.path.join(release_dir, name)})"
+            )
+            records[name] = {
+                "path": f"usr/bin/{name}",
+                "installed": False,
+                "present": False,
+                "status": "missing",
             }
-            src_label = f"musl ({norm_arch})" if chosen_src == src_musl else "host-fallback"
-            print(f"[+] Installed {src_label} binary: {b}")
-
-    if not os.path.isfile(os.path.join(target_rootfs, "usr", "bin", "nilinit")):
-        raise RuntimeError(
-            f"nilinit binary is missing for {norm_arch} in {release_dir}!\n"
-            f"Run 'cargo build --release --target {triple}' before packaging initramfs."
-        )
+            continue
+        source, label = resolved
+        try:
+            records[name] = _install_binary(name, source, label, target_rootfs, norm_arch)
+        except RuntimeError as exc:
+            # An optional binary built for the wrong architecture is not fatal;
+            # it must not be copied into the image, but it is recorded.
+            print(f"[WARN] optional binary not installed: {name} ({exc})")
+            records[name] = {
+                "path": f"usr/bin/{name}",
+                "installed": False,
+                "present": True,
+                "status": "wrong_architecture",
+            }
+            continue
+        print(f"[+] Installed optional binary: {name}")
 
     # Link /init and /sbin/init to nilinit
     nilinit_bin = os.path.join(target_rootfs, "usr", "bin", "nilinit")
+    if not os.path.isfile(nilinit_bin):
+        raise RuntimeError(
+            f"nilinit binary is missing for {norm_arch} in {release_dir}!\n"
+            f"Run 'cargo build --release --target {ARCH_CONFIGS[norm_arch]['target_triple']}' "
+            "before packaging initramfs."
+        )
     shutil.copy2(nilinit_bin, os.path.join(target_rootfs, "init"))
     shutil.copy2(nilinit_bin, os.path.join(target_rootfs, "bin", "nilinit"))
     shutil.copy2(nilinit_bin, os.path.join(target_rootfs, "sbin", "init"))
     print("[+] /init and /sbin/init linked to nilinit")
-    return installed_bins
+    return records
 
 
 def write_manifest_and_checksums(out_dir, arch, kernel_file, initrd_file, installed_bins, non_release=False):
-    """Write reproducible manifest.json and checksums.txt into out directory."""
+    """Write reproducible manifest.json and checksums.txt into out directory.
+
+    ``installed_bins`` maps a binary name to its on-disk record; an entry with
+    ``installed: False`` (an optional binary that was not built) is recorded as
+    not installed instead of being counted as present. ``verified`` is derived
+    from the recorded facts: every ``SHIPPED_BINS`` entry must be in the image
+    with a 64-hex SHA-256. It never claims a boot or a hardware validation.
+    """
     k_hash = compute_file_sha256(kernel_file) if kernel_file and os.path.exists(kernel_file) else None
     i_hash = compute_file_sha256(initrd_file) if initrd_file and os.path.exists(initrd_file) else None
 
@@ -509,6 +673,24 @@ def write_manifest_and_checksums(out_dir, arch, kernel_file, initrd_file, instal
 
     triple = ARCH_CONFIGS.get(arch, {}).get("target_triple", f"{arch}-unknown-linux-musl")
 
+    records = installed_bins if isinstance(installed_bins, dict) else {}
+    installed = {
+        name: meta
+        for name, meta in records.items()
+        if not isinstance(meta, dict) or meta.get("installed", True)
+    }
+    required_installed = [name for name in SHIPPED_BINS if name in installed]
+    required_missing = [name for name in SHIPPED_BINS if name not in installed]
+    optional_installed = [name for name in OPTIONAL_BINS if name in installed]
+    optional_not_installed = [name for name in OPTIONAL_BINS if name not in installed]
+    sha256_recorded = all(
+        isinstance(installed[name].get("sha256"), str)
+        and len(installed[name]["sha256"]) == 64
+        for name in installed
+        if isinstance(installed[name], dict)
+    )
+    verified = not required_missing and sha256_recorded
+
     manifest = {
         "target": f"qemu-{arch}",
         "architecture": arch,
@@ -526,9 +708,22 @@ def write_manifest_and_checksums(out_dir, arch, kernel_file, initrd_file, instal
             "sha256": i_hash,
             "size_bytes": os.path.getsize(initrd_file) if initrd_file and os.path.exists(initrd_file) else 0,
         },
-        "installed_daemons": list(installed_bins.keys()) if isinstance(installed_bins, dict) else installed_bins,
-        "binaries": installed_bins if isinstance(installed_bins, dict) else {},
-        "verified": True,
+        "installed_daemons": sorted(installed),
+        "binaries": installed,
+        "binary_manifest": {
+            "required": list(SHIPPED_BINS),
+            "optional": list(OPTIONAL_BINS),
+            "required_installed": required_installed,
+            "required_missing": required_missing,
+            "optional_installed": optional_installed,
+            "optional_not_installed": optional_not_installed,
+            "sha256_recorded": sha256_recorded,
+        },
+        "verified": verified,
+        "verified_scope": (
+            "every SHIPPED_BINS entry is in the image with a recorded SHA-256; "
+            "the image was not booted and no hardware was validated by this step"
+        ),
     }
     manifest_path = os.path.join(out_dir, "manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as f:
@@ -581,9 +776,44 @@ def main(argv=None):
         return 0
 
     kernel_path = ensure_kernel(skip_download=args.skip_kernel_download, arch=norm_arch, out_dir=out_dir)
-    installed_bins = prepare_rootfs(arch=norm_arch, rootfs_dir=target_rootfs, allow_host_fallback=args.allow_host_binaries_for_tests)
+
+    # A failed packaging run must not leave the previous image looking like the
+    # output of this one. Drop the stale release artifacts before the binaries
+    # are checked; on success create_initramfs()/write_manifest() rewrite them.
+    stale = [initrd_path, os.path.join(out_dir, "manifest.json"), os.path.join(out_dir, "checksums.txt")]
+    removed = [path for path in stale if os.path.exists(path)]
+    for path in removed:
+        os.remove(path)
+    if removed:
+        print(
+            "[WARN] Removed artifacts from a previous run (they will be rebuilt): "
+            + ", ".join(os.path.basename(path) for path in removed)
+        )
+
+    try:
+        records = prepare_rootfs(arch=norm_arch, rootfs_dir=target_rootfs, allow_host_fallback=args.allow_host_binaries_for_tests)
+    except MissingRequiredBinaries as exc:
+        for line in str(exc).splitlines():
+            print(f"[FAIL] {line}", file=sys.stderr)
+        print(
+            f"[FAIL] No initramfs was written ({initrd_path} is absent); the image "
+            "would be missing a binary nilinit or a shipped app needs.",
+            file=sys.stderr,
+        )
+        return 1
+
+    installed_bins = {
+        name: record for name, record in records.items() if record.get("installed")
+    }
     create_initramfs(target_rootfs, initrd_path)
-    write_manifest_and_checksums(out_dir, norm_arch, kernel_path, initrd_path, installed_bins, non_release=args.allow_host_binaries_for_tests)
+    write_manifest_and_checksums(
+        out_dir,
+        norm_arch,
+        kernel_path,
+        initrd_path,
+        installed_bins,
+        non_release=args.allow_host_binaries_for_tests,
+    )
     return 0
 
 

@@ -39,7 +39,11 @@ pub struct MatrixConfig {
 impl MatrixConfig {
     /// Build a config from already-known values (no environment access, so
     /// callers and tests stay explicit).
-    pub fn from_values(homeserver: &str, access_token: &str, room_id: &str) -> Result<Self, String> {
+    pub fn from_values(
+        homeserver: &str,
+        access_token: &str,
+        room_id: &str,
+    ) -> Result<Self, String> {
         let homeserver = homeserver.trim().trim_end_matches('/').to_string();
         let access_token = access_token.trim().to_string();
         let room_id = room_id.trim().to_string();
@@ -165,8 +169,8 @@ impl MatrixClient {
         match response {
             Ok(resp) => {
                 let text = resp.into_string().unwrap_or_default();
-                let parsed: serde_json::Value = serde_json::from_str(&text)
-                    .map_err(|e| format!("Matrix উত্তর JSON নয়: {e}"))?;
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&text).map_err(|e| format!("Matrix উত্তর JSON নয়: {e}"))?;
                 let event_id = parsed
                     .get("event_id")
                     .and_then(|value| value.as_str())
@@ -268,16 +272,14 @@ impl Session {
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
-        let data = std::fs::read(path).map_err(|_| {
-            "কোনো Matrix সেশন নেই — আগে `nilsend login <user>` চালান".to_string()
-        })?;
+        let data = std::fs::read(path)
+            .map_err(|_| "কোনো Matrix সেশন নেই — আগে `nilsend login <user>` চালান".to_string())?;
         serde_json::from_slice(&data).map_err(|e| format!("সেশন ফাইল পড়া যায়নি: {e}"))
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("সেশন ফোল্ডার তৈরি করা যায়নি: {e}"))?;
+            std::fs::create_dir_all(parent).map_err(|e| format!("সেশন ফোল্ডার তৈরি করা যায়নি: {e}"))?;
         }
         let data = serde_json::to_vec_pretty(self).map_err(|e| format!("সেশন লিখতে ব্যর্থ: {e}"))?;
         std::fs::write(path, &data).map_err(|e| format!("সেশন সংরক্ষণ ব্যর্থ: {e}"))?;
@@ -341,17 +343,14 @@ fn request_json(
     match response {
         Ok(resp) => {
             let text = resp.into_string().unwrap_or_default();
-            serde_json::from_str(&text)
-                .map_err(|e| format!("{venue} উত্তর JSON নয়: {e}"))
+            serde_json::from_str(&text).map_err(|e| format!("{venue} উত্তর JSON নয়: {e}"))
         }
         Err(ureq::Error::Status(code, resp)) => {
             let mut text = resp.into_string().unwrap_or_default();
             text.truncate(MAX_ERROR_BODY);
             Err(describe_status(code, text.trim()))
         }
-        Err(ureq::Error::Transport(transport)) => {
-            Err(format!("{venue} নেটওয়ার্ক ত্রুটি: {transport}"))
-        }
+        Err(ureq::Error::Transport(transport)) => Err(format!("{venue} নেটওয়ার্ক ত্রুটি: {transport}")),
     }
 }
 
@@ -418,8 +417,7 @@ pub fn joined_rooms_with_timeout(
     let value: serde_json::Value = match response {
         Ok(resp) => {
             let text = resp.into_string().unwrap_or_default();
-            serde_json::from_str(&text)
-                .map_err(|e| format!("Matrix rooms উত্তর JSON নয়: {e}"))?
+            serde_json::from_str(&text).map_err(|e| format!("Matrix rooms উত্তর JSON নয়: {e}"))?
         }
         Err(ureq::Error::Status(code, resp)) => {
             let mut text = resp.into_string().unwrap_or_default();
@@ -537,7 +535,10 @@ mod tests {
 
     #[test]
     fn encodes_a_matrix_room_id_as_one_path_segment() {
-        assert_eq!(encode_path_segment("!abc:matrix.org"), "%21abc%3Amatrix.org");
+        assert_eq!(
+            encode_path_segment("!abc:matrix.org"),
+            "%21abc%3Amatrix.org"
+        );
         assert_eq!(encode_path_segment("plain-id_1.2~3"), "plain-id_1.2~3");
     }
 
@@ -545,8 +546,7 @@ mod tests {
     fn missing_settings_are_named() {
         let err = MatrixConfig::from_values("", "token", "!r:example.org").unwrap_err();
         assert!(err.contains(ENV_HOMESERVER), "{err}");
-        let err =
-            MatrixConfig::from_values("https://m.example", "", "!r:example.org").unwrap_err();
+        let err = MatrixConfig::from_values("https://m.example", "", "!r:example.org").unwrap_err();
         assert!(err.contains(ENV_TOKEN), "{err}");
         let err = MatrixConfig::from_values("https://m.example", "t", "not-a-room").unwrap_err();
         assert!(err.contains(ENV_ROOM), "{err}");
@@ -610,8 +610,8 @@ mod tests {
             "200 OK",
             r#"{"access_token":"syt_abc","user_id":"@joy:example.org","device_id":"DEV1"}"#,
         );
-        let session = login_password(&format!("http://127.0.0.1:{port}"), "joy", "secret")
-            .expect("login");
+        let session =
+            login_password(&format!("http://127.0.0.1:{port}"), "joy", "secret").expect("login");
         assert_eq!(session.access_token, "syt_abc");
         assert_eq!(session.user_id, "@joy:example.org");
         assert_eq!(session.device_id, "DEV1");
@@ -646,8 +646,7 @@ mod tests {
     #[test]
     fn joined_rooms_returns_the_room_ids() {
         let (port, handle) = spawn_server("200 OK", r#"{"joined_rooms":["!a:b","!c:d"]}"#);
-        let rooms = joined_rooms(&format!("http://127.0.0.1:{port}"), "syt_token")
-            .expect("rooms");
+        let rooms = joined_rooms(&format!("http://127.0.0.1:{port}"), "syt_token").expect("rooms");
         assert_eq!(rooms, vec!["!a:b".to_string(), "!c:d".to_string()]);
         let seen = handle.join().expect("server thread");
         assert!(

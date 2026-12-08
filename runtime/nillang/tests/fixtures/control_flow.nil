@@ -1,0 +1,32 @@
+// runtime/nillang/tests/fixtures/control_flow.nil — break/continue/let fixture
+//
+// Sums the odd numbers below 10 with a block-local counter and accumulator.
+// `continue` skips even numbers; `break` stops before the counter reaches 10.
+
+app ControlFlowFixture {
+    @State total: string = "0"
+    @State out: string = ""
+
+    on sum_odd_below {
+        let n = 0
+        let sum = 0
+        while n < 100 {
+            n = n + 1
+            if n >= 10 {
+                break
+            }
+            if n % 2 == 0 {
+                continue
+            }
+            sum = sum + n
+        }
+        total = sum
+        out = "done"
+    }
+
+    build() {
+        Column {
+            Text(total)
+        }
+    }
+}

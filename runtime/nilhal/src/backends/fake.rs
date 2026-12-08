@@ -1,5 +1,6 @@
 // runtime/nilhal/src/backends/fake.rs — In-Memory Mock Hardware Backend for Headless CI and Testing
 use crate::traits::*;
+use crate::value::{CapabilityMatrix, HalValue, Provenance};
 use std::sync::{Arc, Mutex};
 
 /// In-memory mock display that records presented frames for test assertions.
@@ -57,6 +58,18 @@ impl DisplayHal for FakeDisplay {
     fn get_brightness(&self) -> u8 {
         self.brightness
     }
+
+    fn dimensions_status(&self) -> HalValue<(u32, u32)> {
+        HalValue::Simulated((self.width, self.height))
+    }
+
+    fn refresh_rate_status(&self) -> HalValue<u32> {
+        HalValue::Simulated(self.refresh_rate)
+    }
+
+    fn brightness_status(&self) -> HalValue<u8> {
+        HalValue::Simulated(self.brightness)
+    }
 }
 
 /// In-memory mock input device allowing test code to inject and poll events.
@@ -86,6 +99,11 @@ impl InputHal for FakeInput {
     fn send_event(&mut self, event: HalInputEvent) -> Result<(), HalError> {
         self.queue.lock().unwrap().push(event);
         Ok(())
+    }
+
+    fn input_status(&self) -> HalValue<InputSource> {
+        // Nothing is opened; the queue itself is the simulated source.
+        HalValue::Simulated(InputSource::default())
     }
 }
 
@@ -409,4 +427,35 @@ impl SensorHal for FakeSensors {
     fn get_gps_coordinates(&self) -> Option<(f64, f64, f32)> {
         Some((23.8103, 90.4125, 10.0))
     }
+}
+
+// ─── Capability matrix ──────────────────────────────────────────────────────
+
+/// The same subsystem keys every backend reports, so matrices are comparable.
+pub(crate) const SUBSYSTEMS: &[&str] = &[
+    "display.panel",
+    "display.refresh",
+    "display.brightness",
+    "display.present",
+    "input.evdev",
+    "power.battery",
+    "network.link",
+    "telephony.modem",
+    "camera.v4l2",
+    "audio.alsa",
+    "bluetooth.adapter",
+    "sensors.*",
+];
+
+/// The fake backend is simulated by definition: nothing here is hardware.
+pub fn capability_matrix() -> CapabilityMatrix {
+    let mut matrix = CapabilityMatrix::new(crate::backends::BackendType::Fake.to_string());
+    for subsystem in SUBSYSTEMS {
+        matrix = matrix.with(
+            *subsystem,
+            Provenance::Simulated,
+            "in-memory fake backend; no hardware is read or written",
+        );
+    }
+    matrix
 }

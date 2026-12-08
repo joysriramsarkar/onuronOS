@@ -35,6 +35,35 @@ jobs:
         with:
           command: check advisories
 
+      # Keep the issue tracker clean: a later green audit closes the bot's own
+      # stale "Security audit failed: <sha>" issues. Only bot-created audit
+      # issues are touched; manually filed issues with the label are left alone.
+      - name: Close stale security-audit issues on success
+        if: success()
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'security-audit',
+              per_page: 100
+            });
+            for (const issue of issues) {
+              if (issue.user.type !== 'Bot') continue;
+              if (!issue.title.startsWith('Security audit failed:')) continue;
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                state: 'closed',
+                state_reason: 'not_planned'
+              });
+              core.info(`closed stale audit issue #${issue.number}`);
+            }
+
       # Separate issue-creation step with explicit permissions.
       # Previously audit-check tried to create issues but failed with
       # "Resource not accessible by integration" because the workflow

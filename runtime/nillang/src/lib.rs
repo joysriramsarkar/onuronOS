@@ -1,11 +1,13 @@
 // runtime/nillang/src/lib.rs — Onuron OS Native NilLang Platform
 pub mod ast;
 pub mod bytecode;
+pub mod capabilities;
 pub mod parser;
 pub mod vm;
 
 pub use ast::*;
 pub use bytecode::CompiledPackage;
+pub use capabilities::{Caller, NativeOp};
 pub use parser::Parser;
 pub use vm::{NativeRegistry, NilVM};
 

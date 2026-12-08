@@ -1009,12 +1009,14 @@ mod linux {
         // the data dir and must not inherit the data-dir allowance.
         match fs::read(outside) {
             Err(e) if e.raw_os_error() == Some(libc::EACCES) => {}
-            other => return escaped(
-                "strict",
-                format!(
+            other => {
+                return escaped(
+                    "strict",
+                    format!(
                     "reading {outside} outside the data dir was not denied with EACCES: {other:?}"
                 ),
-            ),
+                )
+            }
         }
         let escape = Path::new(data_dir).join("escape");
         match fs::read(&escape) {

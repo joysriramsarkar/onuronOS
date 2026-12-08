@@ -104,11 +104,23 @@ pub struct Handler {
     pub body: Vec<Stmt>,
 }
 
+/// 1-based source position of a statement, recorded by the parser so a runtime
+/// failure can say where it happened. `token` is the first token of the
+/// statement (`count`, `if`, `let`, `break`, …).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Span {
+    pub line: usize,
+    pub column: usize,
+    pub token: String,
+}
+
 /// A statement the VM can execute.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Stmt {
     /// `name = <expr>`
     Assign { target: String, value: Expr },
+    /// `let name = <expr>` — a block-scoped local variable.
+    Let { name: String, value: Expr },
     /// `native <declared-name>` — runs a declared host operation.
     NativeCall { name: String },
     /// `if <expr> { ... } else { ... }`
@@ -119,8 +131,16 @@ pub enum Stmt {
     },
     /// `while <expr> { ... }` — bounded by the handler statement budget.
     While { cond: Expr, body: Vec<Stmt> },
+    /// `break` — leaves the innermost enclosing loop.
+    Break,
+    /// `continue` — skips to the next iteration of the innermost loop.
+    Continue,
     /// `return <expr>` — leaves the enclosing function with a value.
     Return(Expr),
+    /// Source position wrapper inserted by the parser. The VM records the span
+    /// while executing `stmt`, so a dispatch failure can name line/column.
+    /// Hand-built ASTs may omit it; old bytecode has no such wrapper.
+    Spanned { span: Span, stmt: Box<Stmt> },
 }
 
 /// An expression over state variables, literals and builtins.

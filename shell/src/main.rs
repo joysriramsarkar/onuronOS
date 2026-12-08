@@ -8,6 +8,9 @@ use std::path::Path;
 
 mod i18n;
 mod notes;
+// The binary uses a subset of the shared PIN module (the lockscreen app and
+// the simulator use the rest through the library crate).
+#[allow(dead_code)]
 mod pin;
 mod simulated;
 mod term;
@@ -397,6 +400,12 @@ impl AppState {
         if let Err(e) = pin::write_pin_file(PIN_FILE, &self.pin) {
             eprintln!("[nilshell] WARNING: could not persist PIN record: {e}");
         }
+        // A new/changed PIN starts from a clean brake. This also creates the
+        // state file on a fresh device, so a *missing* file later means it was
+        // removed/tampered with rather than "no failures yet".
+        if let Err(e) = pin::save_backoff(pin::BACKOFF_FILE, &pin::BackoffState::cleared()) {
+            eprintln!("[nilshell] WARNING: could not reset the failed-attempt state: {e}");
+        }
     }
 
     fn mark_oobe_done(&self) {
@@ -637,7 +646,7 @@ fn draw_oobe_pin(sink: &mut Sink) {
     sink.println("  │   Your PIN protects the lock screen.                  │");
     sink.println("  │   Use 4–8 digits. Store it safely.                    │");
     sink.println("  │                                                       │");
-    sink.println("  │   Stored salted + stretched (SHA-256, 100k rounds).   │");
+    sink.println("  │   Stored with Argon2id (m=19456 KiB, t=2, p=1).       │");
     sink.println("  │                                                       │");
     sink.println("  ╰───────────────────────────────────────────────────────╯");
     sink.println(R);
@@ -987,7 +996,10 @@ fn draw_files(sink: &mut Sink, state: &AppState) {
 // ─── Settings App ────────────────────────────────────────────────────────────
 fn draw_settings(sink: &mut Sink) {
     sink.print(CL);
-    sink.println(&format!("{}  ⚙️  Onuron OS System Settings{}", FG_MAGENTA, R));
+    sink.println(&format!(
+        "{}  ⚙️  Onuron OS System Settings{}",
+        FG_MAGENTA, R
+    ));
     sink.println(&format!(
         "{}  ──────────────────────────────────────────{}",
         FG_GRAY, R
@@ -1139,7 +1151,7 @@ fn draw_settings_section(sink: &mut Sink, section: usize, state: &AppState) {
                 if state.pin.is_empty() {
                     "UNSET"
                 } else {
-                    "ENABLED (Salted SHA-256 100k)"
+                    "ENABLED (Argon2id m=19456,t=2,p=1)"
                 }
             ));
             sink.println(&format!("  SELinux Policy:  {}", get_selinux_status()));
@@ -2617,6 +2629,17 @@ fn main() {
                         // save overwrite the still-encrypted files.
                         lock_error = true;
                     } else {
+                        // A correct PIN clears the persisted lock-screen brake,
+                        // so the GUI lockscreen does not inherit a stale wait
+                        // from a console unlock.
+                        if let Err(e) =
+                            pin::save_backoff(pin::BACKOFF_FILE, &pin::BackoffState::cleared())
+                        {
+                            eprintln!(
+                                "[nilshell] WARNING: unlocked, but the failed-attempt \
+                                 state was not reset: {e}"
+                            );
+                        }
                         state.reload_user_data();
                         lock_error = false;
                         lock_notice = None;
@@ -3905,10 +3928,8 @@ mod tests {
         // If nilkeyd binary has been built in target/debug, verify real init+rewrap+unwrap.
         let keyd_bin = find_binary("nilkeyd");
         if keyd_bin.is_file() {
-            let tmp = std::env::temp_dir().join(format!(
-                "nilshell-keyd-rewrap-{}",
-                std::process::id()
-            ));
+            let tmp =
+                std::env::temp_dir().join(format!("nilshell-keyd-rewrap-{}", std::process::id()));
             let _ = fs::remove_dir_all(&tmp);
             fs::create_dir_all(&tmp).unwrap();
             let rec = tmp.join("enc_key.json");

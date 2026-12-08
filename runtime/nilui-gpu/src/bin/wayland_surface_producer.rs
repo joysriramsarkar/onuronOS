@@ -16,7 +16,6 @@
 // Environment:
 //   XDG_RUNTIME_DIR   where `wayland-0` is looked for when --socket is not given
 
-
 #[cfg(unix)]
 mod imp {
     use nilui_gpu::wayland::client::SurfaceProducer;
@@ -39,7 +38,8 @@ mod imp {
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--socket" => {
-                    args.socket = std::path::PathBuf::from(it.next().ok_or("--socket needs a path")?)
+                    args.socket =
+                        std::path::PathBuf::from(it.next().ok_or("--socket needs a path")?)
                 }
                 "--width" => {
                     args.width = it

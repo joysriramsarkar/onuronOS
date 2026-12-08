@@ -49,7 +49,8 @@ pub struct Manifest {
 }
 
 /// Compute true cryptographic SHA-256 hex digest using sha2
-pub fn compute_sha256(data: &[u8]) -> String {    let mut hasher = Sha256::new();
+pub fn compute_sha256(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
     hasher.update(data);
     let result = hasher.finalize();
     format!("{:064x}", result)
@@ -976,7 +977,7 @@ pub fn keygen_command() -> Result<(), String> {
         return Err("Passphrases do not match".into());
     }
 
-    let record = encrypt_private_key(&signing_key.to_bytes(), &passphrase);
+    let record = encrypt_private_key(&signing_key.to_bytes(), &passphrase)?;
     write_encrypted_key(&priv_path, &record)?;
 
     // Write the public key (plaintext is fine for a public key).
@@ -998,6 +999,49 @@ pub fn keygen_command() -> Result<(), String> {
         hex::encode(verifying_key.to_bytes())
     );
     println!("=========================================================");
+    Ok(())
+}
+
+/// Re-encrypt every private key in the keystore under the current `enc3$`
+/// (Argon2id) format.
+///
+/// `enc2$` and `enc1$` keys still decrypt but keep their weak KDF forever
+/// unless something rewrites them; this is that something. The passphrase is
+/// read from the terminal exactly like `keygen`, and the whole batch is
+/// verified before the first file is replaced. Failures name the file and
+/// rotate nothing.
+pub fn rotate_keys_command(dir: &Path) -> Result<(), String> {
+    // Fail on a bad path before prompting for a secret.
+    if !dir.is_dir() {
+        return Err(format!(
+            "Keystore directory {} does not exist or is not a directory",
+            dir.display()
+        ));
+    }
+    let passphrase = read_passphrase("Enter passphrase for the private keys: ")?;
+    if passphrase.is_empty() {
+        return Err("Passphrase cannot be empty".into());
+    }
+    let report = keymgmt::rotate_private_keys(dir, &passphrase)?;
+    for rotated in &report.rotated {
+        println!(
+            "[nilpkg] rotated {} -> {}: {}",
+            rotated.from,
+            rotated.to,
+            rotated.path.display()
+        );
+    }
+    for skipped in &report.skipped {
+        println!(
+            "[nilpkg] left as-is {}: already enc3 with the current Argon2id parameters",
+            skipped.display()
+        );
+    }
+    println!(
+        "[nilpkg] {} key(s) rotated, {} already current",
+        report.rotated.len(),
+        report.skipped.len()
+    );
     Ok(())
 }
 

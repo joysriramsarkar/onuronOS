@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """
-build/mkiso-fajita.py — OnuronOS ISO & Fastboot Release Builder for OnePlus 6T (fajita)
+archive/legacy-builds/mkiso-fajita.py — ARCHIVED OnuronOS ISO/Fastboot builder (OnePlus 6T)
 
-LEGACY / UNMAINTAINED: no workflow or documented flow calls this script, and no
-physical fajita unit has run the result (ADR-0007 still calls the device a
-candidate). Keep it for reference only; the canonical image is
-`build/mkinitramfs.py` (see docs/packaging.md).
+ARCHIVED REFERENCE ONLY — UNMAINTAINED, UNREFERENCED, NOT A SUPPORTED PATH.
+No workflow or documented flow calls this script, and no physical fajita unit has
+run the result (ADR-0007 still calls the device a candidate). It does not build a
+bootable OnePlus 6T image: the DTB is a synthetic minimal FDT and the EFI/ISO
+layout is fabricated, so it must not be used as evidence of hardware support.
 
-Creates a complete, hybrid release artifact for OnePlus 6T (Qualcomm Snapdragon 845):
+The canonical image path is `build/build.sh` -> `build/build.py`, which packages
+`build/mkinitramfs.py` for QEMU targets (see docs/packaging.md). Do not add this
+script back to build/.
+
+Creates a hybrid release artifact for OnePlus 6T (Qualcomm Snapdragon 845):
 1. Native Android Fastboot partition images:
    - boot.img (Header v2, SDM845 cmdline, DTB bundled)
    - vbmeta.img (Ed25519 cryptographic verified boot signature)
@@ -35,7 +40,8 @@ except ImportError:
     print("        Run: pip install pycdlib", file=sys.stderr)
     sys.exit(1)
 
-TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# archive/legacy-builds/<this file> -> repository root
+TOP = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(TOP, "build"))
 
 import target_registry

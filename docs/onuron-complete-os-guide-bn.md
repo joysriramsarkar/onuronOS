@@ -141,12 +141,12 @@ socket_activation = "/run/nilos/input.sock"
 যাবে না:
 
 1. `etc/nilos/services.toml` — supervisor চালু করবে
-2. `build/build.sh` ও `build/mkinitramfs.py`-এর `BINS`/`bins` তালিকা — বাইনারি
-   rootfs-এ কপি হবে
+2. `build/mkinitramfs.py`-এর `SHIPPED_BINS` **এবং** `targets/<target>/target.toml`-এর
+   `[binaries] required` তালিকা — বাইনারি rootfs-এ কপি হবে ও ছাড়া বিল্ড fail করবে
 
 > **এই সেশনে ধরা পড়া আসল বাগ:** `build/build.sh`-এর তালিকায় `inputd` ছিল না,
-> অর্থাৎ ডিভাইসে টাচ ইনপুট বাইনারিটিই যেত না। এটি ঠিক করা হয়েছে (২২টি অনুপস্থিত
-> বাইনারি যোগ করা হয়েছে)।
+> অর্থাৎ ডিভাইসে টাচ ইনপুট বাইনারিটিই যেত না। এখন তালিকা target spec-এ আছে,
+> প্রয়োজনীয় binary না থাকলে `build/build.py` ফেইল করে।
 
 ### ৩.৩ বুট যাচাই
 
@@ -750,21 +750,16 @@ source "$HOME/.cargo/env"
 cargo build --release --workspace
 ```
 
-### ৮.২ আসল ডিভাইস (OnePlus 6T / fajita — রেফারেন্স ডিভাইস)
+### ৮.২ আসল ডিভাইস (OnePlus 6T / fajita — candidate, supported নয়)
 
-```bash
-./build/build.sh oneplus-fajita
-```
+এই রিপোজিটরিতে fajita-র জন্য কোনো supported image builder নেই। ADR-0007
+ডিভাইসটিকে **candidate** হিসেবে রাখে, আর কোনো physical fajita unit এখনো
+ফলাফল বুট করেনি। `build/build.sh oneplus-fajita` তাই স্পষ্টভাবে fail করে —
+এটি কোনো flashable image বানায় না।
 
-aarch64 cross-compile হবে। এরপর:
-
-```bash
-# fail-closed preflight যাচাই (ভুল ডিভাইসে ফ্ল্যাশ আটকায়)
-./build/flash-device.sh oneplus-fajita
-```
-
-> **সতর্কতা:** ফ্ল্যাশিং সবসময় fail-closed safety gate-এর ভেতর দিয়ে যাবে
-> (ADR-0002)। gate bypass করবেন না।
+`archive/legacy-builds/mkiso-fajita.py` শুধুই archived reference: এটি কোনো
+bootable OnePlus 6T image বানায় না (DTB/EFI layout synthetic), এবং hardware
+support-এর প্রমাণ নয়। ফ্ল্যাশ করার নির্দেশনা ইচ্ছাকৃতভাবে দেওয়া হয়নি।
 
 ### ৮.৩ target তালিকা
 
@@ -772,7 +767,7 @@ aarch64 cross-compile হবে। এরপর:
 |---|---|---|
 | `qemu-x86_64` | ডেভেলপমেন্ট | `x86_64-unknown-linux-musl` |
 | `qemu-aarch64` | ARM emulation | `aarch64-unknown-linux-musl` |
-| `oneplus-fajita` | রেফারেন্স ফোন | `aarch64-unknown-linux-musl` |
+| `oneplus-fajita` | candidate (কোনো supported image builder নেই) | `aarch64-unknown-linux-musl` |
 | `android-host-arm64` | S25 হোস্টেড (আলাদা) | `aarch64-linux-android` |
 
 ---
@@ -800,18 +795,9 @@ aarch64 cross-compile হবে। এরপর:
 
 ### ৯.২ আসল মোবাইলে
 
-```bash
-# bootloader আনলক করা ডিভাইস, সঠিক codename নিশ্চিত করুন
-./build/build.sh oneplus-fajita
-./build/flash-device.sh oneplus-fajita
-```
-
-বুটের পর যা কাজ করা উচিত:
-
-- টাচ (inputd evdev দিয়ে)
-- টার্মিনাল কমান্ড
-- ব্রাউজার (নেটওয়ার্ক থাকলে)
-- Android স্ক্রিন আসল container state দেখাবে
+এখনো কোনো physical ডিভাইসে boot যাচাই হয়নি, এবং fajita-র জন্য supported
+image builder নেই। তাই এই নির্দেশিকায় ফ্ল্যাশ করার ধাপ নেই — "boot হবে" এমন
+কোনো দাবি করা হচ্ছে না।
 
 ---
 
@@ -1000,10 +986,10 @@ ls -l /run/nilos/android.sock
 onuron: command not found: <name>
 ```
 
-তাহলে বাইনারিটি ইমেজে নেই। যোগ করার দুই ধাপ:
+তাহলে বাইনারিটি ইমেজে নেই। যোগ করার ধাপ:
 
-1. `build/build.sh`-এর `BINS` তালিকা
-2. `build/mkinitramfs.py`-এর `bins` তালিকা
+1. `build/mkinitramfs.py`-এর `SHIPPED_BINS` তালিকা
+2. `targets/<target>/target.toml`-এর `[binaries] required` তালিকা
 
 তারপর আবার বিল্ড।
 
@@ -1021,7 +1007,8 @@ onuron: command not found: <name>
 3. IPC-র জন্য `protocol` crate-এর canonical frame ব্যবহার করুন —
    নিজের আলাদা protocol বানাবেন না।
 4. `etc/nilos/services.toml`-এ supervisor entry দিন।
-5. `build/build.sh` ও `build/mkinitramfs.py`-এর তালিকায় নাম দিন।
+5. `build/mkinitramfs.py`-এর `SHIPPED_BINS` ও `targets/<target>/target.toml`-এর
+   `[binaries] required` তালিকায় নাম দিন।
 6. টেস্ট লিখুন — mock নয়, আসল code path।
 7. `docs/maturity.toml`-এ সৎ tier দিন (`IMPLEMENTED` / `FUNCTIONAL PROTOTYPE`
    / `EXPERIMENTAL` / `STUB/SIMULATED` / `PLANNED`) এবং `evidence` পথ দিন।
@@ -1100,8 +1087,7 @@ cargo test -p nilui-gpu --test wayland_cross_process -- --nocapture
 # maturity যাচাই
 python3 build/gen-maturity.py --check
 
-# আসল ডিভাইস
-./build/build.sh oneplus-fajita && ./build/flash-device.sh oneplus-fajita
+# আসল ডিভাইস: কোনো supported image builder নেই (fajita = candidate, boot যাচাই হয়নি)
 ```
 
 ---

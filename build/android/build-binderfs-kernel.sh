@@ -27,10 +27,17 @@ TARBALL="$WORK/linux-$VERSION.tar.xz"
 URL="https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$VERSION.tar.xz"
 
 mkdir -p "$WORK"
+SHA256="${KERNEL_TARBALL_SHA256:-1bf20daf5543b8759f325e55fb0da4913715e68741627a13380e66aaf219fb1d}"
 if [[ ! -f "$TARBALL" ]]; then
   echo "==> fetching $URL"
   curl -fsSL -o "$TARBALL" "$URL"
 fi
+echo "$SHA256  $TARBALL" | sha256sum -c - >/dev/null || {
+  echo "[FAIL] $TARBALL does not match the pinned SHA-256 ($SHA256)" >&2
+  echo "       delete it and re-run, or set KERNEL_TARBALL_SHA256 to the hash you verified" >&2
+  exit 1
+}
+echo "==> tarball sha256 OK ($SHA256)"
 if [[ ! -d "$SRC_DIR" ]]; then
   echo "==> extracting $TARBALL"
   tar -xf "$TARBALL" -C "$WORK"

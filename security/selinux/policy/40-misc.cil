@@ -1,4 +1,30 @@
-;; policy/40-misc.cil — Services Domains
-(type notifyd_t)
-(type nilimed_t)
-(type powerd_t)
+;; policy/40-misc.cil — Service-specific access for the native daemons.
+
+;; --- nild -------------------------------------------------------------------
+;; nild only initialises NilHAL, which stats /usr/lib/nilhal and /vendor/lib/
+;; nilhal and dlopen()s the light module (services/nild/src/hal_dispatch.rs,
+;; runtime/nilhal/src/lib.rs::HalDevice::load).
+(allow nild_t rootfs_t (dir (read getattr search)))
+(allow nild_t rootfs_t (file (read open getattr execute map)))
+(allow nild_t rootfs_t (lnk_file (read getattr)))
+
+;; --- inputd -----------------------------------------------------------------
+;; Opens every /dev/input/event* node and issues EVIOCG* ioctls
+;; (services/inputd/src/main.rs, runtime/nilhal/src/backends/linux.rs).
+(allow inputd_t input_dev_t (dir (read getattr search)))
+(allow inputd_t input_dev_t (chr_file (open read getattr ioctl)))
+
+;; --- netd -------------------------------------------------------------------
+;; Scans /sys/class/net (including symlinks) and reads /etc/resolv.conf.
+(allow netd_t sysfs_t (dir (read getattr search)))
+(allow netd_t sysfs_t (file (read open getattr)))
+(allow netd_t sysfs_t (lnk_file (read getattr)))
+(allow netd_t net_conf_t (dir (read getattr search)))
+(allow netd_t net_conf_t (file (read open getattr)))
+
+;; --- powerd -----------------------------------------------------------------
+;; Reads /sys/class/power_supply and /sys/class/backlight; set_backlight()
+;; writes <backlight>/brightness when one exists.
+(allow powerd_t sysfs_t (dir (read getattr search)))
+(allow powerd_t sysfs_t (file (read write open getattr)))
+(allow powerd_t sysfs_t (lnk_file (read getattr)))

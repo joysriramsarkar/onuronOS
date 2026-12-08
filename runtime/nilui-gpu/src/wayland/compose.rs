@@ -11,9 +11,39 @@
 // memory and blended on the CPU. There is no dmabuf import and no GPU sampling
 // yet, so an Android client that hands over a GPU buffer must still have it
 // copied into a shm pool first.
+//
+// ── Damage ──────────────────────────────────────────────────────────────────
+//
+// A client that declares `wl_surface.damage` says "only this rectangle of the
+// new buffer differs from the previous one". [`Compositor`] uses that to redraw
+// only those output pixels, but only when it can prove the rest is unchanged.
+// The proof is a snapshot of the placement plan plus every frame's geometry:
+//
+//   * the first composite, a frame-size change, a surface add/remove, an
+//     offset move, a layout/scale/transform change, or an output resize all
+//     invalidate the snapshot and force a full redraw;
+//   * a damage entry whose surface vanished before the paint (or whose
+//     placement cannot be found) also falls back to a full redraw, because
+//     there is no safe rectangle to redraw;
+//   * a commit with no damage records nothing, so after a complete frame it
+//     costs zero pixel writes.
+//
+// Damage is translated from buffer pixels through the same nearest-neighbour
+// scale and centring that the blit uses, so a damage-limited frame writes the
+// same bytes a full redraw would. The damage rectangles are coalesced and
+// clipped to the output first; they are never allowed to overlap, because
+// blending a translucent surface over one pixel twice is not the same as
+// blending it once.
+//
+// The fallback is documented rather than hidden: when the snapshot cannot be
+// trusted, this compositor redraws the whole output and says so in
+// [`CompositorStats::full_redraws`].
 
 use crate::compositor::PixelBuffer;
+use crate::wayland::region::coalesce;
 use crate::wayland::server::{CompositorState, SurfaceFrame, SurfaceKey};
+
+pub use crate::wayland::region::Rect;
 
 /// How a surface is placed on the output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,14 +55,6 @@ pub struct Placement {
     pub z: i32,
     /// Whether a zero alpha byte means transparent (ARGB) or opaque (XRGB).
     pub has_alpha: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rect {
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
 }
 
 /// The compositing policy applied when a surface does not specify a position.
@@ -47,10 +69,275 @@ pub enum Layout {
     Tiled,
 }
 
-/// Composites committed surfaces into `dst`.
+/// Counters read from the actual composite loops.
 ///
-/// Returns the number of surfaces drawn, so a caller can distinguish "presented
-/// an empty frame" from "presented N surfaces".
+/// `damaged_pixels` and `total_pixels` are cumulative too, which makes
+/// `damaged_pixels / total_pixels` the average fraction of the output this
+/// compositor had to touch. A per-frame view is in [`CompositeOutcome`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompositorStats {
+    pub frames: u64,
+    pub full_redraws: u64,
+    pub damaged_pixels: u64,
+    pub total_pixels: u64,
+}
+
+impl CompositorStats {
+    /// Fraction of output pixels this compositor redrew, in the range 0..=1.
+    pub fn damaged_fraction(&self) -> f64 {
+        if self.total_pixels == 0 {
+            0.0
+        } else {
+            self.damaged_pixels as f64 / self.total_pixels as f64
+        }
+    }
+}
+
+/// What one [`Compositor::composite`] call did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompositeOutcome {
+    /// Surfaces that had a committed frame in the plan.
+    pub surfaces: usize,
+    /// Whether the whole output was redrawn.
+    pub full_redraw: bool,
+    /// Output pixels this frame redrew. `total_pixels` when full.
+    pub damaged_pixels: u64,
+    /// Output pixels that exist, whether or not they were touched.
+    pub total_pixels: u64,
+    /// Cumulative counters after this frame.
+    pub stats: CompositorStats,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SurfaceSignature {
+    key: SurfaceKey,
+    dst: Rect,
+    z: i32,
+    has_alpha: bool,
+    width: u32,
+    height: u32,
+    buffer_scale: i32,
+    transform: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FrameSignature {
+    out_w: u32,
+    out_h: u32,
+    layout: Layout,
+    surfaces: Vec<SurfaceSignature>,
+}
+
+/// A compositor that remembers the previous frame so it can honour damage.
+///
+/// The background colour is part of the contract: a full redraw clears the
+/// whole buffer to it, and a damage-limited redraw clears only the damaged
+/// rectangles to it before redrawing every surface that overlaps them. Calling
+/// this with the same inputs as "clear + full blit" produces the same bytes.
+pub struct Compositor {
+    background: u32,
+    previous: Option<FrameSignature>,
+    stats: CompositorStats,
+}
+
+impl Default for Compositor {
+    fn default() -> Self {
+        Self::new(0xFF000000)
+    }
+}
+
+impl Compositor {
+    pub fn new(background: u32) -> Self {
+        Self {
+            background,
+            previous: None,
+            stats: CompositorStats::default(),
+        }
+    }
+
+    pub fn stats(&self) -> CompositorStats {
+        self.stats
+    }
+
+    /// Composite `state` into `dst`, redrawing only what changed when possible.
+    pub fn composite(
+        &mut self,
+        dst: &mut PixelBuffer,
+        state: &mut CompositorState,
+        layout: Layout,
+    ) -> CompositeOutcome {
+        let placements = plan(state, dst.width, dst.height, layout);
+        let signature = signature(dst, state, &placements, layout);
+        let damage = state.take_damage();
+        let total = dst.width as u64 * dst.height as u64;
+        let output = Rect::output(dst.width, dst.height);
+
+        let (full_redraw, rects) = match self.previous.as_ref() {
+            // No previous frame: nothing is on screen yet.
+            None => (true, vec![output]),
+            // The plan, a surface's geometry, or the output changed. The old
+            // pixels are not where the new frame expects them, so repaint all.
+            Some(prev) if *prev != signature => (true, vec![output]),
+            Some(_) => {
+                let mut mapped = Vec::new();
+                let mut untracked = false;
+                for (key, rects) in &damage {
+                    let Some(placement) = placements.iter().find(|p| p.key == *key) else {
+                        // A committed surface has no placement (it was
+                        // destroyed between commit and paint): there is no
+                        // rectangle we could prove complete.
+                        untracked = true;
+                        continue;
+                    };
+                    let Some(frame) = state.frame(*key) else {
+                        untracked = true;
+                        continue;
+                    };
+                    for rect in rects {
+                        if let Some(mapped_rect) = map_damage(frame, placement, *rect, output) {
+                            mapped.push(mapped_rect);
+                        }
+                    }
+                }
+                if untracked {
+                    (true, vec![output])
+                } else {
+                    (false, coalesce(mapped, output))
+                }
+            }
+        };
+
+        let mut damaged_pixels = 0u64;
+        if full_redraw {
+            dst.clear(self.background);
+            for p in &placements {
+                if let Some(frame) = state.frame(p.key) {
+                    blit_surface_clipped(dst, frame, p, output);
+                }
+            }
+            damaged_pixels = total;
+        } else {
+            for rect in &rects {
+                fill_rect(dst, *rect, self.background);
+                for p in &placements {
+                    if let Some(frame) = state.frame(p.key) {
+                        blit_surface_clipped(dst, frame, p, *rect);
+                    }
+                }
+                damaged_pixels += rect.area();
+            }
+        }
+
+        self.previous = Some(signature);
+        self.stats.frames += 1;
+        if full_redraw {
+            self.stats.full_redraws += 1;
+        }
+        self.stats.damaged_pixels += damaged_pixels;
+        self.stats.total_pixels += total;
+
+        CompositeOutcome {
+            surfaces: placements.len(),
+            full_redraw,
+            damaged_pixels,
+            total_pixels: total,
+            stats: self.stats,
+        }
+    }
+}
+
+/// Clear a rectangle to `color`, clipped to the buffer.
+fn fill_rect(dst: &mut PixelBuffer, rect: Rect, color: u32) {
+    if rect.is_empty() {
+        return;
+    }
+    dst.fill_rect(rect.x, rect.y, rect.width, rect.height, color);
+}
+
+fn signature(
+    dst: &PixelBuffer,
+    state: &CompositorState,
+    placements: &[Placement],
+    layout: Layout,
+) -> FrameSignature {
+    let mut surfaces = Vec::with_capacity(placements.len());
+    for p in placements {
+        let Some(frame) = state.frame(p.key) else {
+            continue;
+        };
+        surfaces.push(SurfaceSignature {
+            key: p.key,
+            dst: p.dst,
+            z: p.z,
+            has_alpha: p.has_alpha,
+            width: frame.width,
+            height: frame.height,
+            buffer_scale: frame.buffer_scale,
+            transform: frame.transform,
+        });
+    }
+    FrameSignature {
+        out_w: dst.width,
+        out_h: dst.height,
+        layout,
+        surfaces,
+    }
+}
+
+/// Map a damage rectangle in surface/buffer pixels to output pixels.
+///
+/// The mapping mirrors [`blit_surface_clipped`] exactly: the surface is scaled
+/// to fit its placement, centred, and sampled nearest-neighbour. A source span
+/// `[a, b)` becomes the destination span whose sampled source pixels can fall
+/// inside it; the low edge is rounded down and the high edge up so the result
+/// is conservative (it may redraw one extra pixel, never one too few).
+fn map_damage(frame: &SurfaceFrame, p: &Placement, damage: Rect, output: Rect) -> Option<Rect> {
+    if frame.width == 0 || frame.height == 0 || damage.is_empty() {
+        return None;
+    }
+    let x0 = (damage.x as i64).max(0);
+    let y0 = (damage.y as i64).max(0);
+    let x1 = (damage.x as i64 + damage.width as i64).min(frame.width as i64);
+    let y1 = (damage.y as i64 + damage.height as i64).min(frame.height as i64);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+
+    let (scaled_w, scaled_h) = fit_within(
+        frame.width,
+        frame.height,
+        p.dst.width,
+        p.dst.height,
+        p.has_alpha,
+    );
+    if scaled_w == 0 || scaled_h == 0 {
+        return None;
+    }
+
+    let origin_x = p.dst.x as i64 + (p.dst.width as i64 - scaled_w as i64) / 2;
+    let origin_y = p.dst.y as i64 + (p.dst.height as i64 - scaled_h as i64) / 2;
+
+    // sample(x) = floor(x * src / dst). A source pixel in [a, b) is sampled by
+    // destination pixels in [floor(a*dst/src), ceil(b*dst/src)).
+    let dx0 = x0 * scaled_w as i64 / frame.width as i64;
+    let dx1 = (x1 * scaled_w as i64 + frame.width as i64 - 1) / frame.width as i64;
+    let dy0 = y0 * scaled_h as i64 / frame.height as i64;
+    let dy1 = (y1 * scaled_h as i64 + frame.height as i64 - 1) / frame.height as i64;
+
+    Rect::from_edges(
+        origin_x + dx0,
+        origin_y + dy0,
+        origin_x + dx1,
+        origin_y + dy1,
+    )?
+    .clip_to(output)
+}
+
+/// Composites committed surfaces into `dst`, ignoring damage.
+///
+/// This is the unconditional full redraw. It does not clear `dst` first, which
+/// is the historical behaviour tests and the client helper rely on; the
+/// damage-aware path is [`Compositor::composite`].
 pub fn composite(dst: &mut PixelBuffer, state: &CompositorState, layout: Layout) -> usize {
     let placements = plan(state, dst.width, dst.height, layout);
     for p in &placements {
@@ -65,7 +352,7 @@ pub fn composite(dst: &mut PixelBuffer, state: &CompositorState, layout: Layout)
 /// Work out where each surface goes, without touching pixels.
 ///
 /// Kept separate from [`composite`] so the layout can be asserted in tests
-/// without rendering, and so a future damage-tracking path can reuse it.
+/// without rendering, and so the damage path can reuse it.
 pub fn plan(state: &CompositorState, out_w: u32, out_h: u32, layout: Layout) -> Vec<Placement> {
     let frames = state.frames();
     let mut out = Vec::with_capacity(frames.len());
@@ -122,6 +409,21 @@ pub fn plan(state: &CompositorState, out_w: u32, out_h: u32, layout: Layout) -> 
 /// opaque regardless of their high byte, because that byte is not meaningful in
 /// that format and treating it as alpha would punch holes in the surface.
 pub fn blit_surface(dst: &mut PixelBuffer, frame: &SurfaceFrame, p: &Placement) {
+    blit_surface_clipped(dst, frame, p, Rect::output(dst.width, dst.height));
+}
+
+/// Draw the part of a surface that falls inside `clip` (output pixels).
+///
+/// Sampling is nearest-neighbour against the scaled size, exactly as
+/// `SurfaceFrame::scaled_to` does; it reads the source pixel directly instead
+/// of materialising the scaled image, so a small damage rectangle costs
+/// proportional time rather than a full-frame allocation.
+pub fn blit_surface_clipped(
+    dst: &mut PixelBuffer,
+    frame: &SurfaceFrame,
+    p: &Placement,
+    clip: Rect,
+) {
     if p.dst.width == 0 || p.dst.height == 0 || frame.width == 0 || frame.height == 0 {
         return;
     }
@@ -136,32 +438,43 @@ pub fn blit_surface(dst: &mut PixelBuffer, frame: &SurfaceFrame, p: &Placement) 
         p.dst.height,
         p.has_alpha,
     );
+    if scaled_w == 0 || scaled_h == 0 {
+        return;
+    }
 
-    let src_pixels = if scaled_w == frame.width && scaled_h == frame.height {
-        None // no scaling needed
-    } else {
-        Some(frame.scaled_to(scaled_w, scaled_h))
+    let origin_x = p.dst.x as i64 + (p.dst.width as i64 - scaled_w as i64) / 2;
+    let origin_y = p.dst.y as i64 + (p.dst.height as i64 - scaled_h as i64) / 2;
+    let output = Rect::output(dst.width, dst.height);
+    let Some(area) = Rect::from_edges(
+        origin_x,
+        origin_y,
+        origin_x + scaled_w as i64,
+        origin_y + scaled_h as i64,
+    )
+    .and_then(|r| r.intersection(&clip))
+    .and_then(|r| r.intersection(&output)) else {
+        return;
     };
-    let src: &[u32] = match &src_pixels {
-        Some(v) => v,
-        None => &frame.pixels,
-    };
 
-    let origin_x = p.dst.x + ((p.dst.width - scaled_w) / 2) as i32;
-    let origin_y = p.dst.y + ((p.dst.height - scaled_h) / 2) as i32;
-
-    for y in 0..scaled_h {
-        let dy = origin_y + y as i32;
-        if dy < 0 || dy >= dst.height as i32 {
-            continue;
-        }
-        for x in 0..scaled_w {
-            let dx = origin_x + x as i32;
-            if dx < 0 || dx >= dst.width as i32 {
-                continue;
-            }
-            let src_idx = (y as usize) * (scaled_w as usize) + (x as usize);
-            let color = src[src_idx];
+    let scaled = scaled_w != frame.width || scaled_h != frame.height;
+    for dy in area.y..area.y + area.height as i32 {
+        let local_y = (dy as i64 - origin_y) as u32;
+        let sy = if scaled {
+            ((local_y as u64 * frame.height as u64) / scaled_h as u64).min(frame.height as u64 - 1)
+                as u32
+        } else {
+            local_y
+        };
+        let row = sy as usize * frame.width as usize;
+        for dx in area.x..area.x + area.width as i32 {
+            let local_x = (dx as i64 - origin_x) as u32;
+            let sx = if scaled {
+                ((local_x as u64 * frame.width as u64) / scaled_w as u64)
+                    .min(frame.width as u64 - 1) as u32
+            } else {
+                local_x
+            };
+            let color = frame.pixels[row + sx as usize];
             let alpha = if p.has_alpha {
                 (color >> 24) & 0xFF
             } else {
@@ -236,6 +549,7 @@ mod tests {
             transform: 0,
             offset: (0, 0),
             serial: 0,
+            damage: vec![Rect::output(w, h)],
         }
     }
 
@@ -245,6 +559,29 @@ mod tests {
             st.commit(f);
         }
         st
+    }
+
+    /// A fresh state with the same frames, so a full redraw can be computed as
+    /// an independent reference rather than compared with itself.
+    fn clone_state(state: &CompositorState) -> CompositorState {
+        state_with(state.frames().to_vec())
+    }
+
+    fn reference(frames: &CompositorState, w: u32, h: u32, layout: Layout) -> PixelBuffer {
+        let st = clone_state(frames);
+        let mut dst = PixelBuffer::new(w, h);
+        dst.clear(0xFF000000);
+        composite(&mut dst, &st, layout);
+        dst
+    }
+
+    fn assert_same_bytes(a: &PixelBuffer, b: &PixelBuffer) {
+        assert_eq!(a.width, b.width);
+        assert_eq!(a.height, b.height);
+        assert!(
+            a.pixels == b.pixels,
+            "damage-limited output differs from a full redraw"
+        );
     }
 
     #[test]
@@ -351,6 +688,31 @@ mod tests {
     }
 
     #[test]
+    fn direct_sampling_matches_scaled_to() {
+        // The damage path reads source pixels directly instead of allocating a
+        // scaled image. Both must produce the same nearest-neighbour samples.
+        let f = frame(1, 1, 3, 3, (0..9).map(|i| 0xFF00_0000 | i).collect());
+        let scaled = f.scaled_to(6, 6);
+        let mut dst = PixelBuffer::new(6, 6);
+        let p = Placement {
+            key: f.key,
+            dst: Rect::new(0, 0, 6, 6),
+            z: 0,
+            has_alpha: true,
+        };
+        blit_surface(&mut dst, &f, &p);
+        for y in 0..6 {
+            for x in 0..6 {
+                assert_eq!(
+                    dst.get_pixel(x, y),
+                    scaled[(y * 6 + x) as usize],
+                    "pixel ({x},{y})"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn composite_respects_transparent_pixels() {
         let mut dst = PixelBuffer::new(4, 4);
         dst.clear(0xFF102030);
@@ -393,5 +755,262 @@ mod tests {
         ]);
         composite(&mut dst, &st, Layout::Fullscreen);
         assert_eq!(dst.get_pixel(4, 4), 0xFF222222);
+    }
+
+    // ── damage ──────────────────────────────────────────────────────────────
+
+    #[test]
+    fn first_composite_is_a_full_redraw() {
+        let mut st = state_with(vec![frame(1, 5, 8, 8, vec![0xFF112233; 64])]);
+        let mut dst = PixelBuffer::new(16, 16);
+        let mut c = Compositor::default();
+        let out = c.composite(&mut dst, &mut st, Layout::Fullscreen);
+        assert!(out.full_redraw);
+        assert_eq!(out.damaged_pixels, 16 * 16);
+        assert_eq!(out.stats.full_redraws, 1);
+        assert_eq!(out.stats.frames, 1);
+    }
+
+    #[test]
+    fn commit_without_damage_after_a_full_frame_touches_no_pixels() {
+        let mut st = state_with(vec![frame(1, 5, 16, 16, vec![0xFF112233; 256])]);
+        let mut dst = PixelBuffer::new(16, 16);
+        let mut c = Compositor::default();
+        let first = c.composite(&mut dst, &mut st, Layout::Fullscreen);
+        assert!(first.full_redraw);
+        let before = dst.pixels.clone();
+
+        // Same buffer, same geometry, no damage: the client says nothing moved.
+        let mut f = st
+            .frame(SurfaceKey {
+                client: 1,
+                object: 5,
+            })
+            .cloned()
+            .unwrap();
+        f.damage.clear();
+        f.serial += 1;
+        st.commit(f);
+
+        let second = c.composite(&mut dst, &mut st, Layout::Fullscreen);
+        assert!(!second.full_redraw);
+        assert_eq!(second.damaged_pixels, 0);
+        assert_eq!(second.stats.full_redraws, first.stats.full_redraws);
+        assert!(dst.pixels == before, "a damage-free commit rewrote pixels");
+    }
+
+    #[test]
+    fn small_damage_after_a_full_frame_is_reported_as_a_fraction() {
+        let mut st = state_with(vec![frame(1, 5, 64, 64, vec![0xFF112233; 64 * 64])]);
+        let mut dst = PixelBuffer::new(64, 64);
+        let mut c = Compositor::default();
+        let first = c.composite(&mut dst, &mut st, Layout::Fullscreen);
+        assert_eq!(first.stats.full_redraws, 1);
+
+        // Change a 2x2 patch and declare exactly that patch damaged.
+        let key = SurfaceKey {
+            client: 1,
+            object: 5,
+        };
+        let mut f = st.frame(key).cloned().unwrap();
+        f.damage = vec![Rect::new(10, 10, 2, 2)];
+        for y in 10..12 {
+            for x in 10..12 {
+                f.pixels[y * 64 + x] = 0xFFFF0000;
+            }
+        }
+        st.commit(f);
+        let out = c.composite(&mut dst, &mut st, Layout::Fullscreen);
+
+        assert!(!out.full_redraw);
+        assert_eq!(out.damaged_pixels, 4);
+        assert_eq!(out.total_pixels, 64 * 64);
+        assert!(out.damaged_pixels * 100 < out.total_pixels);
+        assert_eq!(
+            out.stats.full_redraws, 1,
+            "damage must not force a full frame"
+        );
+        assert_eq!(dst.get_pixel(10, 10), 0xFFFF0000);
+        assert_eq!(dst.get_pixel(11, 11), 0xFFFF0000);
+        assert_eq!(dst.get_pixel(9, 9), 0xFF112233);
+    }
+
+    #[test]
+    fn damaged_redraw_equals_a_full_redraw_for_alpha_content() {
+        let w = 24u32;
+        let h = 24u32;
+        let mut pixels = vec![0xFF102030u32; (w * h) as usize];
+        // A translucent block so a double blend would be visible.
+        for y in 4..20 {
+            for x in 4..20 {
+                pixels[(y * w + x) as usize] = 0x8033CC99;
+            }
+        }
+        let key = SurfaceKey {
+            client: 1,
+            object: 5,
+        };
+        let mut st = state_with(vec![frame(1, 5, w, h, pixels.clone())]);
+        let mut dst = PixelBuffer::new(w, h);
+        let mut c = Compositor::default();
+        c.composite(&mut dst, &mut st, Layout::Fullscreen);
+
+        // Repaint a small part of the translucent block.
+        let mut f = st.frame(key).cloned().unwrap();
+        for y in 8..12 {
+            for x in 8..12 {
+                f.pixels[(y * w + x) as usize] = 0xC0CC3344;
+            }
+        }
+        f.damage = vec![Rect::new(8, 8, 4, 4)];
+        st.commit(f);
+
+        let out = c.composite(&mut dst, &mut st, Layout::Fullscreen);
+        assert!(!out.full_redraw);
+        assert_eq!(out.damaged_pixels, 16);
+        let reference = reference(&st, w, h, Layout::Fullscreen);
+        assert_same_bytes(&dst, &reference);
+    }
+
+    #[test]
+    fn damaged_redraw_equals_a_full_redraw_when_a_surface_moves() {
+        let key = SurfaceKey {
+            client: 1,
+            object: 5,
+        };
+        let mut st = state_with(vec![frame(1, 5, 8, 8, vec![0xFF2244AA; 64])]);
+        let mut dst = PixelBuffer::new(32, 32);
+        let mut c = Compositor::default();
+        c.composite(&mut dst, &mut st, Layout::Fullscreen);
+
+        let mut f = st.frame(key).cloned().unwrap();
+        f.offset = (8, 4);
+        f.damage = vec![Rect::new(0, 0, 2, 2)];
+        st.commit(f);
+
+        let out = c.composite(&mut dst, &mut st, Layout::Fullscreen);
+        // Moving changes the placement, so the old pixels cannot be reused.
+        assert!(out.full_redraw);
+        let reference = reference(&st, 32, 32, Layout::Fullscreen);
+        assert_same_bytes(&dst, &reference);
+    }
+
+    #[test]
+    fn damaged_redraw_equals_a_full_redraw_when_a_surface_resizes() {
+        let key = SurfaceKey {
+            client: 1,
+            object: 5,
+        };
+        let mut st = state_with(vec![frame(1, 5, 8, 8, vec![0xFF2244AA; 64])]);
+        let mut dst = PixelBuffer::new(32, 32);
+        let mut c = Compositor::default();
+        c.composite(&mut dst, &mut st, Layout::Fullscreen);
+
+        let mut f = st.frame(key).cloned().unwrap();
+        f.width = 4;
+        f.height = 4;
+        f.pixels = vec![0xFFAA4422; 16];
+        f.damage = vec![Rect::new(0, 0, 4, 4)];
+        st.commit(f);
+
+        let out = c.composite(&mut dst, &mut st, Layout::Fullscreen);
+        assert!(out.full_redraw);
+        let reference = reference(&st, 32, 32, Layout::Fullscreen);
+        assert_same_bytes(&dst, &reference);
+    }
+
+    #[test]
+    fn damaged_redraw_equals_a_full_redraw_in_a_tiled_layout() {
+        let keys: Vec<SurfaceKey> = (1..=4)
+            .map(|object| SurfaceKey { client: 1, object })
+            .collect();
+        let mut st = state_with(vec![
+            frame(1, 1, 4, 4, vec![0xFF110000; 16]),
+            frame(1, 2, 4, 4, vec![0xFF001100; 16]),
+            frame(1, 3, 4, 4, vec![0xFF000011; 16]),
+            frame(1, 4, 4, 4, vec![0xFF111111; 16]),
+        ]);
+        let mut dst = PixelBuffer::new(40, 40);
+        let mut c = Compositor::default();
+        c.composite(&mut dst, &mut st, Layout::Tiled);
+
+        // Change one tiled surface in a corner of its cell.
+        let mut f = st.frame(keys[1]).cloned().unwrap();
+        for y in 0..2 {
+            for x in 0..2 {
+                f.pixels[y * 4 + x] = 0xFFFF00FF;
+            }
+        }
+        f.damage = vec![Rect::new(0, 0, 2, 2)];
+        st.commit(f);
+
+        let out = c.composite(&mut dst, &mut st, Layout::Tiled);
+        assert!(!out.full_redraw);
+        assert!(out.damaged_pixels < out.total_pixels);
+        let reference = reference(&st, 40, 40, Layout::Tiled);
+        assert_same_bytes(&dst, &reference);
+    }
+
+    #[test]
+    fn adding_or_removing_a_surface_forces_a_full_redraw() {
+        let mut st = state_with(vec![frame(1, 1, 8, 8, vec![0xFF112233; 64])]);
+        let mut dst = PixelBuffer::new(16, 16);
+        let mut c = Compositor::default();
+        c.composite(&mut dst, &mut st, Layout::Tiled);
+
+        st.commit(frame(1, 2, 8, 8, vec![0xFF445566; 64]));
+        let added = c.composite(&mut dst, &mut st, Layout::Tiled);
+        assert!(added.full_redraw);
+
+        let key = SurfaceKey {
+            client: 1,
+            object: 1,
+        };
+        st.destroy(key);
+        let removed = c.composite(&mut dst, &mut st, Layout::Tiled);
+        assert!(removed.full_redraw);
+        assert_eq!(removed.stats.full_redraws, 3);
+    }
+
+    #[test]
+    fn damage_is_clipped_to_the_output() {
+        let key = SurfaceKey {
+            client: 1,
+            object: 5,
+        };
+        let mut st = state_with(vec![frame(1, 5, 16, 16, vec![0xFF112233; 256])]);
+        let mut dst = PixelBuffer::new(16, 16);
+        let mut c = Compositor::default();
+        c.composite(&mut dst, &mut st, Layout::Fullscreen);
+
+        let mut f = st.frame(key).cloned().unwrap();
+        f.damage = vec![Rect::new(-100, -100, 1000, 1000)];
+        st.commit(f);
+        let out = c.composite(&mut dst, &mut st, Layout::Fullscreen);
+        assert!(!out.full_redraw);
+        assert_eq!(out.damaged_pixels, 16 * 16);
+    }
+
+    #[test]
+    fn coalescing_overlapping_damage_redraws_each_pixel_once() {
+        let key = SurfaceKey {
+            client: 1,
+            object: 5,
+        };
+        let mut st = state_with(vec![frame(1, 5, 16, 16, vec![0xFF112233; 256])]);
+        let mut dst = PixelBuffer::new(16, 16);
+        let mut c = Compositor::default();
+        c.composite(&mut dst, &mut st, Layout::Fullscreen);
+
+        let mut f = st.frame(key).cloned().unwrap();
+        f.damage = vec![
+            Rect::new(2, 2, 4, 4),
+            Rect::new(4, 4, 4, 4),
+            Rect::new(2, 2, 4, 4),
+        ];
+        st.commit(f);
+        let out = c.composite(&mut dst, &mut st, Layout::Fullscreen);
+        // The union of the three is a 6x6 bounding box, not the 48-pixel sum.
+        assert_eq!(out.damaged_pixels, 36);
     }
 }

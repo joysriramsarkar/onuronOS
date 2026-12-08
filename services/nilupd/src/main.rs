@@ -1,14 +1,14 @@
 // services/nilupd/src/main.rs — Onuron OS A/B System Update daemon/CLI.
 // Thin CLI over the `nilupd` library crate.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nilpkg::get_key_dir;
 use nilupd::{
     apply_any, apply_payload, boot_status, check_slot, fetch_payload, fetch_update,
-    get_install_root, initialize_install_root, mark_boot_successful, record_boot_attempt,
-    rollback, status, verify_any, verify_payload, FetchUpdateOptions,
+    get_install_root, initialize_install_root, mark_boot_successful, record_boot_attempt, rollback,
+    status, verify_any, verify_payload, FetchUpdateOptions,
 };
 
 fn print_help() {
@@ -16,17 +16,25 @@ fn print_help() {
     println!("     Onuron OS A/B System Update (nilupd)                ");
     println!("=========================================================");
     println!("Usage:");
-    println!("  nilupd verify <update-dir>   — Verify a signed update (image or multi-file payload)");
-    println!("  nilupd apply <update-dir>    — Verify and atomically apply to the inactive slot");
+    println!(
+        "  nilupd verify <update-dir>   — Verify a signed update (image or multi-file payload)"
+    );
+    println!("  nilupd apply <update-dir> [--install-root DIR] [--key-dir DIR]");
+    println!("                               — Verify and atomically apply to the inactive slot");
     println!("  nilupd verify-payload <dir>  — Verify a multi-file payload manifest and every file digest");
-    println!("  nilupd apply-payload <dir>   — Stage, verify and atomically apply a multi-file payload");
+    println!("  nilupd apply-payload <dir> [--install-root DIR] [--key-dir DIR]");
+    println!(
+        "                               — Stage, verify and atomically apply a multi-file payload"
+    );
     println!("  nilupd fetch <manifest-url> [--image <url>] [--apply] [--allow-insecure]");
     println!("                               — Fetch signed OTA update over HTTPS, verify, and optionally apply");
     println!("  nilupd fetch-payload <manifest-url> [--base <url>] [--apply] [--allow-insecure]");
     println!("                               — Fetch a signed multi-file payload (manifest + files), verify, optionally apply");
     println!("  nilupd rollback              — Flip back to the previously active slot");
     println!("  nilupd status                — Show the active slot and running image hash");
-    println!("  nilupd check-slot <A|B>      — Verify a slot is complete (image digest or payload tree)");
+    println!(
+        "  nilupd check-slot <A|B>      — Verify a slot is complete (image digest or payload tree)"
+    );
     println!("  nilupd init-root <dir> <image> — Initialise an A/B install root (tests/recovery)");
     println!("  nilupd boot-status           — Show bootloader/boot-control slot state & tries remaining");
     println!("  nilupd boot-mark-success     — Confirm current boot candidate successful (clears rollback)");
@@ -34,6 +42,45 @@ fn print_help() {
     println!("  nilupd daemon                — Recover any interrupted update, then run");
     println!("  nilupd help                  — Show this message");
     println!("=========================================================");
+}
+
+/// Parse an apply command's target directory plus optional explicit paths.
+///
+/// The product defaults are unchanged: `--install-root` defaults to
+/// `get_install_root()` and `--key-dir` to the system trust store. The flags
+/// are for applying to a mounted image or a test root; they never change what
+/// the daemon uses when it runs from nilinit.
+fn parse_apply_targets(
+    args: &[String],
+    usage: &str,
+) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    let Some(dir) = args.first() else {
+        return Err(format!("Usage: {usage}"));
+    };
+    let mut install_root = get_install_root();
+    let mut key_dir = get_key_dir();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--install-root" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or("--install-root requires a directory argument")?;
+                install_root = PathBuf::from(value);
+            }
+            "--key-dir" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or("--key-dir requires a directory argument")?;
+                key_dir = PathBuf::from(value);
+            }
+            other => return Err(format!("Unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    Ok((PathBuf::from(dir), install_root, key_dir))
 }
 
 fn main() -> ExitCode {
@@ -72,18 +119,26 @@ fn main() -> ExitCode {
                         },
                         &digest[..16.min(digest.len())]
                     );
-                    println!("[nilupd] Note: update trust only; measured boot / TPM is not implemented.");
+                    println!(
+                        "[nilupd] Note: update trust only; measured boot / TPM is not implemented."
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(e) => failure("Verification", e),
             }
         }
         "apply" => {
-            let Some(dir) = args.get(2) else {
-                eprintln!("Usage: nilupd apply <update-dir>");
-                return ExitCode::FAILURE;
+            let (dir, install_root, key_dir) = match parse_apply_targets(
+                &args[2..],
+                "nilupd apply <update-dir> [--install-root DIR] [--key-dir DIR]",
+            ) {
+                Ok(paths) => paths,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
             };
-            match apply_any(Path::new(dir), &get_install_root(), &get_key_dir()) {
+            match apply_any(&dir, &install_root, &key_dir) {
                 Ok(format) => {
                     println!(
                         "[nilupd] Applied {} update to the inactive slot",
@@ -108,18 +163,26 @@ fn main() -> ExitCode {
                         manifest.target_slot,
                         manifest.files.len()
                     );
-                    println!("[nilupd] Note: update trust only; measured boot / TPM is not implemented.");
+                    println!(
+                        "[nilupd] Note: update trust only; measured boot / TPM is not implemented."
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(e) => failure("Payload verification", e),
             }
         }
         "apply-payload" => {
-            let Some(dir) = args.get(2) else {
-                eprintln!("Usage: nilupd apply-payload <payload-dir>");
-                return ExitCode::FAILURE;
+            let (dir, install_root, key_dir) = match parse_apply_targets(
+                &args[2..],
+                "nilupd apply-payload <payload-dir> [--install-root DIR] [--key-dir DIR]",
+            ) {
+                Ok(paths) => paths,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
             };
-            match apply_payload(Path::new(dir), &get_install_root(), &get_key_dir()) {
+            match apply_payload(&dir, &install_root, &key_dir) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => failure("Payload update", e),
             }
@@ -174,11 +237,8 @@ fn main() -> ExitCode {
                         fetched.staging_dir.display()
                     );
                     if do_apply {
-                        let res = apply_any(
-                            &fetched.staging_dir,
-                            &get_install_root(),
-                            &get_key_dir(),
-                        );
+                        let res =
+                            apply_any(&fetched.staging_dir, &get_install_root(), &get_key_dir());
                         let _ = std::fs::remove_dir_all(&fetched.staging_dir);
                         match res {
                             Ok(_) => ExitCode::SUCCESS,
@@ -236,7 +296,10 @@ fn main() -> ExitCode {
                 &opts,
             ) {
                 Ok(staged) => {
-                    println!("[nilupd] Fetched and verified payload -> {}", staged.display());
+                    println!(
+                        "[nilupd] Fetched and verified payload -> {}",
+                        staged.display()
+                    );
                     if do_apply {
                         let res = apply_payload(&staged, &get_install_root(), &get_key_dir());
                         let _ = std::fs::remove_dir_all(&staged);
@@ -276,7 +339,11 @@ fn main() -> ExitCode {
                 Ok(meta) => {
                     println!(
                         "SLOT {slot} OK ({}, digest {})",
-                        if meta.format.is_empty() { "image" } else { &meta.format },
+                        if meta.format.is_empty() {
+                            "image"
+                        } else {
+                            &meta.format
+                        },
                         &meta.image_sha256[..16.min(meta.image_sha256.len())]
                     );
                     ExitCode::SUCCESS

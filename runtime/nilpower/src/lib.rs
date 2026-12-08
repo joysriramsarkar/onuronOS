@@ -1,4 +1,4 @@
-﻿// runtime/nilpower/src/lib.rs — Client for the powerd battery service.
+// runtime/nilpower/src/lib.rs — Client for the powerd battery service.
 //
 // Native Onuron applications must not read `/sys/class/power_supply` directly
 // (AGENTS.md §6: "Native applications should not access hardware directly.
@@ -84,7 +84,7 @@ impl PowerClient {
     fn request_over_ipc() -> Option<nilprotocol::BatteryInfoPayload> {
         use std::os::unix::net::UnixStream;
 
-    use nilprotocol::{Frame, MessageType};
+        use nilprotocol::{Frame, MessageType};
 
         let req = Frame::new(MessageType::PowerGetBattery, 1, Vec::new());
         for sock in socket_candidates() {
@@ -178,4 +178,3 @@ mod tests {
         assert!(!socket_candidates().is_empty());
     }
 }
-

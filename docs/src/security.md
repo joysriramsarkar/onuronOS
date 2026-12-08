@@ -14,29 +14,56 @@ To keep architectural claims transparent and verifiable, every security subsyste
 | **Package Signing (`nilpkg`)** | **Implemented** (Automated tests) | Ed25519 signature + SHA-256 payload digest + safe tar/zip extraction (`pkg/nilpkg/src/extract.rs`). Verified by 45+ unit/integration tests. | Hardware token / HSM signing not yet wired. |
 | **Permission Broker (`nilrt`)** | **Implemented** (Automated tests) | Per-app capability grants with atomic persistence, TTL auto-revocation, and path/device glob checks (`runtime/nilrt/src/permbroker.rs`). | Interactive UI prompt in `nilshell` is console/simulator-based. |
 | **Linux Namespaces (`nilrt`)** | **Implemented** (Linux/QEMU) | `CLONE_NEWPID`, `CLONE_NEWNS`, `CLONE_NEWNET`, `CLONE_NEWIPC`, `CLONE_NEWUTS` isolation (`runtime/nilrt/src/sandbox.rs`). The adversarial harness `build/sandbox-attack-test.py` (root; 6 cases, including a device created after the mount plan) proves a fresh `/proc`, hidden `/sys`, private `/tmp` and `/dev/shm`, a detached old root, uid/gid drop, seccomp user-notification path denial, network denial without the permission, and strict fail-closed setup. | Host-side Windows simulator (`nilsim`) uses per-app WebView2 user-data directories instead of Linux namespaces. No physical device has run the namespace path. |
-| **SELinux Policy (`security/selinux`)** | **Functional Prototype** | CIL policy modules (`00-base.cil`..`90-neverallow.cil`) audited in CI (`build/test_selinux_audit.py`) and runtime mode probe in `nilrt`. | Full enforcing mode across all hardware device nodes is a release-hardening milestone. |
-| **Storage Encryption (`nilkeyd`)** | **Functional Prototype** (QEMU-verified) | PIN + device-secret wrapped master key (AES-256-GCM / Argon2) and a Linux `fscrypt v2` policy applied by `nilkeyd` at PIN unlock (`FS_IOC_ADD_ENCRYPTION_KEY`, `FS_IOC_GET/SET_ENCRYPTION_POLICY`), with explicit-lock key eviction (`FS_IOC_REMOVE_ENCRYPTION_KEY`). `build/fscrypt-probe.py` boots a real ext4 `-O encrypt` disk and drives the real CLI through init → apply → lock → wrong PIN → unlock → idempotent re-apply → different-key refusal, plus busy-lock refusal → eviction → read denied → re-unlock. | Applies to newly created files only; a device with existing plaintext needs a factory reset/migration. The device secret is a file (`0400`), not a TEE. Eviction is explicit-lock only (no suspend hook). Not every legacy `/data` path is migrated to the encrypted targets. No physical device has run it. |
+| **SELinux Policy (`security/selinux`)** | **Functional Prototype** (policy source only) | A minimal CIL policy (`00-base.cil`..`90-neverallow.cil`) now compiles with `secilc` into `policy.33` and is built by `security/selinux/build.sh --check` / `--strict`; ADR-0031 records the class/user/role/SID model, the `init_t` + `nild`/`inputd`/`netd`/`powerd`/`nilkeyd` domains, and generated file contexts. `build/test_selinux_policy.py` proves compilation, determinism, structural invariants and that a broken policy leaves no binary; `build/test_selinux_audit.py` keeps the neverallow audit. | **No enforcing boot has run.** The image still passes `onuron.selinux=off`; the rootfs is not labeled (`setfiles` is not wired), so the exec transitions cannot fire yet. Domains for audio, camera, telephony, Bluetooth, shell, package manager, SoftBus and Android compatibility are deliberately absent. Capability/filesystem checks have not been validated against a live kernel. |
+| **Storage Encryption (`nilkeyd`)** | **Functional Prototype** (QEMU-verified) | PIN + device-secret wrapped master key (AES-256-GCM under an Argon2id KEK, m=19456 KiB / t=2 / p=1) and a Linux `fscrypt v2` policy applied by `nilkeyd` at PIN unlock (`FS_IOC_ADD_ENCRYPTION_KEY`, `FS_IOC_GET/SET_ENCRYPTION_POLICY`), with explicit-lock key eviction (`FS_IOC_REMOVE_ENCRYPTION_KEY`). Legacy PBKDF2 records still unwrap and are rewritten on the next successful unlock. `build/fscrypt-probe.py` boots a real ext4 `-O encrypt` disk and drives the real CLI through init → apply → lock → wrong PIN → unlock → idempotent re-apply → different-key refusal, plus busy-lock refusal → eviction → read denied → re-unlock. | Applies to newly created files only; a device with existing plaintext needs a factory reset/migration. The device secret is a file (`0400`), not a TEE. Eviction is explicit-lock only (no suspend hook). Not every legacy `/data` path is migrated to the encrypted targets. No physical device has run it, and no timing measurement on real hardware exists. |
 | **Verified Boot (`vbmeta` / A-B)** | **Experimental** | `mkvbmeta.py`, preflight checks, and `nilupd` signed A/B slot transactions (`services/nilupd`). | Bootloader root-of-trust fuse locking on physical reference hardware is not yet enabled. |
 
 ---
 
 ## 1. SELinux Policy Engine (CIL)
 
-Onuron OS implements Common Intermediate Language (CIL) SELinux policies in enforcing mode:
+OnuronOS keeps its SELinux policy source in CIL under `security/selinux/`. The
+policy is **compiled and audited**, but it is not yet enforcing: the image
+boots with `onuron.selinux=off`, `nilinit`'s refusal-without-policy logic is
+unchanged, and no enforcing boot has been run (ADR-0031).
 
 ```
 security/selinux/
-├── 00-base.cil         # System types, roles, classes, permissions
-├── 10-domains.cil      # Core daemon isolation & execution transitions
-├── 20-app-mcs.cil      # Multi-Category Security (MCS) per-app isolation
-├── 90-neverallow.cil   # Inviolable security constraints (neverallow rules)
-└── file_contexts       # Cryptographic file label mappings
+├── policy/00-base.cil      # classes, users/roles, SIDs, fsuse/genfscon
+├── policy/05-filecon.cil   # filecon source for the generated file_contexts
+├── policy/10-domains.cil   # init_t + native service domains, transitions
+├── policy/20-app-mcs.cil   # app placeholders (no MCS yet, no grants)
+├── policy/30-crypto-updates.cil  # nilkeyd / fscrypt
+├── policy/31-android-bridge.cil  # deliberately deferred
+├── policy/40-misc.cil      # nild, inputd, netd, powerd
+├── policy/50-media.cil     # deliberately deferred
+├── policy/60-a11y-vpn.cil  # deliberately deferred
+├── policy/90-neverallow.cil# compile-time security constraints
+├── fc/file_contexts        # generated by build.sh --emit-fc
+└── build.sh                # secilc build / --check / --strict
 ```
 
+The build uses `secilc -M false -c 33` and writes
+`/etc/selinux/targeted/policy/policy.33` plus the generated `file_contexts`.
+`build.sh --check` compiles into a temporary directory and reports the policy
+size and SHA-256; a compile error is fatal and never leaves a `policy.*`
+behind. The committed `fc/file_contexts` is regenerated with
+`build.sh --emit-fc`, not edited by hand.
+
+The policy is minimal on purpose. It defines `init_t` for PID 1 and only the
+domains whose source access has been audited: `nild`, `inputd`, `netd`,
+`powerd` and `nilkeyd`. There is no `unconfined` domain or role, MLS/MCS is
+disabled (per-app categories are not implemented), and domains for audio,
+camera, telephony, Bluetooth, the shell, `nilpkg`, SoftBus and Android
+compatibility are deliberately absent rather than guessed.
+
 ### Inviolable Invariants (`90-neverallow.cil`)
-- **No Direct Hardware Access**: User applications can never read or write directly to raw device nodes (`/dev/block/*`, `/dev/kmem`, `/dev/mem`).
-- **No Unconfined Daemons**: Every service operates within a strictly defined domain with minimal privileges.
-- **Immutable System**: Read-only system image cannot be remounted read-write by any non-recovery process.
+- **No Direct Hardware Access**: The app domain may never read or write raw
+  device nodes (`device_t`, `input_dev_t`).
+- **No Unconfined Daemons**: Every service operates within a named domain with
+  only the grants its code currently needs.
+- **No App Escalation**: An app can never transition into `init_t` or write the
+  native `nilos_data_t` store.
 
 ---
 
@@ -67,13 +94,27 @@ All `.nilax` packages must be cryptographically signed by an enrolled developer 
 - **Digest**: SHA-256 integrity hash computed over package payload bytes.
 - **Digital Signature**: Ed25519 public-key signature over canonical manifest metadata.
 - **Enforcement**: Any package with an invalid signature, mismatched hash, or missing signature is rejected at install time.
+- **Private key at rest**: `nilpkg keygen` wraps the Ed25519 signing key with Argon2id (m=19456 KiB, t=2, p=1) and an Encrypt-then-MAC HMAC-SHA256 tag (`enc3$argon2id$…`). Legacy `enc2$` (PBKDF2-HMAC-SHA256) and `enc1$` records still decrypt. Old and tampered records are rejected, and out-of-range parameters are refused before the KDF runs.
+
+### Device PIN record
+
+The lock-screen PIN is never stored in plaintext. Current records are
+`v2$argon2id$m=19456,t=2,p=1$<salt_hex>$<hash_hex>` (16-byte salt, 32-byte
+tag), written owner-only (`0600`) to `/data/nilos/pin_hash`. `v1$…` (iterated
+SHA-256) and legacy plaintext files still verify, but `check_pin` returns
+`VerifiedNeedsMigration`; `nilshell` and the lockscreen rewrite the file after
+a successful unlock. The PIN is a 4–8 digit device credential: there is no TEE
+and no hardware-backed secret, so Argon2id raises the offline guessing cost but
+does not remove it. Online guessing is slowed by a pure backoff schedule
+(0 s, 0 s, 30 s, 5 min, then a 30 min cap) applied by the lockscreen; the
+schedule is process-local, so a restart clears a pending wait.
 
 ---
 
 ## 4. Storage Encryption (`fscrypt v2` & `nilkeyd`)
 
 Data at rest is secured via a defense-in-depth model combining credential-bound key wrapping and native Linux `fscrypt v2`:
-- **Active Data Protection**: Device master keys are wrapped with AEAD (AES-256-GCM / Argon2 / SHA-256) bound to the device secret fingerprint and user PIN. Unwrapping requires the valid credential and matches device credentials.
+- **Active Data Protection**: Device master keys are wrapped with AEAD (AES-256-GCM) under a KEK derived with **Argon2id** (m=19456 KiB, t=2, p=1) and mixed with the device secret via SHA-256 domain separation. The record states its KDF and parameters (`"kdf": "argon2id", "kdf_params": "m=19456,t=2,p=1"`); `pbkdf2-sha256` records written before the change still unwrap and are re-wrapped under Argon2id on the next successful unlock. Unwrapping requires the valid credential and matches the device secret fingerprint. Parameter strings are range-checked before derivation, so a tampered record cannot cause an unbounded allocation or runtime.
 - **Kernel Directory Encryption (`fscrypt v2`)**: `nilkeyd` drives the kernel ioctls (`FS_IOC_ADD_ENCRYPTION_KEY`, `FS_IOC_GET_ENCRYPTION_POLICY_EX`, `FS_IOC_SET_ENCRYPTION_POLICY`) for AES-256-XTS contents and AES-256-CTS filenames.
   - **Unlock-time, not boot-time.** The key is PIN-derived, so boot cannot apply it. `/data` mounts with user-data dirs locked; `nilinit` logs that fact and claims no encryption. On OOBE PIN creation and on every successful lockscreen verification, `nilshell` runs `nilkeyd fscrypt`; the daemon unwraps the master key and applies the policy. The raw key never crosses the daemon socket.
   - **Idempotent and key-aware.** Before setting a policy, nilkeyd reads the directory's policy. The same key identifier is a success (a reboot re-adds the key); a different identifier is a failure, never a false success; v1/unknown policies are rejected. `EEXIST` is re-verified, not assumed.

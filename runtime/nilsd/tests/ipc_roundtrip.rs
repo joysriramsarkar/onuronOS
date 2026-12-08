@@ -20,10 +20,8 @@ fn serve_with_policy_answers_a_framed_request() {
     ));
     let _ = std::fs::remove_file(&path);
 
-    let policy = nilsd::auth::IpcPolicy::from_toml(
-        "[services.testd]\nallow_all = true\n",
-    )
-    .expect("test policy");
+    let policy = nilsd::auth::IpcPolicy::from_toml("[services.testd]\nallow_all = true\n")
+        .expect("test policy");
 
     let socket = path.clone();
     std::thread::spawn(move || {

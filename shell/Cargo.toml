@@ -19,3 +19,4 @@ nilandroid-client = { path = "../runtime/nilandroid-client" }
 nilpower = { path = "../runtime/nilpower" }
 nilnet = { path = "../runtime/nilnet" }
 nilweb = { path = "../runtime/nilweb" }
+argon2 = "0.5"

@@ -158,7 +158,10 @@ const HI_VOWELS: &[(&str, &str, &str)] = &[
     ("o", "ओ", "ो"),
 ];
 
-fn match_prefix<'a>(s: &str, table: &'a [(&'static str, &'static str)]) -> Option<(&'a str, &'a str)> {
+fn match_prefix<'a>(
+    s: &str,
+    table: &'a [(&'static str, &'static str)],
+) -> Option<(&'a str, &'a str)> {
     table
         .iter()
         .find(|(k, _)| s.starts_with(k))
@@ -169,10 +172,7 @@ fn match_vowel(
     s: &str,
     table: &[(&'static str, &'static str, &'static str)],
 ) -> Option<(&'static str, &'static str, &'static str)> {
-    table
-        .iter()
-        .find(|(k, _, _)| s.starts_with(k))
-        .copied()
+    table.iter().find(|(k, _, _)| s.starts_with(k)).copied()
 }
 
 fn transliterate_word_rules(
@@ -294,28 +294,14 @@ impl PhoneticEngine {
                     if let Some(hit) = self.bn_lexicon.get(lower.as_str()) {
                         (*hit).to_string()
                     } else {
-                        transliterate_word_rules(
-                            trimmed,
-                            BN_CONSONANTS,
-                            BN_VOWELS,
-                            "্",
-                            "ং",
-                            "।",
-                        )
+                        transliterate_word_rules(trimmed, BN_CONSONANTS, BN_VOWELS, "্", "ং", "।")
                     }
                 }
                 ImeLanguage::Hindi => {
                     if let Some(hit) = self.hi_lexicon.get(lower.as_str()) {
                         (*hit).to_string()
                     } else {
-                        transliterate_word_rules(
-                            trimmed,
-                            HI_CONSONANTS,
-                            HI_VOWELS,
-                            "्",
-                            "ं",
-                            "।",
-                        )
+                        transliterate_word_rules(trimmed, HI_CONSONANTS, HI_VOWELS, "्", "ं", "।")
                     }
                 }
                 ImeLanguage::English => w.to_string(),

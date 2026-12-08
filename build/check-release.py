@@ -18,8 +18,13 @@ the facts instead of trusting the labels:
 The signature step is the only step that can be ``[SKIP]``: it needs an update
 directory, a trust store and a locally built verification binary. A skip is
 never reported as a pass — pass ``--require-signature`` to turn it into a
-failure for release gates. The tool never fabricates a signature verdict from
-the manifest alone.
+failure for release gates. A verifier that runs and rejects the update is a
+failure even without the flag; only "could not check" is a skip. The failure
+detail distinguishes ``unsigned``, ``bad signature``, ``untrusted publisher``,
+``no trust store`` and ``no verifier tooling``. The tool never fabricates a
+signature verdict from the manifest alone.
+
+Exit codes: 0 = PASS, 1 = FAIL, 2 = usage error (argparse).
 
 Limitations: this checks *packaging integrity*, not a running image, not
 reproducibility, and not measured boot/TPM.
@@ -43,6 +48,11 @@ CHECKSUMS_NAME = "checksums.txt"
 MANIFEST_NAME = "manifest.json"
 DEFAULT_REQUIRED = (CHECKSUMS_NAME, MANIFEST_NAME)
 STATUS_LABELS = {"OK": "[ OK ]", "FAIL": "[FAIL]", "SKIP": "[SKIP]", "WARN": "[WARN]"}
+
+# Explicit process exit codes. ``argparse`` already exits 2 on bad usage.
+EXIT_PASS = 0
+EXIT_FAIL = 1
+EXIT_USAGE = 2
 
 
 class Check:
@@ -136,6 +146,27 @@ def _resolve_binary(explicit, name):
     return None, f"no executable {name} in target/debug, target/release or PATH"
 
 
+def classify_verifier_failure(output):
+    """Name the kind of signature failure from the CLI's own error text.
+
+    This only labels the CLI's verdict; it never decides trust itself.
+    """
+    text = output.lower()
+    if "no trusted publishers" in text:
+        return "no trust store"
+    if "unsigned" in text or "missing signature" in text:
+        return "unsigned"
+    if (
+        "signature verification failed" in text
+        or "invalid ed25519 signature" in text
+        or "invalid signature" in text
+    ):
+        return "bad signature"
+    if "not trusted" in text or "revoked" in text:
+        return "untrusted publisher"
+    return "verification failed"
+
+
 def _run_verifier(command):
     """Run the release verifier; return (ok, detail)."""
     try:
@@ -154,7 +185,8 @@ def _run_verifier(command):
     last = lines[-1].strip() if lines else "no output"
     if proc.returncode == 0:
         return True, last
-    return False, f"exit {proc.returncode}: {last}"
+    category = classify_verifier_failure(proc.stdout)
+    return False, f"{category}: exit {proc.returncode}: {last}"
 
 
 def check_signature(
@@ -179,9 +211,16 @@ def check_signature(
         )
 
     if update_dir is None:
-        return skipped("no --update-dir supplied")
+        # With --require-signature this is a failure, never a pass: no signed
+        # artifact was supplied, so the release is unsigned as far as the gate
+        # can tell.
+        return skipped(
+            "unsigned: no --update-dir supplied; no signed update was verified"
+        )
     if not os.path.isdir(update_dir):
         return Check("FAIL", "signed update directory", f"not found: {update_dir}")
+    if key_dir is not None and not os.path.isdir(key_dir):
+        return skipped(f"no trust store: --key-dir {key_dir} is not a directory")
 
     nilup, nilup_note = _resolve_binary(nilup_path, "nilup")
     nilupd, nilupd_note = _resolve_binary(nilupd_path, "nilupd")
@@ -194,19 +233,22 @@ def check_signature(
         command = [nilupd, "verify", update_dir]
     elif nilup and not key_dir:
         return skipped(
-            f"{nilup} requires --key-dir; nilupd not available ({nilupd_note})"
+            f"no trust store: {nilup} requires --key-dir; "
+            f"nilupd not available ({nilupd_note})"
         )
     elif nilupd and key_dir:
         return skipped(
-            f"{nilupd} verifies against the system trust store and cannot take "
-            f"--key-dir; build nilup ({nilup_note})"
+            f"no verifier tooling: {nilupd} verifies against the system trust "
+            f"store and cannot take --key-dir; build nilup ({nilup_note})"
         )
     else:
-        return skipped(f"{nilup_note}; {nilupd_note}")
+        return skipped(f"no verifier tooling: {nilup_note}; {nilupd_note}")
 
     ok, detail = _run_verifier(command)
     if ok:
         return Check("OK", "signed update verification", detail)
+    # A verifier that ran and rejected the update is always a failure, even
+    # without --require-signature: SKIP is only for "could not check".
     return Check("FAIL", "signed update verification", detail)
 
 
@@ -405,7 +447,7 @@ def print_report(checks, release_dir):
         f"({counts['OK']} ok, {counts['WARN']} warnings, "
         f"{counts['SKIP']} skipped, {counts['FAIL']} failed)"
     )
-    return 0 if result == "PASS" else 1
+    return EXIT_PASS if result == "PASS" else EXIT_FAIL
 
 
 def main(argv=None):

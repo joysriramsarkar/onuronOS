@@ -367,6 +367,15 @@ device safely.
   (encrypted names are unresolvable) rather than `ENOKEY` — the probe accepts
   `ENOENT`/`ENOKEY`/`EACCES` and the re-unlock proves the file was hidden, not
   deleted. A full default-target lock also scrubs `/run/nilos/master.key`.
+  **PIN and key wrapping (ADR-0027).** The device PIN moved from iterated
+  SHA-256 to Argon2id (`v2$argon2id$m=19456,t=2,p=1$…`), `nilkeyd` records
+  name their KDF so old PBKDF2 records still unwrap and migrate on the next
+  successful unlock, and `nilpkg` writes `enc3$` while still decrypting
+  `enc2$`. Parameters are bounds-checked before derivation and the RFC 9106
+  vector is a test, so this is not merely self-consistent. A 4–8 digit PIN is
+  still at most 10^8 candidates and there is no TEE; Argon2id raises cost, it
+  does not make the PIN strong. The backoff is process-local and only the
+  lockscreen uses it.
   **Still not done:** TEE-backed secret, suspend/screen-off eviction (no
   product suspend hook; an app may hold files open), v1/unknown-policy
   eviction, and legacy plaintext migration.
@@ -523,6 +532,12 @@ device safely.
   (`--check`) if the README drifts or a simulated screen lacks its badge. 12
   Python tests cover the generator, including a check that the checked-in README
   is fresh. The drift check is wired into `.github/workflows/code-quality.yml`.
+  The ledger also carries `integration` (`real`/`simulated`/`ui-only`/`none`)
+  and `hardware` (`validated`/`not-validated`/`qemu-only`/`none`) axes, so
+  "implemented, UI simulated, hardware not validated" is expressible without
+  inflating the implementation tier. On the HAL side the runtime now reports
+  `HalValue::Available/Simulated/Unavailable`; a placeholder is never
+  `Available` (ADR-0028).
 
 ---
 
@@ -560,6 +575,13 @@ device safely.
   toolchain variation changes the binaries inside the initramfs. Those limits
   are stated in `docs/reproducibility.md`; the real-disk check reports
   `unsupported` rather than passing when `mke2fs` predates `-E hash_seed`.
+  **Build output is gated:** `build.sh` now execs `build.py`, and
+  `targets/*/target.toml` carries `[binaries] required/optional`. A missing or
+  wrong-ELF-architecture required binary aborts before the kernel is downloaded,
+  and `build_manifest.json` (schema 2) records per-binary `present`/`sha256`
+  plus `not_run` verification statuses with a reason instead of the old
+  `planned_smoke`/`not_implemented` strings. The legacy fajita ISO builder is
+  archived under `archive/legacy-builds/` and the fake `build.ps1` is gone.
 
 ### F2. Signed updates with rollback
 

@@ -77,8 +77,9 @@ python3 build/check-release.py out/qemu-x86_64 \
     --update-dir /tmp/update --key-dir /etc/onuron/keys --require-signature
 ```
 
-Exit status is `0` when no check failed and `1` otherwise (the summary line is
-`RESULT: PASS` / `RESULT: FAIL`).
+Exit status is `0` when no check failed and `1` when any check failed (the
+summary line is `RESULT: PASS` / `RESULT: FAIL`). `argparse` exits `2` on a
+usage error; the full table is below.
 
 ### What is checked
 
@@ -115,16 +116,67 @@ If `--update-dir` is supplied, the tool runs the real verifier:
 * binaries are found at `--nilup`/`--nilupd`, then `target/debug`, then
   `target/release`, then `PATH`.
 
+`nilup verify` auto-detects the update layout: a single signed image
+(`update.json` + `image`) or a multi-file payload (`payload.json` + `files/`).
+Both use the same Ed25519 envelope and the same explicit trust store; the
+multi-file path also re-hashes every listed file.
+
 A successful verification prints `[ OK ] signed update verification`; a
-non-zero exit or an exec failure prints `[FAIL]` with the CLI's exit code and
-last output line.
+rejection prints `[FAIL]` with a named reason:
+
+| Reason | Meaning |
+|---|---|
+| `unsigned:` | the manifest has no `signature_hex`/`public_key_hex`, or no `--update-dir` was supplied |
+| `bad signature:` | the Ed25519 signature does not verify over the canonical manifest |
+| `untrusted publisher:` | the signature verifies with the key in the manifest, but that key is not in the trust store (or is revoked) |
+| `no trust store:` | `nilup` was given no readable `--key-dir`, or only `nilupd` is available and the system store is absent |
+| `no verifier tooling:` | neither a usable `nilup` nor `nilupd` could be found |
+| `verification failed:` | any other non-zero CLI exit, with the CLI's last line |
+
+These labels describe the verifier's own verdict; `check-release.py` never
+inspects `update.json` to decide trust.
 
 The step prints `[SKIP]` — **never a pass** — when there is no `--update-dir`,
 no verification binary, or `nilup` without a trust store. `--require-signature`
 turns any of those skips into `[FAIL] signed update verification (required)`
-and a failing exit status, which is what a release gate should use. The tool
-never derives a signature verdict from `update.json` itself; only the existing
-CLI decides trust.
+and exit status `1`, which is what a release gate should use. In particular, a
+missing `--update-dir` is reported as `unsigned:`, a missing trust store as
+`no trust store:`, and a missing binary as `no verifier tooling:`; none of
+them can turn into `RESULT: PASS`.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | `RESULT: PASS` — every check passed (skips are allowed without `--require-signature`) |
+| `1` | `RESULT: FAIL` — at least one check failed, including a required signature that could not be checked |
+| `2` | usage error from `argparse` (missing `release_dir`, unknown flag) |
+
+### The test-only trust anchor
+
+`build/tests/fixtures/release/` holds a deterministically derived Ed25519
+keypair named `TEST-ONLY-NOT-A-RELEASE-KEY`:
+
+* no private key file is committed — `build/test_release_signing.py` derives the
+  32-byte seed at runtime as `SHA-256("OnuronOS TEST-ONLY-NOT-A-RELEASE-KEY v1")`;
+* `TEST-ONLY-NOT-A-RELEASE-KEY.pub` is the matching public key;
+* `trust-store/trusted/TEST-ONLY-NOT-A-RELEASE-KEY.pub` is the same key in the
+  `nilpkg` trust-store layout.
+
+No default points at this fixture. `nilup`/`nilupd` still use
+`/etc/onuron/keys` unless an explicit `--key-dir` is supplied, and the release
+pipeline never references the fixture. It exists so
+`build/test_release_signing.py` can prove, end to end, that a signed payload
+verifies while tampered, unsigned, untrusted, truncated, wrong-slot and
+stale-base payloads are rejected. Because the seed is in git, provisioning it
+on a device would let anyone sign an accepted update.
+
+**No release key exists in this repository.** The real key ceremony (offline
+generation, HSM or equivalent custody, a signed key-provenance record, and
+human provisioning of the device trust store) is a human process and is not
+performed or simulated by these tools. Until that ceremony happens, a release
+gate can only be exercised with the test anchor; it must not be treated as
+evidence that a release is signed by a trusted publisher.
 
 ### Limitations
 
@@ -135,14 +187,18 @@ CLI decides trust.
   artifacts the manifest describes.
 * The signature step needs a locally built `nilup` (or `nilupd`) and a populated
   trust store; CI must build the workspace and provision the trusted publisher
-  keys before `--require-signature` can pass.
+  keys before `--require-signature` can pass. The checked-in fixture is only a
+  test trust store.
+* The gate proves that *some* key in the supplied trust store signed the
+  update. It does not prove that the trust store was provisioned correctly, that
+  the key was held offline, or that the release was authorized by a human.
 * Extra files are a warning, not an error; pass each expected payload with
   `--require` to make its presence mandatory.
 
 ## Tests
 
 ```
-python3 -m unittest build.test_sbom build.test_check_release
+python3 -m unittest build.test_sbom build.test_check_release build.test_release_signing
 ```
 
 `test_sbom.py` covers purl/checksum output, sorting, v3/v4 parsing, malformed
@@ -153,3 +209,14 @@ and missing files, an extra checksum entry, manifest digest/size mismatch,
 signature step: skip with no update directory or no binary, `--require-signature`
 failing that skip, a fake CLI being invoked with the expected arguments, and a
 non-zero CLI exit failing the release.
+
+`test_release_signing.py` is the end-to-end proof. It builds `nilup` and
+`nilupd` itself (cargo is present in CI; a host without cargo and without built
+binaries skips with a clear reason). It packs and signs a payload with the
+`TEST-ONLY-NOT-A-RELEASE-KEY` seed, verifies it against the fixture trust store,
+then asserts rejection for: a one-byte payload change, a changed manifest, an
+unsigned manifest, a different signing key, a truncated manifest, an unknown
+slot, a payload targeting the active slot, and a stale base digest. It also
+drives `check-release.py --require-signature` through the absent-signature,
+missing-tooling and missing-trust-store cases and proves the test trust store
+is the only configuration that reaches `RESULT: PASS`.

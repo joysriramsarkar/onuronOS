@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use nilpkg::{generate_keypair, hex};
 use nilupd::{
-    capture_source_xattrs, sign_payload, sign_update, validate_payload, verify_image,
+    capture_source_xattrs, sign_payload, sign_update, validate_payload, verify_any,
     PayloadDirectory, PayloadFile, PayloadManifest, UpdateManifest, PAYLOAD_FORMAT,
     PAYLOAD_FORMAT_VERSION,
 };
@@ -27,7 +27,7 @@ fn print_help() {
     println!("        Sign an OS system image and produce a verified A/B update directory.");
     println!("  nilup verify <update_dir> --key-dir <trusted_key_dir>");
     println!(
-        "        Verify an update directory (image + update.json) against trusted publisher keys."
+        "        Verify an update directory (image + update.json, or payload.json + files/) against trusted publisher keys."
     );
     println!("  nilup payload-pack <source_dir> <out_dir> --key <key_file>");
     println!("             [--name <name>] [--version <ver>] [--target-slot <A|B>]");
@@ -312,9 +312,8 @@ fn cmd_payload_pack(args: &[String]) -> Result<(), String> {
     let files_root = out_dir.join("files");
     if out_dir.exists() {
         // A stale payload tree would ship old files the manifest no longer lists.
-        fs::remove_dir_all(&out_dir).map_err(|e| {
-            format!("Could not clear old payload dir {}: {e}", out_dir.display())
-        })?;
+        fs::remove_dir_all(&out_dir)
+            .map_err(|e| format!("Could not clear old payload dir {}: {e}", out_dir.display()))?;
     }
     fs::create_dir_all(&files_root)
         .map_err(|e| format!("Could not create {}: {e}", files_root.display()))?;
@@ -332,8 +331,13 @@ fn cmd_payload_pack(args: &[String]) -> Result<(), String> {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
         }
-        fs::copy(src, &dest)
-            .map_err(|e| format!("Could not copy {} -> {}: {e}", src.display(), dest.display()))?;
+        fs::copy(src, &dest).map_err(|e| {
+            format!(
+                "Could not copy {} -> {}: {e}",
+                src.display(),
+                dest.display()
+            )
+        })?;
         let sha256 = file_sha256(&dest)?;
         let size = fs::metadata(&dest)
             .map_err(|e| format!("Could not stat {}: {e}", dest.display()))?
@@ -494,15 +498,20 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     }
 
     let key_dir = key_dir.ok_or("Missing required --key-dir option")?;
-    let manifest = verify_image(&update_dir, &key_dir)?;
+    // `verify_any` auto-detects the layout: one signed image (`update.json` +
+    // `image`) or a multi-file payload (`payload.json` + `files/`). Both use
+    // the same Ed25519 envelope and the same explicit trust store.
+    let verified = verify_any(&update_dir, &key_dir)?;
+    let digest = verified.digest()?;
 
     println!("[nilup] Verification SUCCESSFUL:");
     println!("  Directory: {}", update_dir.display());
-    println!("  Version:   {}", manifest.version);
-    println!("  Target:    Slot {}", manifest.target_slot);
-    println!("  SHA-256:   {}", manifest.image_sha256);
-    if let Some(pubk) = &manifest.public_key_hex {
-        println!("  Publisher: {}", pubk);
+    println!("  Format:    {}", verified.format().as_str());
+    println!("  Version:   {}", verified.version());
+    println!("  Target:    Slot {}", verified.target_slot());
+    println!("  SHA-256:   {digest}");
+    if let Some(pubk) = verified.public_key_hex() {
+        println!("  Publisher: {pubk}");
     }
     Ok(())
 }
@@ -805,11 +814,7 @@ mod tests {
         fs::create_dir_all(&trusted_dir).unwrap();
         fs::write(source.join("etc/app/config"), b"key=value\n").unwrap();
         fs::write(source.join("usr/bin/tool"), b"#!/bin/sh\necho hi\n").unwrap();
-        fs::set_permissions(
-            source.join("etc/app"),
-            fs::Permissions::from_mode(0o750),
-        )
-        .unwrap();
+        fs::set_permissions(source.join("etc/app"), fs::Permissions::from_mode(0o750)).unwrap();
         fs::set_permissions(
             source.join("usr/bin/tool"),
             fs::Permissions::from_mode(0o755),
@@ -876,7 +881,11 @@ mod tests {
         assert_eq!(meta.payload_format_version, 3);
         let tree = install.join("slots/B").join(&meta.tree);
         assert_eq!(
-            fs::metadata(tree.join("etc/app")).unwrap().permissions().mode() & 0o777,
+            fs::metadata(tree.join("etc/app"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o750,
             "the applied directory must keep its mode"
         );

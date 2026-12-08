@@ -157,6 +157,69 @@ class GenMaturityTests(unittest.TestCase):
             gen_maturity.generate(self.paths)
         self.assertIn("tier", str(ctx.exception))
 
+    def test_default_axes_are_derived_from_tier_and_simulated(self):
+        self.assertEqual(
+            gen_maturity.effective_axes({"tier": "functional-prototype", "simulated": False}),
+            ("real", "not-validated"),
+        )
+        self.assertEqual(
+            gen_maturity.effective_axes({"tier": "functional-prototype", "simulated": True}),
+            ("simulated", "not-validated"),
+        )
+        self.assertEqual(
+            gen_maturity.effective_axes({"tier": "stub"}),
+            ("none", "not-validated"),
+        )
+        self.assertEqual(
+            gen_maturity.effective_axes({"tier": "not-implemented"}),
+            ("none", "none"),
+        )
+
+    def test_default_axes_are_rendered_for_existing_entries(self):
+        content = self.regenerate()
+        kernel_line = [l for l in content.splitlines() if "**Kernel**" in l][0]
+        home_line = [l for l in content.splitlines() if "**Home**" in l][0]
+        self.assertIn("| `real` | `not-validated` |", kernel_line)
+        self.assertIn("| `simulated` | `not-validated` |", home_line)
+
+    def test_explicit_axes_are_rendered_and_checked(self):
+        self.write("shell/src/simulated.rs", sim_rs([]))
+        explicit = (
+            '[[entries]]\nname = "Camera"\ntier = "functional-prototype"\n'
+            'details = "camera"\nevidence = ["kernel.rs"]\nsimulated = false\n'
+            'integration = "ui-only"\nhardware = "qemu-only"\n'
+        )
+        self.write("docs/maturity.toml", toml([KERNEL_ENTRY, explicit]))
+        content = self.regenerate()
+        camera_line = [l for l in content.splitlines() if "**Camera**" in l][0]
+        self.assertIn("| `ui-only` | `qemu-only` |", camera_line)
+        ok, message = gen_maturity.check(self.paths)
+        self.assertTrue(ok, message)
+
+    def test_invalid_integration_is_rejected(self):
+        self.write(
+            "docs/maturity.toml",
+            toml([KERNEL_ENTRY,
+                  '[[entries]]\nname = "BadIntegration"\ntier = "stub"\n'
+                  'details = "x"\nevidence = ["kernel.rs"]\nsimulated = false\n'
+                  'integration = "sometimes"\n']),
+        )
+        with self.assertRaises(ValueError) as ctx:
+            gen_maturity.generate(self.paths)
+        self.assertIn("integration", str(ctx.exception))
+
+    def test_invalid_hardware_is_rejected(self):
+        self.write(
+            "docs/maturity.toml",
+            toml([KERNEL_ENTRY,
+                  '[[entries]]\nname = "BadHardware"\ntier = "stub"\n'
+                  'details = "x"\nevidence = ["kernel.rs"]\nsimulated = false\n'
+                  'hardware = "maybe"\n']),
+        )
+        with self.assertRaises(ValueError) as ctx:
+            gen_maturity.generate(self.paths)
+        self.assertIn("hardware", str(ctx.exception))
+
     def test_phantom_screen_claim_is_rejected(self):
         # toml claims a screen the Rust registry does not contain.
         self.write(

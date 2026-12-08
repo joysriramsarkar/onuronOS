@@ -1,4 +1,4 @@
-﻿// services/nilandroidd/src/container.rs — Real Android container lifecycle
+// services/nilandroidd/src/container.rs — Real Android container lifecycle
 //
 // This is the piece that turns the Android bridge from a socket that answers
 // "OK" into something that actually runs Android.
@@ -630,8 +630,7 @@ fn enter_container_root(rootfs: &Path, old_root: &Path) -> Result<(), String> {
         // a normal root keeps the simpler path (and can still create a user
         // namespace afterwards).
         let anchor = Path::new("/run/onuron-root-anchor");
-        std::fs::create_dir_all(anchor)
-            .map_err(|e| format!("mkdir {}: {e}", anchor.display()))?;
+        std::fs::create_dir_all(anchor).map_err(|e| format!("mkdir {}: {e}", anchor.display()))?;
         nix::mount::mount(
             Some("/"),
             anchor,
@@ -645,7 +644,10 @@ fn enter_container_root(rootfs: &Path, old_root: &Path) -> Result<(), String> {
         if let Err(e) = pivot_root(rootfs, old_root) {
             return Err(format!(
                 "pivot_root: {e} (direct attempt: {})",
-                first.err().map(|value| value.to_string()).unwrap_or_default()
+                first
+                    .err()
+                    .map(|value| value.to_string())
+                    .unwrap_or_default()
             ));
         }
     }
@@ -691,7 +693,13 @@ fn apply_bind_mounts(plan: &[ContainerMount], rootfs: &Path) -> Result<(), Strin
             flags |= MsFlags::MS_NOSUID;
         }
 
-        match mount(Some(m.source.as_str()), &target, None::<&str>, flags, None::<&str>) {
+        match mount(
+            Some(m.source.as_str()),
+            &target,
+            None::<&str>,
+            flags,
+            None::<&str>,
+        ) {
             Ok(()) => {
                 // The kernel ignores MS_RDONLY on the initial bind mount, so a
                 // second remount is required to actually make /system and
@@ -991,4 +999,3 @@ mod tests {
             .contains("x"));
     }
 }
-

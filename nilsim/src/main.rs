@@ -1,13 +1,18 @@
-﻿// nilsim/src/main.rs — Onuron OS Desktop Mobile Simulator (Alap Framework & Figma 330x680)
+// nilsim/src/main.rs — Onuron OS Desktop Mobile Simulator (Alap Framework & Figma 330x680)
 #![allow(dead_code, unused_variables, unused_imports)]
 
 mod apps;
 mod memories;
-mod nilsend;
 #[cfg(target_os = "windows")]
 mod nilbrowser;
 #[path = "../../services/nilimed/src/engine.rs"]
 mod nilimed_engine;
+mod nilsend;
+/// The simulator stores PINs with the same record format and policy as the
+/// device (`nilshell::pin`). This is simulated storage, not the real keystore.
+#[allow(dead_code)]
+#[path = "../../shell/src/pin.rs"]
+mod pin;
 mod screens;
 #[allow(dead_code)]
 #[path = "../../services/telephonyd/src/cell_broadcast.rs"]
@@ -2479,9 +2484,9 @@ impl SimState {
         }
     }
 
-    /// Salted SHA-256 record for the lock PIN. The plaintext PIN is never
-    /// written to disk; an empty record means "not configured yet".
-    fn hash_pin(salt: &str, pin: &str) -> String {
+    /// Legacy simulator record: one salted SHA-256 round, from before the
+    /// simulator adopted the device's Argon2id format.
+    fn legacy_pin_hash(salt: &str, pin: &str) -> String {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
         h.update(salt.as_bytes());
@@ -2489,25 +2494,41 @@ impl SimState {
         h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
     }
 
-    pub(crate) fn verify_pin(&self, input: &str) -> bool {
+    /// Verify against the same record format the device uses. A legacy
+    /// simulator record is upgraded on the first successful unlock; simulated
+    /// storage only, never the real keystore.
+    pub(crate) fn verify_pin(&mut self, input: &str) -> bool {
         if self.pin_hash.is_empty() {
             // Legacy/session-only record from older images.
             return input == self.pin;
         }
-        Self::hash_pin(&self.pin_salt, input) == self.pin_hash
+        if self.pin_hash.contains('$') {
+            return !matches!(
+                pin::check_pin(&self.pin_hash, input),
+                pin::CheckResult::Rejected
+            );
+        }
+        if Self::legacy_pin_hash(&self.pin_salt, input) != self.pin_hash {
+            return false;
+        }
+        // Correct legacy PIN: replace the weak record before returning.
+        self.set_pin(input)
     }
 
-    pub(crate) fn set_pin(&mut self, pin: &str) {
-        if self.pin_salt.is_empty() {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            self.pin_salt = format!("{:x}{:x}", nanos, std::process::id());
+    pub(crate) fn set_pin(&mut self, pin: &str) -> bool {
+        match pin::create_record(pin) {
+            Ok(record) => {
+                self.pin_hash = record;
+                self.pin_salt.clear();
+                self.pin.clear();
+                self.prefs_dirty = true;
+                true
+            }
+            Err(e) => {
+                eprintln!("[nilsim] could not store the simulated PIN: {e}");
+                false
+            }
         }
-        let salt = self.pin_salt.clone();
-        self.pin_hash = Self::hash_pin(&salt, pin);
-        self.pin.clear();
     }
 
     pub(crate) fn pin_configured(&self) -> bool {
@@ -3172,10 +3193,7 @@ impl SimState {
                     if c.is_ascii_alphanumeric() || "-_.~".contains(c) {
                         c.to_string()
                     } else {
-                        c.to_string()
-                            .bytes()
-                            .map(|b| format!("%{b:02X}"))
-                            .collect()
+                        c.to_string().bytes().map(|b| format!("%{b:02X}")).collect()
                     }
                 })
                 .collect();
@@ -3193,7 +3211,12 @@ impl SimState {
         self.browser_progress = 0.0;
         self.browser_status = "লোড হচ্ছে…".into();
 
-        if self.browser_history.last().map(|h| h.url != url).unwrap_or(true) {
+        if self
+            .browser_history
+            .last()
+            .map(|h| h.url != url)
+            .unwrap_or(true)
+        {
             self.browser_history.push(HistoryEntry {
                 url,
                 title: clean.to_string(),
@@ -3204,7 +3227,6 @@ impl SimState {
             }
         }
     }
-
 
     fn term_char_count(&self) -> usize {
         self.term_input.chars().count()
@@ -3274,7 +3296,10 @@ impl SimState {
             Screen::AppNotes => {
                 if self.notes_editing {
                     if self.notes_editing_title {
-                        Some((&self.notes_edit_title, self.notes_edit_title.chars().count()))
+                        Some((
+                            &self.notes_edit_title,
+                            self.notes_edit_title.chars().count(),
+                        ))
                     } else {
                         Some((&self.notes_edit_content, self.notes_cursor_pos))
                     }
@@ -4131,7 +4156,10 @@ impl SimState {
 
         if cmd == "python" || cmd == "py" || cmd == "python3" {
             self.python_mode = true;
-            self.push_term_line("Python 3.14 Interactive REPL (Onuron OS)".into(), COLOR_AMBER);
+            self.push_term_line(
+                "Python 3.14 Interactive REPL (Onuron OS)".into(),
+                COLOR_AMBER,
+            );
             self.push_term_line(
                 "যেকোনো কোড টাইপ করুন, বের হতে 'exit()' লিখুন।".into(),
                 COLOR_TEXT_MED,
@@ -8417,12 +8445,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if show_browser {
                     // Edge-to-edge below the compact open-page omnibar (y=40..82),
                     // stopping above the y=716..748 toolbar + 44px gesture bar.
-                    let (vx, vy, vw, vh) = (
-                        0,
-                        88,
-                        SCREEN_WIDTH as i32,
-                        (SCREEN_HEIGHT as i32) - 88 - 86,
-                    );
+                    let (vx, vy, vw, vh) =
+                        (0, 88, SCREEN_WIDTH as i32, (SCREEN_HEIGHT as i32) - 88 - 86);
                     let (rx, ry, rw, rh) = logical_rect_to_present(vx, vy, vw, vh, cw, ch);
                     let _ = nilbrowser::chromium::set_bounds(b, rx, ry, rw.max(100), rh.max(100));
                 }
@@ -8781,13 +8805,13 @@ fn run_selftest() -> i32 {
         st.screen == Screen::Home && !st.lock_error,
     );
 
-    // Salted PIN record: no plaintext on disk, verification still works.
+    // Argon2id PIN record: no plaintext on disk, verification still works.
     st.set_pin("2468");
-    let hashed = !st.pin_hash.is_empty()
+    let hashed = st.pin_hash.starts_with("v2$argon2id$")
         && st.pin.is_empty()
         && st.verify_pin("2468")
         && !st.verify_pin("1111");
-    check("PIN stored as salted SHA-256 and verifies", hashed);
+    check("PIN stored as Argon2id and verifies", hashed);
 
     // Notes lifecycle
     let notes_len = st.notes.len();
@@ -8872,10 +8896,8 @@ fn run_selftest() -> i32 {
 
         // Package lifecycle: compile → sign → install → verify in a scratch
         // app root, then clean up what the check created.
-        let tmp = std::env::temp_dir().join(format!(
-            "onuron-selftest-nilsend-{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("onuron-selftest-nilsend-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::create_dir_all(tmp.join("etc"));
         let built = nilsend::build_package(&tmp).is_ok();
@@ -10241,10 +10263,7 @@ mod tests {
             redact_term_command("nilsend login joy"),
             "nilsend login joy"
         );
-        assert_eq!(
-            redact_term_command("nilsend hello"),
-            "nilsend hello"
-        );
+        assert_eq!(redact_term_command("nilsend hello"), "nilsend hello");
     }
 
     #[test]

@@ -34,6 +34,8 @@ application definitions.
 - ✅ **Native capability declarations** — Parses `@Native`, carries them in the
   bytecode, and calls them only when the host both registered a binding and
   granted the required capability (ADR-0014)
+- ✅ **Capability matrix** — `nilc capabilities [--json]` prints the single
+  operation → permission → caller table the VM consults
 - ✅ **Honest dispatch errors** — a handler that starts and fails (unknown
   variable, divide by zero, denied capability, statement budget) returns
   `false` and explains itself in `NilVM::last_error`
@@ -74,6 +76,33 @@ vm.invoke_native("send")?;
 Without a granted capability → `CapabilityDenied`. Without a registered binding
 → `NoNativeBinding` (never a fabricated success).
 
+### Capability matrix
+
+The operation → permission → allowed-caller mapping is one table,
+`runtime/nillang/src/capabilities.rs`; the VM consults it and does not keep a
+second prefix list.
+
+| Operation | Permission | Callers |
+|---|---|---|
+| `net.*`, `http.*`, `matrix.*`, `fetch` | `network` | `@Native` |
+| `db.read`, `storage.read` | `storage.read` | `@Native`, persistent state |
+| `db.*`, `storage.*`, `persist` | `storage.write` | `@Native`, legacy host call, persistent state |
+| `audio.*`, `std.audio.*` | `audio` | `@Native` |
+| `camera.*` | `camera` | `@Native` |
+| `location.*` | `location` | `@Native` |
+
+Exact names win over prefixes, so `db.read` is read-only even though `db.` is a
+write prefix. An operation with no row is refused. Print the full matrix with:
+
+```text
+nilc capabilities          # human table
+nilc capabilities --json   # deterministic machine-readable form
+```
+
+`apps/*/src/main.nil` declarations are checked against this table and against
+the app's `manifest.json` permissions by
+`runtime/nillang/tests/capability_matrix.rs`.
+
 ## Event handlers
 
 ```nil
@@ -96,9 +125,11 @@ The handler name is the control id the UI dispatches (`Button("Increment")`
 without an explicit `id` becomes `btn_increment`). A statement is one of:
 
 - `state = <expr>`
+- `let name = <expr>` (block-scoped local variable)
 - `native <declared-name>` (runs a `@Native` operation)
 - `if <expr> { … } else { … }`
 - `while <expr> { … }` (bounded by `MAX_HANDLER_STEPS`, 16384)
+- `break` / `continue` (only lexically inside a `while`)
 - `return <expr>` (only meaningful inside a function)
 
 Functions live beside handlers:
@@ -113,9 +144,61 @@ on btn_sum {
 }
 ```
 
-Parameters are local to the call; assigning another name writes app state.
-Calls nest at most `MAX_CALL_DEPTH` (32) deep — a runaway recursion is a
-reported error, not a stack overflow. There is no `break`/`continue` yet.
+Parameters are local to the call. `let` declares a local in the current block:
+
+```nil
+on btn_count {
+    let n = 0
+    while n < 10 {
+        n = n + 1
+        if n % 2 == 0 {
+            continue
+        }
+        if n >= 7 {
+            break
+        }
+    }
+    total = n
+}
+```
+
+Rules worth relying on:
+
+- A local shadows app state **inside its block only**. After the block, the
+  name resolves to app state again (or is `UnknownVariable` if no state has
+  that name).
+- Assignment writes the nearest visible local, otherwise app state. A name that
+  was never declared with `let` keeps the old behaviour.
+- Each `{ … }` is its own scope; an inner block may update an enclosing local.
+- Blocks pop on every exit path (normal, `return`, `break`/`continue`, error).
+- A function call has its own call frame: a callee cannot see a caller's
+  locals, caller locals are unchanged by the call, and recursion gets a fresh
+  `let` per invocation.
+- Locals never enter `|vars`/persisted state.
+- `break` exits exactly the innermost loop and `continue` starts its next
+  iteration. Inside a function, they only refer to loops written in that
+  function; a bare one is a parse error.
+- Calls nest at most `MAX_CALL_DEPTH` (32) deep and the whole dispatch shares
+  the statement budget; `while true { }` and `while true { continue }` both end
+  with `StatementBudgetExceeded`, not a hang.
+
+Parse errors carry a 1-based line/column and the offending token, e.g.
+`'break' outside a loop (line 3, column 9, near 'break')`. A dispatch error
+names the failing statement position too
+(`DivideByZero: division by zero (line 6, column 9, near 'count')`) and is
+returned via `last_error`, never as a success.
+
+## Robustness bounds
+
+- Arithmetic is checked: overflow (`i64::MAX + 1`, `i64::MIN / -1`, unary
+  `-i64::MIN`, …) is `Overflow`, never a debug panic or a silent wrap.
+- `+`, `upper` and `lower` refuse a computed string over `MAX_VALUE_BYTES`
+  (1 MiB) with `ValueTooLarge`; `s = s + s` in a loop therefore ends in a typed
+  error instead of memory exhaustion.
+- The 16384-statement budget, `MAX_CALL_DEPTH` (32) and
+  `MAX_UI_RECURSION_DEPTH` (64) are unchanged.
+- `tests/fuzz_smoke.rs` is a **smoke test**, not a proof: fixed-seed random
+  parser/VM/bytecode inputs, no coverage guidance, no `cargo-fuzz` target yet.
 
 ## What's Stubbed
 
@@ -127,8 +210,10 @@ reported error, not a stack overflow. There is no `break`/`continue` yet.
 - ❌ **Error Handling** — no `Result`/`Option` values or propagation; a failed
   statement aborts the handler and lands in `last_error`
 - ❌ **Traits / Enums / Modules** — not parsed
-- ❌ **`break` / `continue` / local `let`** — only function parameters are local;
-  every other assignment targets a state variable
+- ❌ **Advanced loop control** — no labeled loops, no `break <value>`, no `for`;
+  `break`/`continue` only target the innermost `while` in the same function
+- ✅ **Loop control and locals** — `break`, `continue` and block-scoped `let`
+  (ADR-0032)
 
 ## Architecture
 
@@ -136,13 +221,16 @@ reported error, not a stack overflow. There is no `break`/`continue` yet.
 nillang/
 ├── src/
 │   ├── ast.rs       # AST definitions (Program, AppDef, StructDef, etc.)
+│   ├── capabilities.rs # Native operation → permission → caller matrix
 │   ├── parser.rs    # Recursive-descent parser
 │   ├── bytecode.rs  # JSON bytecode serialization
 │   ├── vm.rs        # Virtual machine for app execution
 │   ├── lib.rs       # Public API
 │   └── main.rs      # CLI entry point
 └── tests/
-    └── native_app_slice.rs  # Integration tests
+    ├── native_app_slice.rs   # Integration tests
+    ├── capability_matrix.rs  # Every @Native maps to a manifest permission
+    └── fuzz_smoke.rs         # Deterministic parser/VM/bytecode smoke fuzz
 ```
 
 ## Usage

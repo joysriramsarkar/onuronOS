@@ -37,7 +37,6 @@ pub struct BackupCreateResult {
     pub manifest: BackupManifest,
 }
 
-
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct BackupManifest {
     pub backup_id: String,
@@ -399,9 +398,7 @@ impl BackupService {
     /// Answer one framed IPC request. Pure enough to unit-test without a socket.
     pub fn handle_frame(&self, frame: &Frame) -> Frame {
         match frame.message_type {
-            MSG_PING => {
-                Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec())
-            }
+            MSG_PING => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
             BACKUP_CREATE => match frame.parse_json::<BackupCreateRequest>() {
                 Ok(req) => {
                     let data = match decode_hex(&req.data_hex) {
@@ -451,15 +448,14 @@ impl BackupService {
                         Err(e) => nilsd::ipc::error_frame(frame.request_id, e),
                     }
                 }
-                Err(e) => {
-                    nilsd::ipc::error_frame(frame.request_id, format!("invalid create payload: {e}"))
-                }
+                Err(e) => nilsd::ipc::error_frame(
+                    frame.request_id,
+                    format!("invalid create payload: {e}"),
+                ),
             },
-            BACKUP_STATUS | MSG_STATUS_REQUEST => nilsd::ipc::json_frame(
-                BACKUP_STATUS_RESULT,
-                frame.request_id,
-                &self.get_status(),
-            ),
+            BACKUP_STATUS | MSG_STATUS_REQUEST => {
+                nilsd::ipc::json_frame(BACKUP_STATUS_RESULT, frame.request_id, &self.get_status())
+            }
             other => nilsd::ipc::error_frame(
                 frame.request_id,
                 format!("unknown backupd message type {other:#06x}"),
@@ -496,7 +492,9 @@ fn main() {
     {
         let svc = Arc::clone(&service);
         std::thread::spawn(move || {
-            nilsd::ipc::serve("backupd", BACKUP_SOCK_PATH, move |frame| svc.handle_frame(frame))
+            nilsd::ipc::serve("backupd", BACKUP_SOCK_PATH, move |frame| {
+                svc.handle_frame(frame)
+            })
         });
     }
 

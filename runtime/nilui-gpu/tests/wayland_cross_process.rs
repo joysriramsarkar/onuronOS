@@ -93,11 +93,15 @@ fn compositor_composites_a_surface_from_a_separate_client_process() {
         .expect("spawn compositor");
     let _guard = ChildGuard(compositor);
 
-    // Wait for the socket rather than sleeping a fixed amount.
+    // Wait for the compositor's event loop, not merely its socket file: the
+    // socket exists before the presenter finishes probing, and a client that
+    // commits during that window can be torn down before the first drain.
     assert!(
-        wait_until(Duration::from_secs(10), || rt.socket().exists()),
-        "compositor did not create its socket at {}",
-        rt.socket().display()
+        wait_until(Duration::from_secs(10), || {
+            rt.socket().exists() && read_log(&log_path).contains("event loop ready")
+        }),
+        "compositor did not reach its event loop\nlog:\n{}",
+        read_log(&log_path)
     );
 
     // Run the client. A non-zero exit means the handshake failed.

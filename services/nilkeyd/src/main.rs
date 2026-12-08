@@ -26,8 +26,8 @@ use nilkeyd::{
     apply_fscrypt_policy, count_open_handles_under, decrypt_data, default_device_secret_path,
     default_fscrypt_dirs, default_master_key_path, default_record_path, device_secret_fingerprint,
     encrypt_data, init_record, is_unlocked, load_device_secret, load_master_from_file,
-    lock_fscrypt_dir, read_record, rewrap_record, scrub_master_key_file, unwrap_master_key,
-    unwrap_to_file, EvictStatus, UnwrapError,
+    lock_fscrypt_dir, migrate_record_if_needed, read_record, rewrap_record, scrub_master_key_file,
+    unwrap_master_key, unwrap_to_file, EvictStatus, UnwrapError,
 };
 
 #[cfg(unix)]
@@ -179,7 +179,18 @@ fn load_master_in_memory(o: &Opts, pin: &str) -> Result<[u8; nilkeyd::KEY_LEN], 
         read_record(&record_path(o)).map_err(|e| format!("could not read record: {}", e))?;
     let secret = load_device_secret(&device_secret_path(o))
         .map_err(|e| format!("could not read device secret: {}", e))?;
-    unwrap_master_key(&record, pin, &secret).map_err(|e| format!("unwrap failed: {}", e))
+    let master =
+        unwrap_master_key(&record, pin, &secret).map_err(|e| format!("unwrap failed: {}", e))?;
+    // Upgrade a legacy (PBKDF2) record in place. A failed rewrite is reported
+    // but does not fail the unlock: the key in memory is valid either way.
+    match migrate_record_if_needed(&record_path(o), &record, pin, &secret, &master) {
+        Ok(true) => eprintln!("[nilkeyd] key record upgraded to Argon2id"),
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("[nilkeyd] WARNING: unlocked, but the key record was not upgraded: {e}")
+        }
+    }
+    Ok(master)
 }
 
 fn cmd_init(args: &[String]) -> i32 {
@@ -671,50 +682,47 @@ fn run_daemon() -> i32 {
         if let Ok(listener) = UnixListener::bind(SOCKET_PATH) {
             let _ = nilsd::notify_ready("nilkeyd", Some(SOCKET_PATH));
             let policy = nilsd::auth::load_default_policy();
-            for stream in listener.incoming() {
-                if let Ok(mut s) = stream {
-                    // C1: key-lifecycle queries are root-only by policy.
-                    if !nilsd::auth::authorize_stream(&policy, "keyd", &s) {
-                        continue;
-                    }
-                    let mut buf = [0u8; 128];
-                    if let Ok(n) = s.read(&mut buf) {
-                        if n >= 4 && &buf[..4] == &nilprotocol::PROTOCOL_MAGIC {
-                            let mut cursor = std::io::Cursor::new(&buf[..n]);
-                            if let Ok(frame) = nilprotocol::Frame::read_from(&mut cursor) {
-                                let resp = nilkeyd::handle_ipc_request(
-                                    &frame,
-                                    &default_record_path(),
-                                    &default_master_key_path(),
-                                );
-                                let _ = resp.write_to(&mut s);
-                                continue;
-                            }
+            for mut s in listener.incoming().flatten() {
+                // C1: key-lifecycle queries are root-only by policy.
+                if !nilsd::auth::authorize_stream(&policy, "keyd", &s) {
+                    continue;
+                }
+                let mut buf = [0u8; 128];
+                if let Ok(n) = s.read(&mut buf) {
+                    if n >= 4 && buf[..4] == nilprotocol::PROTOCOL_MAGIC {
+                        let mut cursor = std::io::Cursor::new(&buf[..n]);
+                        if let Ok(frame) = nilprotocol::Frame::read_from(&mut cursor) {
+                            let resp = nilkeyd::handle_ipc_request(
+                                &frame,
+                                &default_record_path(),
+                                &default_master_key_path(),
+                            );
+                            let _ = resp.write_to(&mut s);
+                            continue;
                         }
-                        let cmd = String::from_utf8_lossy(&buf[..n]);
-                        let cmd_trimmed = cmd.trim();
-                        if cmd_trimmed.starts_with("GET_KEY") {
-                            // GET_KEY MUST NOT emit the unwrapped master key: it
-                            // is a high-value secret that is already wrapped in
-                            // the key record. Only the device-secret fingerprint
-                            // is safe to expose.
-                            let record = default_record_path();
-                            let fp = if is_unlocked(&record, &default_master_key_path()) {
-                                read_record(&record)
-                                    .ok()
-                                    .map(|r| r.device_secret_fingerprint)
-                            } else {
-                                None
-                            };
-                            let _ =
-                                writeln!(s, "KEY_FP {}", fp.unwrap_or_else(|| "NONE".to_string()));
+                    }
+                    let cmd = String::from_utf8_lossy(&buf[..n]);
+                    let cmd_trimmed = cmd.trim();
+                    if cmd_trimmed.starts_with("GET_KEY") {
+                        // GET_KEY MUST NOT emit the unwrapped master key: it
+                        // is a high-value secret that is already wrapped in
+                        // the key record. Only the device-secret fingerprint
+                        // is safe to expose.
+                        let record = default_record_path();
+                        let fp = if is_unlocked(&record, &default_master_key_path()) {
+                            read_record(&record)
+                                .ok()
+                                .map(|r| r.device_secret_fingerprint)
                         } else {
-                            println!("[nilkeyd] Status Request: {}", cmd_trimmed);
-                            if is_unlocked(&default_record_path(), &default_master_key_path()) {
-                                let _ = s.write_all(b"KEY_UNLOCKED\n");
-                            } else {
-                                let _ = s.write_all(b"KEY_LOCKED\n");
-                            }
+                            None
+                        };
+                        let _ = writeln!(s, "KEY_FP {}", fp.unwrap_or_else(|| "NONE".to_string()));
+                    } else {
+                        println!("[nilkeyd] Status Request: {}", cmd_trimmed);
+                        if is_unlocked(&default_record_path(), &default_master_key_path()) {
+                            let _ = s.write_all(b"KEY_UNLOCKED\n");
+                        } else {
+                            let _ = s.write_all(b"KEY_LOCKED\n");
                         }
                     }
                 }

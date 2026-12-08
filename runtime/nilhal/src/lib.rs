@@ -4,9 +4,11 @@
 pub mod backends;
 pub mod gnss;
 pub mod traits;
+pub mod value;
 
 pub use backends::{android, fake, linux, qemu, BackendType};
 pub use traits::*;
+pub use value::{Capability, CapabilityMatrix, HalValue, Provenance};
 
 use libloading::{Library, Symbol};
 use std::ffi::{c_char, CStr};
@@ -129,6 +131,22 @@ impl NilHal {
                 sensors: Box::new(qemu::QemuSensors),
             },
         }
+    }
+
+    /// Probe what this backend can actually report.
+    ///
+    /// Entries come from live probes (sysfs reads, device opens) and are
+    /// labelled `Available`, `Simulated` or `Unavailable`. A subsystem missing
+    /// from the matrix is not claimed; a simulator never reports `Available`.
+    pub fn capability_matrix(&self) -> CapabilityMatrix {
+        let mut matrix = match self.backend_type {
+            BackendType::Linux => linux::capability_matrix(),
+            BackendType::Fake => fake::capability_matrix(),
+            BackendType::Android => android::capability_matrix(),
+            BackendType::Qemu | BackendType::NativeArm64 => qemu::capability_matrix(),
+        };
+        matrix.backend = self.backend_type.to_string();
+        matrix
     }
 }
 
@@ -299,6 +317,41 @@ mod tests {
         assert!(hal.audio.set_master_volume(75).is_ok());
         assert_eq!(hal.audio.get_master_volume(), 75);
         assert!(hal.audio.play_stream(&[100, 200, -100]).is_ok());
+    }
+
+    #[test]
+    fn simulated_backends_report_simulated_not_available() {
+        for backend in [BackendType::Fake, BackendType::Qemu, BackendType::Android] {
+            let hal = NilHal::new(backend);
+            let matrix = hal.capability_matrix();
+            assert_eq!(matrix.backend, backend.to_string());
+            assert!(!matrix.entries.is_empty());
+            assert!(
+                matrix
+                    .entries
+                    .iter()
+                    .all(|entry| entry.provenance == Provenance::Simulated),
+                "{backend} must not report Available: {matrix:?}"
+            );
+            assert!(!matrix.is_available("display.panel"));
+        }
+    }
+
+    #[test]
+    fn linux_capability_matrix_never_claims_presentation() {
+        let hal = NilHal::new(BackendType::Linux);
+        let matrix = hal.capability_matrix();
+        assert_eq!(
+            matrix.provenance("display.present"),
+            Some(Provenance::Unavailable)
+        );
+        // These keys always exist, even when the hardware does not.
+        for subsystem in ["display.panel", "display.brightness", "input.evdev"] {
+            assert!(
+                matrix.provenance(subsystem).is_some(),
+                "missing {subsystem} in {matrix:?}"
+            );
+        }
     }
 
     #[test]

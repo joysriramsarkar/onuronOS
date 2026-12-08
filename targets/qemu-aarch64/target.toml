@@ -24,3 +24,12 @@ display = "none"
 primary_disk = "data.img"
 filesystem = "ext4"
 mount_point = "/data"
+
+# This target is assembled as an initramfs image. The binary lists are NOT
+# repeated here: build/mkinitramfs.py SHIPPED_BINS (required, missing is fatal)
+# and OPTIONAL_BINS (demos/tools, absence is recorded) are the single source of
+# truth, and build/build_manifest.py imports them. A [binaries] table marks the
+# target as assemble-able; declaring `required`/`optional` here is rejected so
+# the two packaged sets cannot drift. `nilrt` is not listed: runtime/nilrt is a
+# library, not an executable.
+[binaries]

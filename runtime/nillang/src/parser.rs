@@ -1,14 +1,125 @@
 // runtime/nillang/src/parser.rs — Parser for NilLang source files
 use crate::ast::*;
+use std::fmt;
+
+/// A parse failure with the 1-based source position and the offending token.
+///
+/// The public API stays `Result`-shaped; this type only adds context to the
+/// previous bare `String` message. `Display` renders
+/// `message (line L, column C, near 'token')`, which is what `nilc` prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    pub message: String,
+    pub line: usize,
+    pub column: usize,
+    pub token: String,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} (line {}, column {}, near '{}')",
+            self.message, self.line, self.column, self.token
+        )
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+impl From<ParseError> for String {
+    fn from(error: ParseError) -> Self {
+        error.to_string()
+    }
+}
+
+pub type ParseResult<T> = Result<T, ParseError>;
 
 pub struct Parser<'a> {
     input: &'a str,
     pos: usize,
+    /// How many `while` blocks lexically enclose the statement being parsed.
+    /// `break`/`continue` are only legal when this is non-zero, and a function
+    /// body starts at zero so it cannot reach into its caller's loop.
+    loop_depth: usize,
 }
 
 impl<'a> Parser<'a> {
     pub fn new(input: &'a str) -> Self {
-        Self { input, pos: 0 }
+        Self {
+            input,
+            pos: 0,
+            loop_depth: 0,
+        }
+    }
+
+    fn error<T>(&self, message: impl Into<String>) -> ParseResult<T> {
+        Err(self.error_here(message))
+    }
+
+    fn error_here(&self, message: impl Into<String>) -> ParseError {
+        self.error_at(self.pos, message)
+    }
+
+    fn error_at(&self, pos: usize, message: impl Into<String>) -> ParseError {
+        let (line, column) = self.line_column(pos);
+        ParseError {
+            message: message.into(),
+            line,
+            column,
+            token: self.token_at(pos),
+        }
+    }
+
+    /// 1-based line/column of a byte offset. Columns count characters, not
+    /// bytes, so UTF-8 source (the nilsend strings are Bengali) reports what a
+    /// person sees.
+    fn line_column(&self, pos: usize) -> (usize, usize) {
+        let pos = pos.min(self.input.len());
+        let mut line = 1;
+        let mut column = 1;
+        for c in self.input[..pos].chars() {
+            if c == '\n' {
+                line += 1;
+                column = 1;
+            } else {
+                column += 1;
+            }
+        }
+        (line, column)
+    }
+
+    /// The token starting at `pos`: a word, a single punctuation character, or
+    /// `end of file`.
+    fn token_at(&self, pos: usize) -> String {
+        let pos = pos.min(self.input.len());
+        let rest = &self.input[pos..];
+        let mut word = String::new();
+        for c in rest.chars() {
+            if c.is_alphanumeric() || c == '_' || c == '@' {
+                word.push(c);
+            } else {
+                break;
+            }
+        }
+        if !word.is_empty() {
+            return word;
+        }
+        match rest.chars().next() {
+            Some(c) => {
+                if c == '"' {
+                    let mut literal = String::from(c);
+                    literal.extend(rest[c.len_utf8()..].chars().take_while(|ch| *ch != '"'));
+                    if literal.len() > 1 {
+                        literal.push('"');
+                    }
+                    literal
+                } else {
+                    c.to_string()
+                }
+            }
+            None => "end of file".to_string(),
+        }
     }
 
     fn skip_whitespace(&mut self) {
@@ -115,7 +226,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub fn parse(&mut self) -> Result<Program, String> {
+    pub fn parse(&mut self) -> ParseResult<Program> {
         let mut program = Program {
             imports: Vec::new(),
             structs: Vec::new(),
@@ -167,7 +278,7 @@ impl<'a> Parser<'a> {
         Ok(program)
     }
 
-    fn parse_import(&mut self) -> Result<ImportStmt, String> {
+    fn parse_import(&mut self) -> ParseResult<ImportStmt> {
         let mut symbols = Vec::new();
         if self.consume_char('{') {
             while let Some(w) = self.next_word() {
@@ -183,17 +294,20 @@ impl<'a> Parser<'a> {
 
         let from_word = self.next_word().unwrap_or("");
         if from_word != "from" {
-            return Err("Expected 'from' after import symbols".to_string());
+            return self.error("Expected 'from' after import symbols");
         }
 
         let source = self.parse_string_literal().unwrap_or_default();
         Ok(ImportStmt { symbols, source })
     }
 
-    fn parse_struct(&mut self) -> Result<StructDef, String> {
-        let name = self.next_word().ok_or("Expected struct name")?.to_string();
+    fn parse_struct(&mut self) -> ParseResult<StructDef> {
+        let name = self
+            .next_word()
+            .ok_or_else(|| self.error_here("Expected struct name"))?
+            .to_string();
         if !self.consume_char('{') {
-            return Err("Expected '{' after struct name".to_string());
+            return self.error("Expected '{' after struct name");
         }
 
         let mut fields = Vec::new();
@@ -218,10 +332,13 @@ impl<'a> Parser<'a> {
         Ok(StructDef { name, fields })
     }
 
-    fn parse_app(&mut self) -> Result<AppDef, String> {
-        let name = self.next_word().ok_or("Expected app name")?.to_string();
+    fn parse_app(&mut self) -> ParseResult<AppDef> {
+        let name = self
+            .next_word()
+            .ok_or_else(|| self.error_here("Expected app name"))?
+            .to_string();
         if !self.consume_char('{') {
-            return Err("Expected '{' after app name".to_string());
+            return self.error("Expected '{' after app name");
         }
 
         let mut state_vars = Vec::new();
@@ -307,58 +424,67 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_func(&mut self) -> Result<FuncDef, String> {
+    fn parse_func(&mut self) -> ParseResult<FuncDef> {
         let name = self
             .next_word()
-            .ok_or("Expected a function name after 'func'")?
+            .ok_or_else(|| self.error_here("Expected a function name after 'func'"))?
             .to_string();
         let mut params = Vec::new();
-        if self.consume_char('(') {
-            if !self.consume_char(')') {
-                loop {
-                    let param = self
-                        .next_word()
-                        .ok_or_else(|| format!("Expected a parameter name in {name}()"))?
-                        .to_string();
-                    params.push(param);
-                    if self.consume_char(',') {
-                        continue;
-                    }
-                    if self.consume_char(')') {
-                        break;
-                    }
-                    return Err(format!("Expected ',' or ')' in {name}() parameters"));
+        if self.consume_char('(') && !self.consume_char(')') {
+            loop {
+                let param = self
+                    .next_word()
+                    .ok_or_else(|| {
+                        self.error_here(format!("Expected a parameter name in {name}()"))
+                    })?
+                    .to_string();
+                params.push(param);
+                if self.consume_char(',') {
+                    continue;
                 }
+                if self.consume_char(')') {
+                    break;
+                }
+                return self.error(format!("Expected ',' or ')' in {name}() parameters"));
             }
         }
         if !self.consume_char('{') {
-            return Err(format!("Expected '{{' after func {name}()"));
+            return self.error(format!("Expected '{{' after func {name}()"));
         }
-        let body = self.parse_block()?;
+        // A function body has its own loop context: `break`/`continue` inside
+        // it can only target a loop written in the function, never the loop of
+        // a caller (and a bare one is a parse error, not a runtime surprise).
+        let enclosing_loops = std::mem::take(&mut self.loop_depth);
+        let body = self.parse_block();
+        self.loop_depth = enclosing_loops;
+        let body = body?;
         Ok(FuncDef { name, params, body })
     }
 
     // ─── Event handlers and statements ──────────────────────────────────────
 
-    fn parse_handler(&mut self) -> Result<Handler, String> {
+    fn parse_handler(&mut self) -> ParseResult<Handler> {
         let event = self
             .next_word()
-            .ok_or("Expected an event name after 'on'")?
+            .ok_or_else(|| self.error_here("Expected an event name after 'on'"))?
             .to_string();
         if !self.consume_char('{') {
-            return Err(format!("Expected '{{' after 'on {event}'"));
+            return self.error(format!("Expected '{{' after 'on {event}'"));
         }
-        let body = self.parse_block()?;
+        let enclosing_loops = std::mem::take(&mut self.loop_depth);
+        let body = self.parse_block();
+        self.loop_depth = enclosing_loops;
+        let body = body?;
         Ok(Handler { event, body })
     }
 
     /// Parses statements until the matching `}` (consumed).
-    fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
+    fn parse_block(&mut self) -> ParseResult<Vec<Stmt>> {
         let mut stmts = Vec::new();
         loop {
             self.skip_whitespace();
             if self.pos >= self.input.len() {
-                return Err("Unterminated block (missing '}')".to_string());
+                return self.error("Unterminated block (missing '}')");
             }
             if self.consume_char('}') {
                 break;
@@ -368,7 +494,26 @@ impl<'a> Parser<'a> {
         Ok(stmts)
     }
 
-    fn parse_stmt(&mut self) -> Result<Stmt, String> {
+    /// Parses one statement and records where it starts. The span wrapper is
+    /// what lets a dispatch failure name a line/column without changing the
+    /// shape of every statement variant.
+    fn parse_stmt(&mut self) -> ParseResult<Stmt> {
+        self.skip_whitespace();
+        let start = self.pos;
+        let (line, column) = self.line_column(start);
+        let token = self.token_at(start);
+        let stmt = self.parse_stmt_inner()?;
+        Ok(Stmt::Spanned {
+            span: Span {
+                line,
+                column,
+                token,
+            },
+            stmt: Box::new(stmt),
+        })
+    }
+
+    fn parse_stmt_inner(&mut self) -> ParseResult<Stmt> {
         self.skip_whitespace();
         let word = self.peek_word().unwrap_or("");
 
@@ -376,14 +521,14 @@ impl<'a> Parser<'a> {
             self.next_word();
             let cond = self.parse_expr()?;
             if !self.consume_char('{') {
-                return Err("Expected '{' after if condition".to_string());
+                return self.error("Expected '{' after if condition");
             }
             let then_body = self.parse_block()?;
             let mut else_body = Vec::new();
             if self.peek_word() == Some("else") {
                 self.next_word();
                 if !self.consume_char('{') {
-                    return Err("Expected '{' after else".to_string());
+                    return self.error("Expected '{' after else");
                 }
                 else_body = self.parse_block()?;
             }
@@ -394,11 +539,40 @@ impl<'a> Parser<'a> {
             });
         }
 
+        if word == "let" {
+            self.next_word();
+            let name = self
+                .next_word()
+                .ok_or_else(|| self.error_here("Expected a local variable name after 'let'"))?
+                .to_string();
+            if !self.consume_char('=') {
+                return self.error(format!("Expected '=' after 'let {name}'"));
+            }
+            let value = self.parse_expr()?;
+            self.consume_char(';');
+            return Ok(Stmt::Let { name, value });
+        }
+
+        if word == "break" || word == "continue" {
+            let start = self.pos;
+            let keyword = word.to_string();
+            self.next_word();
+            self.consume_char(';');
+            if self.loop_depth == 0 {
+                return Err(self.error_at(start, format!("'{keyword}' outside a loop")));
+            }
+            return Ok(if keyword == "break" {
+                Stmt::Break
+            } else {
+                Stmt::Continue
+            });
+        }
+
         if word == "native" {
             self.next_word();
             let name = self
                 .next_word()
-                .ok_or("Expected a native operation name after 'native'")?
+                .ok_or_else(|| self.error_here("Expected a native operation name after 'native'"))?
                 .to_string();
             self.consume_char(';');
             return Ok(Stmt::NativeCall { name });
@@ -408,9 +582,12 @@ impl<'a> Parser<'a> {
             self.next_word();
             let cond = self.parse_expr()?;
             if !self.consume_char('{') {
-                return Err("Expected '{' after while condition".to_string());
+                return self.error("Expected '{' after while condition");
             }
-            let body = self.parse_block()?;
+            self.loop_depth += 1;
+            let body = self.parse_block();
+            self.loop_depth -= 1;
+            let body = body?;
             return Ok(Stmt::While { cond, body });
         }
 
@@ -422,17 +599,17 @@ impl<'a> Parser<'a> {
         }
 
         if word.is_empty() {
-            return Err("Expected a statement".to_string());
+            return self.error("Expected a statement");
         }
 
         // Assignment: `<state> = <expr>`. `==` here would be a bare
         // expression statement, which the language does not have.
         let target = self.next_word().unwrap_or("").to_string();
         if self.peek_op("==") {
-            return Err("A statement cannot start with a comparison".to_string());
+            return self.error("A statement cannot start with a comparison");
         }
         if !self.consume_char('=') {
-            return Err(format!("Expected '=' after '{target}'"));
+            return self.error(format!("Expected '=' after '{target}'"));
         }
         let value = self.parse_expr()?;
         self.consume_char(';');
@@ -456,11 +633,11 @@ impl<'a> Parser<'a> {
         self.input[self.pos..].starts_with(op)
     }
 
-    pub(crate) fn parse_expr(&mut self) -> Result<Expr, String> {
+    pub(crate) fn parse_expr(&mut self) -> ParseResult<Expr> {
         self.parse_or()
     }
 
-    fn parse_or(&mut self) -> Result<Expr, String> {
+    fn parse_or(&mut self) -> ParseResult<Expr> {
         let mut left = self.parse_and()?;
         while self.eat_op("||") {
             let right = self.parse_and()?;
@@ -473,7 +650,7 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    fn parse_and(&mut self) -> Result<Expr, String> {
+    fn parse_and(&mut self) -> ParseResult<Expr> {
         let mut left = self.parse_equality()?;
         while self.eat_op("&&") {
             let right = self.parse_equality()?;
@@ -486,7 +663,7 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    fn parse_equality(&mut self) -> Result<Expr, String> {
+    fn parse_equality(&mut self) -> ParseResult<Expr> {
         let mut left = self.parse_comparison()?;
         loop {
             let op = if self.eat_op("==") {
@@ -506,7 +683,7 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    fn parse_comparison(&mut self) -> Result<Expr, String> {
+    fn parse_comparison(&mut self) -> ParseResult<Expr> {
         let mut left = self.parse_additive()?;
         loop {
             let op = if self.eat_op("<=") {
@@ -530,7 +707,7 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    fn parse_additive(&mut self) -> Result<Expr, String> {
+    fn parse_additive(&mut self) -> ParseResult<Expr> {
         let mut left = self.parse_multiplicative()?;
         loop {
             let op = if self.eat_op("+") {
@@ -550,7 +727,7 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    fn parse_multiplicative(&mut self) -> Result<Expr, String> {
+    fn parse_multiplicative(&mut self) -> ParseResult<Expr> {
         let mut left = self.parse_unary()?;
         loop {
             let op = if self.eat_op("*") {
@@ -572,7 +749,7 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    fn parse_unary(&mut self) -> Result<Expr, String> {
+    fn parse_unary(&mut self) -> ParseResult<Expr> {
         if self.eat_op("!") {
             return Ok(Expr::Unary {
                 op: UnOp::Not,
@@ -597,7 +774,7 @@ impl<'a> Parser<'a> {
         self.parse_primary()
     }
 
-    fn parse_primary(&mut self) -> Result<Expr, String> {
+    fn parse_primary(&mut self) -> ParseResult<Expr> {
         self.skip_whitespace();
         if let Some(text) = self.parse_string_literal() {
             return Ok(Expr::Str(text));
@@ -606,8 +783,7 @@ impl<'a> Parser<'a> {
         if let Some(c) = self.peek_char() {
             if c.is_ascii_digit() {
                 let start = self.pos;
-                while self
-                    .input[self.pos..]
+                while self.input[self.pos..]
                     .chars()
                     .next()
                     .is_some_and(|ch| ch.is_ascii_digit())
@@ -617,7 +793,7 @@ impl<'a> Parser<'a> {
                 let raw = &self.input[start..self.pos];
                 let value = raw
                     .parse::<i64>()
-                    .map_err(|e| format!("Invalid integer '{raw}': {e}"))?;
+                    .map_err(|e| self.error_here(format!("Invalid integer '{raw}': {e}")))?;
                 return Ok(Expr::Int(value));
             }
         }
@@ -625,14 +801,14 @@ impl<'a> Parser<'a> {
         if self.consume_char('(') {
             let inner = self.parse_expr()?;
             if !self.consume_char(')') {
-                return Err("Expected ')'".to_string());
+                return self.error("Expected ')'");
             }
             return Ok(inner);
         }
 
         let name = self
             .next_word()
-            .ok_or("Expected an expression")?
+            .ok_or_else(|| self.error_here("Expected an expression"))?
             .to_string();
         if name == "true" {
             return Ok(Expr::Bool(true));
@@ -652,7 +828,7 @@ impl<'a> Parser<'a> {
                     if self.consume_char(')') {
                         break;
                     }
-                    return Err(format!("Expected ',' or ')' in {name}() arguments"));
+                    return self.error(format!("Expected ',' or ')' in {name}() arguments"));
                 }
             }
             return Ok(Expr::Call { name, args });
@@ -665,17 +841,17 @@ impl<'a> Parser<'a> {
     ///
     /// The trailing `-> <result>` is optional: an app may declare a fire-and-
     /// forget operation.
-    fn parse_native_decl(&mut self) -> Result<NativeDecl, String> {
+    fn parse_native_decl(&mut self) -> ParseResult<NativeDecl> {
         let name = self
             .next_word()
-            .ok_or("Expected native operation name after @Native")?
+            .ok_or_else(|| self.error_here("Expected native operation name after @Native"))?
             .to_string();
         if !self.consume_char('=') {
-            return Err(format!("Expected '=' after @Native {name}"));
+            return self.error(format!("Expected '=' after @Native {name}"));
         }
-        let capability = self
-            .parse_string_literal()
-            .ok_or_else(|| format!("Expected a capability string for @Native {name}"))?;
+        let capability = self.parse_string_literal().ok_or_else(|| {
+            self.error_here(format!("Expected a capability string for @Native {name}"))
+        })?;
 
         let mut args = Vec::new();
         if self.consume_char('(') {
@@ -686,7 +862,7 @@ impl<'a> Parser<'a> {
                 }
             }
             if !self.consume_char(')') {
-                return Err(format!("Expected ')' closing @Native {name} arguments"));
+                return self.error(format!("Expected ')' closing @Native {name} arguments"));
             }
         }
 
@@ -705,13 +881,13 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_component(&mut self) -> Result<ComponentDef, String> {
+    fn parse_component(&mut self) -> ParseResult<ComponentDef> {
         let name = self
             .next_word()
-            .ok_or("Expected component name")?
+            .ok_or_else(|| self.error_here("Expected component name"))?
             .to_string();
         if !self.consume_char('{') {
-            return Err("Expected '{' after component name".to_string());
+            return self.error("Expected '{' after component name");
         }
 
         let mut props = Vec::new();
@@ -770,11 +946,11 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_ui_element(&mut self) -> Result<UIElement, String> {
+    fn parse_ui_element(&mut self) -> ParseResult<UIElement> {
         self.skip_whitespace();
         let tag = self
             .next_word()
-            .ok_or("Expected UI element tag")?
+            .ok_or_else(|| self.error_here("Expected UI element tag"))?
             .to_string();
         let mut text_content = None;
 
@@ -837,5 +1013,91 @@ impl<'a> Parser<'a> {
             properties,
             children,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(source: &str) -> ParseResult<Program> {
+        Parser::new(source).parse()
+    }
+
+    fn contains_let(stmts: &[Stmt]) -> bool {
+        stmts.iter().any(|stmt| match stmt {
+            Stmt::Let { .. } => true,
+            Stmt::Spanned { stmt, .. } => contains_let(std::slice::from_ref(stmt)),
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => contains_let(then_body) || contains_let(else_body),
+            Stmt::While { body, .. } => contains_let(body),
+            _ => false,
+        })
+    }
+
+    fn contains_break(stmts: &[Stmt]) -> bool {
+        stmts.iter().any(|stmt| match stmt {
+            Stmt::Break => true,
+            Stmt::Spanned { stmt, .. } => contains_break(std::slice::from_ref(stmt)),
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => contains_break(then_body) || contains_break(else_body),
+            Stmt::While { body, .. } => contains_break(body),
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn break_outside_a_loop_is_a_parse_error_with_position() {
+        let source = "app A {\n    on tick {\n        break\n    }\n}\n";
+        let error = parse(source).expect_err("break outside a loop must not parse");
+        assert_eq!(error.line, 3);
+        assert_eq!(error.column, 9);
+        assert_eq!(error.token, "break");
+        assert!(error.message.contains("outside a loop"), "{error}");
+        assert!(error.to_string().contains("line 3, column 9"), "{error}");
+    }
+
+    #[test]
+    fn continue_outside_a_loop_is_a_parse_error_with_position() {
+        let source = "app A {\n    on tick {\n        continue\n    }\n}\n";
+        let error = parse(source).expect_err("continue outside a loop must not parse");
+        assert_eq!(error.line, 3);
+        assert_eq!(error.column, 9);
+        assert_eq!(error.token, "continue");
+        assert!(error.message.contains("outside a loop"), "{error}");
+    }
+
+    #[test]
+    fn break_inside_an_if_nested_in_a_loop_parses() {
+        let source = "app A {\n    on tick {\n        while true {\n            if true {\n                break\n            }\n        }\n    }\n}\n";
+        let program = parse(source).expect("nested break is legal");
+        let body = &program.apps[0].handlers[0].body;
+        assert!(contains_break(body));
+    }
+
+    #[test]
+    fn a_function_body_has_its_own_loop_context() {
+        let with_own_loop = "app A {\n    func f() {\n        while true {\n            break\n        }\n    }\n}\n";
+        assert!(parse(with_own_loop).is_ok());
+
+        let without_loop = "app A {\n    func f() {\n        break\n    }\n}\n";
+        let error = parse(without_loop).expect_err("a function body starts outside a loop");
+        assert_eq!(error.line, 3);
+        assert_eq!(error.column, 9);
+        assert_eq!(error.token, "break");
+    }
+
+    #[test]
+    fn let_parses_as_a_statement() {
+        let source = "app A {\n    on tick {\n        let n = 1\n        n = n + 1\n    }\n}\n";
+        let program = parse(source).expect("let is part of the grammar");
+        let body = &program.apps[0].handlers[0].body;
+        assert!(contains_let(body));
     }
 }

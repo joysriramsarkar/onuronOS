@@ -6,7 +6,9 @@
 
 pub mod client;
 pub mod compose;
+pub mod input;
 pub mod protocol;
+pub mod region;
 pub mod server;
 pub mod shm;
 pub mod wire;

@@ -1,2 +1,16 @@
-;; policy/30-crypto-updates.cil — fscrypt & Key Management Rules
-(allow nilkeyd_t nilos_app_data_t (dir (getattr search)))
+;; policy/30-crypto-updates.cil — fscrypt key management (nilkeyd).
+;;
+;; nilkeyd (services/nilkeyd/src/main.rs) reads the wrapped key record and the
+;; device secret under /data/nilos, unwraps the master key into
+;; /run/nilos/master.key, and drives the kernel fscrypt ioctls on the user-data
+;; directories. It performs a best-effort /proc scan only when reporting a
+;; busy key. No other daemon may touch these types.
+
+(allow nilkeyd_t nilos_data_t (dir (read write getattr search add_name remove_name create ioctl)))
+(allow nilkeyd_t nilos_data_t (file (read write open getattr setattr create unlink rename)))
+
+(allow nilkeyd_t nilos_user_data_t (dir (read write getattr search add_name remove_name create ioctl)))
+(allow nilkeyd_t nilos_user_data_t (file (read write open getattr ioctl)))
+
+(allow nilkeyd_t proc_t (dir (read getattr search)))
+(allow nilkeyd_t proc_t (file (read open getattr)))

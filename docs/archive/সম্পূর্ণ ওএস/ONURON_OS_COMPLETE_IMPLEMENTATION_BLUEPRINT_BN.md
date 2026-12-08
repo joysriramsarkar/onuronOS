@@ -34,7 +34,7 @@
 | Android Hosted JNI | `NativeBridge.java` native library না পেলে `isNativeLoaded=false`, protocol version `0` দিয়ে pure hosted mode-এ চলে। | Hosted fallback-কে view/demo mode হিসেবে পরিষ্কার label করতে হবে; JNI-enabled runtime-এর success বলা যাবে না। Production hardware bridge-এর required feature অনুপস্থিত হলে startup diagnostic fail/limited state হবে। |
 | Android Hosted device metrics | `android-host/src/display.rs`-এ 1080×2340 ও 120 Hz default; `telephony.rs`-এ default SIM-ready/carrier value; camera module-এ test JPEG fixture রয়েছে। | Real values না এলে `Unknown/Unsupported`; test fixture কেবল `#[cfg(test)]` বা স্পষ্ট simulator feature-এ। |
 | Android app compatibility | `shell/src/simulated.rs`-এ Android container status placeholder এবং “no LXC container is started” লেখা। `android/agent` container-এর ভেতরে `am` ব্যবহার করে command চালানোর agent; এটি নিজে Android container তৈরি করে না। | `nilandroidd`-কে সত্যিকারের container lifecycle, Android system image, Binder, graphics/input/audio bridge ও app launch পরিচালনা করতে হবে। Agent-কে container-এর প্রাথমিক পর্যায়ের বদলি ভাবা যাবে না। |
-| Bare-metal mobile target | ADR-0007 OnePlus 6T (`fajita`) বেছে নিয়েছে; S25 Hosted Runtime আলাদা। কিন্তু target config-এ flash নিষ্ক্রিয় এবং hardware validation হয়নি বলে docs জানায়। `build/mkiso-fajita.py`-এর generated FDT-কে আসল device DTB হিসেবে ধরা যাবে না—এটি পূর্ণ SDM845/OnePlus hardware description-এর বিকল্প নয়। | community-validated kernel/device tree/firmware থেকে build system-এ reproducible target integration আনতে হবে। আসল DTB/DTBO এবং boot chain যাচাই না হওয়া পর্যন্ত flash নিষেধ। |
+| Bare-metal mobile target | ADR-0007 OnePlus 6T (`fajita`) বেছে নিয়েছে; S25 Hosted Runtime আলাদা। কিন্তু target config-এ flash নিষ্ক্রিয় এবং hardware validation হয়নি বলে docs জানায়। `archive/legacy-builds/mkiso-fajita.py`-এর generated FDT-কে আসল device DTB হিসেবে ধরা যাবে না—এটি পূর্ণ SDM845/OnePlus hardware description-এর বিকল্প নয়। | community-validated kernel/device tree/firmware থেকে build system-এ reproducible target integration আনতে হবে। আসল DTB/DTBO এবং boot chain যাচাই না হওয়া পর্যন্ত flash নিষেধ। |
 | Production readiness | `docs/maturity.toml`, `AGENTS.md`, `docs/reference-board.md` নিজেরাও বলে code presence hardware support-এর প্রমাণ নয়। | এই নিয়মই CI gate হবে; maturity উন্নীত হবে evidence দিয়ে, README লেখার মাধ্যমে নয়। |
 
 প্রাসঙ্গিক ফাইল: [AGENTS.md](https://github.com/joysriramsarkar/onuronOS/blob/main/AGENTS.md), [README.md](https://github.com/joysriramsarkar/onuronOS/blob/main/README.md), [PLAN.md](https://github.com/joysriramsarkar/onuronOS/blob/main/PLAN.md), [boot-process.md](https://github.com/joysriramsarkar/onuronOS/blob/main/docs/boot-process.md), [reference-board.md](https://github.com/joysriramsarkar/onuronOS/blob/main/docs/reference-board.md), [maturity.toml](https://github.com/joysriramsarkar/onuronOS/blob/main/docs/maturity.toml), [simulated.rs](https://github.com/joysriramsarkar/onuronOS/blob/main/shell/src/simulated.rs), [browser main.rs](https://github.com/joysriramsarkar/onuronOS/blob/main/apps/browser/src/main.rs), [nilshell.c](https://github.com/joysriramsarkar/onuronOS/blob/main/shell/nilshell.c).
@@ -238,7 +238,7 @@ OnePlus 6T-এর community Linux port আছে; postmarketOS-এর device pag
 - feature matrix: display, touch, power, storage, Wi-Fi, BT, audio, camera, modem, GPS, suspend
 - `flashing_allowed = false` যতদিন mandatory gates অসম্পূর্ণ
 
-**একটি synthetic/minimal DTB আসল ফোনের DTB নয়।** `build/mkiso-fajita.py`-তে generated minimal FDT আছে; তাতে SDM845-এর সব bus, regulator, clocks, GPIO, panel, touch, PMIC, storage, modem, IOMMU, reserved-memory ও interrupt mapping নেই। এই generated FDT দিয়ে phone boot image তৈরি বা flash করা যাবে না। আসল device tree source থেকে reproducible DTB/DTBO build করো।
+**একটি synthetic/minimal DTB আসল ফোনের DTB নয়।** `archive/legacy-builds/mkiso-fajita.py`-তে generated minimal FDT আছে; তাতে SDM845-এর সব bus, regulator, clocks, GPIO, panel, touch, PMIC, storage, modem, IOMMU, reserved-memory ও interrupt mapping নেই। এই generated FDT দিয়ে phone boot image তৈরি বা flash করা যাবে না। আসল device tree source থেকে reproducible DTB/DTBO build করো।
 
 ### ৪.৩ Initramfs-এর mandatory contract
 
@@ -942,7 +942,7 @@ At the time this audit was prepared:
 - `targets/oneplus-fajita/target.toml` sets `flashing_allowed = false`;
 - physical hardware validation is not established in the reference-board docs;
 - the generic QEMU Alpine `vmlinuz-virt` is not a phone kernel;
-- the generated minimal FDT in `build/mkiso-fajita.py` is not a complete OnePlus device tree;
+- the generated minimal FDT in `archive/legacy-builds/mkiso-fajita.py` is not a complete OnePlus device tree;
 - the build script can package artifacts even if some expected binary files are absent.
 
 Therefore no current artifact should be assumed safe for `fastboot flash`. Keep `flashing_allowed=false`. Only after separate maintainers sign off the exact phone model/revision, bootloader state, kernel commit, DTB/DTBO, boot image layout, partition backups, recovery path and verified `fastboot boot`/equivalent test should permanent flashing be considered. Bootloader unlock can wipe device data; backup first. A force flag must never override an unvalidated target profile.
