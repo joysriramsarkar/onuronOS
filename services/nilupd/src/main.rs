@@ -6,8 +6,9 @@ use std::process::ExitCode;
 
 use nilpkg::get_key_dir;
 use nilupd::{
-    apply_any, apply_payload, boot_status, fetch_update, get_install_root, mark_boot_successful,
-    record_boot_attempt, rollback, status, verify_any, verify_payload, FetchUpdateOptions,
+    apply_any, apply_payload, boot_status, check_slot, fetch_payload, fetch_update,
+    get_install_root, initialize_install_root, mark_boot_successful, record_boot_attempt,
+    rollback, status, verify_any, verify_payload, FetchUpdateOptions,
 };
 
 fn print_help() {
@@ -21,8 +22,12 @@ fn print_help() {
     println!("  nilupd apply-payload <dir>   — Stage, verify and atomically apply a multi-file payload");
     println!("  nilupd fetch <manifest-url> [--image <url>] [--apply] [--allow-insecure]");
     println!("                               — Fetch signed OTA update over HTTPS, verify, and optionally apply");
+    println!("  nilupd fetch-payload <manifest-url> [--base <url>] [--apply] [--allow-insecure]");
+    println!("                               — Fetch a signed multi-file payload (manifest + files), verify, optionally apply");
     println!("  nilupd rollback              — Flip back to the previously active slot");
     println!("  nilupd status                — Show the active slot and running image hash");
+    println!("  nilupd check-slot <A|B>      — Verify a slot is complete (image digest or payload tree)");
+    println!("  nilupd init-root <dir> <image> — Initialise an A/B install root (tests/recovery)");
     println!("  nilupd boot-status           — Show bootloader/boot-control slot state & tries remaining");
     println!("  nilupd boot-mark-success     — Confirm current boot candidate successful (clears rollback)");
     println!("  nilupd boot-attempt          — Record candidate boot attempt (tests auto-rollback limit)");
@@ -184,6 +189,99 @@ fn main() -> ExitCode {
                     }
                 }
                 Err(e) => failure("Fetch", e),
+            }
+        }
+        "fetch-payload" => {
+            let Some(manifest_url) = args.get(2) else {
+                eprintln!(
+                    "Usage: nilupd fetch-payload <manifest-url> [--base <url>] [--apply] [--allow-insecure]"
+                );
+                return ExitCode::FAILURE;
+            };
+            let mut base_url: Option<String> = None;
+            let mut do_apply = false;
+            let mut allow_insecure = false;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--base" => {
+                        let Some(v) = args.get(i + 1) else {
+                            eprintln!("--base requires a URL");
+                            return ExitCode::FAILURE;
+                        };
+                        base_url = Some(v.clone());
+                        i += 2;
+                    }
+                    "--apply" => {
+                        do_apply = true;
+                        i += 1;
+                    }
+                    "--allow-insecure" => {
+                        allow_insecure = true;
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("Unknown fetch-payload option '{other}'");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            let staging_root = get_install_root().join("staging");
+            let opts = FetchUpdateOptions { allow_insecure };
+            match fetch_payload(
+                manifest_url,
+                base_url.as_deref(),
+                &staging_root,
+                &get_key_dir(),
+                &opts,
+            ) {
+                Ok(staged) => {
+                    println!("[nilupd] Fetched and verified payload -> {}", staged.display());
+                    if do_apply {
+                        let res = apply_payload(&staged, &get_install_root(), &get_key_dir());
+                        let _ = std::fs::remove_dir_all(&staged);
+                        match res {
+                            Ok(()) => ExitCode::SUCCESS,
+                            Err(e) => failure("Apply fetched payload", e),
+                        }
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => failure("Payload fetch", e),
+            }
+        }
+        "init-root" => {
+            let (Some(dir), Some(image)) = (args.get(2), args.get(3)) else {
+                eprintln!("Usage: nilupd init-root <install-root> <initial-image>");
+                return ExitCode::FAILURE;
+            };
+            match std::fs::read(image) {
+                Ok(bytes) => match initialize_install_root(Path::new(dir), &bytes) {
+                    Ok(()) => {
+                        println!("[nilupd] Initialised install root at {dir}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => failure("Init install root", e),
+                },
+                Err(e) => failure("Read initial image", e.to_string()),
+            }
+        }
+        "check-slot" => {
+            let Some(slot) = args.get(2) else {
+                eprintln!("Usage: nilupd check-slot <A|B>");
+                return ExitCode::FAILURE;
+            };
+            match check_slot(&get_install_root(), slot) {
+                Ok(meta) => {
+                    println!(
+                        "SLOT {slot} OK ({}, digest {})",
+                        if meta.format.is_empty() { "image" } else { &meta.format },
+                        &meta.image_sha256[..16.min(meta.image_sha256.len())]
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => failure("Slot check", e),
             }
         }
         "rollback" => match rollback(&get_install_root()) {

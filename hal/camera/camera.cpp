@@ -18,8 +18,8 @@ static int camera_deinit(void) {
 nil_hal_module_t NIL_HAL_MODULE_INFO = {
     .api_version = NIL_HAL_API_VERSION,
     .type = NIL_HAL_CAMERA,
-    .name = "NilOS Generic Camera HAL",
-    .author = "NilOS Core Team",
+    .name = "Onuron OS Generic Camera HAL",
+    .author = "Onuron OS Core Team",
     .init = camera_init,
     .deinit = camera_deinit,
 };

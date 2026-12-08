@@ -1,4 +1,4 @@
-# build/build.ps1 — Windows PowerShell Builder for NilOS
+# build/build.ps1 — Windows PowerShell Builder for Onuron OS
 param (
     [string]$Device = "aarch64-generic"
 )
@@ -9,7 +9,7 @@ $OUT = Join-Path $TOP "out\$Device"
 $SYS = Join-Path $OUT "rootfs"
 
 Write-Host "=========================================================" -ForegroundColor Cyan
-Write-Host "             Building NilOS for $Device                  " -ForegroundColor Cyan
+Write-Host "             Building Onuron OS for $Device                  " -ForegroundColor Cyan
 Write-Host "=========================================================" -ForegroundColor Cyan
 
 # Clean & create directories
@@ -43,5 +43,5 @@ $vbmetaImg = Join-Path $OUT "vbmeta_a.img"
 "ROOT_HASH=verified_ed25519_hash" | Out-File -FilePath $vbmetaImg -Encoding ascii
 
 Write-Host "=========================================================" -ForegroundColor Green
-Write-Host "       NilOS build completed successfully: $OUT           " -ForegroundColor Green
+Write-Host "       Onuron OS build completed successfully: $OUT           " -ForegroundColor Green
 Write-Host "=========================================================" -ForegroundColor Green

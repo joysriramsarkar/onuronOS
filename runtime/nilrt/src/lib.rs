@@ -1,4 +1,4 @@
-// runtime/nilrt/src/lib.rs — NilOS Runtime Core Modules
+// runtime/nilrt/src/lib.rs — Onuron OS Runtime Core Modules
 pub mod cgroup;
 pub mod intent;
 pub mod lifecycle;

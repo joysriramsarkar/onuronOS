@@ -22,6 +22,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 
 use crate::{verify_image, verify_manifest_trust, UpdateManifest, MAX_IMAGE_BYTES, MAX_MANIFEST_BYTES};
+use crate::payload::{
+    verify_payload, verify_payload_manifest_bytes, MAX_PAYLOAD_MANIFEST_BYTES,
+    PAYLOAD_FILES_DIR, PAYLOAD_MANIFEST_FILE,
+};
 use nilpkg::durable::{sync_dir, write_file_atomic};
 
 const DOWNLOAD_TIMEOUT_SECS: u64 = 120;
@@ -250,6 +254,123 @@ pub fn fetch_update_with_agent(
         let _ = fs::remove_dir_all(&staging_dir);
     }
     outcome
+}
+
+/// Fetch a signed multi-file payload: verify the manifest, download every
+/// listed file, re-verify the staged tree, and return its directory.
+pub fn fetch_payload(
+    manifest_url: &str,
+    base_url: Option<&str>,
+    staging_root: &Path,
+    key_dir: &Path,
+    opts: &FetchUpdateOptions,
+) -> Result<PathBuf, String> {
+    fetch_payload_with_agent(
+        default_agent(),
+        manifest_url,
+        base_url,
+        staging_root,
+        key_dir,
+        opts,
+    )
+}
+
+/// Same as [`fetch_payload`], using a caller-provided agent (tests).
+pub fn fetch_payload_with_agent(
+    agent: ureq::Agent,
+    manifest_url: &str,
+    base_url: Option<&str>,
+    staging_root: &Path,
+    key_dir: &Path,
+    opts: &FetchUpdateOptions,
+) -> Result<PathBuf, String> {
+    validate_url(manifest_url, opts.allow_insecure)?;
+    let base = base_url
+        .map(str::to_string)
+        .unwrap_or_else(|| derive_base_url(manifest_url));
+    validate_url(&base, opts.allow_insecure)?;
+
+    let resp = agent
+        .get(manifest_url)
+        .call()
+        .map_err(|e| format!("Failed to fetch payload manifest {manifest_url}: {e}"))?;
+    let status = resp.status();
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "HTTP {status} fetching payload manifest {manifest_url}"
+        ));
+    }
+    let manifest_bytes =
+        read_bounded_bytes(resp, MAX_PAYLOAD_MANIFEST_BYTES, "Payload manifest")?;
+    let manifest = verify_payload_manifest_bytes(&manifest_bytes, key_dir)?;
+
+    fs::create_dir_all(staging_root)
+        .map_err(|e| format!("Could not create update staging root: {e}"))?;
+    let staging_dir = next_staging_dir(staging_root);
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| format!("Could not create staging dir {}: {e}", staging_dir.display()))?;
+
+    let outcome = (|| -> Result<PathBuf, String> {
+        let manifest_path = staging_dir.join(PAYLOAD_MANIFEST_FILE);
+        fs::write(&manifest_path, &manifest_bytes)
+            .map_err(|e| format!("Could not write {}: {e}", manifest_path.display()))?;
+
+        let files_dir = staging_dir.join(PAYLOAD_FILES_DIR);
+        fs::create_dir_all(&files_dir)
+            .map_err(|e| format!("Could not create {}: {e}", files_dir.display()))?;
+
+        for file in &manifest.files {
+            let url = format!("{}/files/{}", base.trim_end_matches('/'), file.path);
+            validate_url(&url, opts.allow_insecure)?;
+            let resp = agent
+                .get(&url)
+                .call()
+                .map_err(|e| format!("Failed to fetch payload file {}: {e}", file.path))?;
+            let status = resp.status();
+            if !(200..300).contains(&status) {
+                return Err(format!("HTTP {status} fetching payload file {}", file.path));
+            }
+            let data = read_bounded_bytes(resp, file.size.saturating_add(1), "Payload file")?;
+            if data.len() as u64 != file.size {
+                return Err(format!(
+                    "Payload file {} is {} bytes, manifest says {}",
+                    file.path,
+                    data.len(),
+                    file.size
+                ));
+            }
+            let digest = nilpkg::hex::encode(Sha256::digest(&data));
+            if digest != file.sha256 {
+                return Err(format!(
+                    "Payload file {} failed SHA-256 verification",
+                    file.path
+                ));
+            }
+            let dest = files_dir.join(&file.path);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+            }
+            fs::write(&dest, &data)
+                .map_err(|e| format!("Could not write {}: {e}", dest.display()))?;
+        }
+
+        // The staged tree must pass the same verification as a local payload.
+        verify_payload(&staging_dir, key_dir)?;
+        Ok(staging_dir.clone())
+    })();
+
+    if outcome.is_err() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    outcome
+}
+
+fn derive_base_url(manifest_url: &str) -> String {
+    match manifest_url.rfind('/') {
+        Some(idx) => manifest_url[..idx].to_string(),
+        None => manifest_url.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -571,4 +692,164 @@ mod tests {
             assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
         }
     }
+
+    fn signed_payload_bytes(
+        sk: &SigningKey,
+        files: &[(&str, &[u8], u32)],
+    ) -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
+        use crate::payload::{
+            sign_payload, PayloadDirectory, PayloadFile, PayloadManifest, PAYLOAD_FORMAT,
+            PAYLOAD_FORMAT_VERSION,
+        };
+        let mut entries = Vec::new();
+        let mut bodies = Vec::new();
+        let mut directories: Vec<PayloadDirectory> = Vec::new();
+        for (path, data, mode) in files {
+            entries.push(PayloadFile {
+                path: (*path).to_string(),
+                size: data.len() as u64,
+                sha256: nilpkg::hex::encode(Sha256::digest(data)),
+                mode: *mode,
+                uid: 0,
+                gid: 0,
+                xattrs: Vec::new(),
+            });
+            bodies.push(((*path).to_string(), data.to_vec()));
+            let components: Vec<&str> = path.split('/').collect();
+            let mut prefix = String::new();
+            for component in &components[..components.len() - 1] {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(component);
+                if !directories.iter().any(|d| d.path == prefix) {
+                    directories.push(PayloadDirectory {
+                        path: prefix.clone(),
+                        mode: 0o755,
+                        uid: 0,
+                        gid: 0,
+                        xattrs: Vec::new(),
+                    });
+                }
+            }
+        }
+        let mut manifest = PayloadManifest {
+            format: PAYLOAD_FORMAT.to_string(),
+            format_version: PAYLOAD_FORMAT_VERSION,
+            name: "payload-test".into(),
+            version: "3.0.0".into(),
+            target_slot: "B".into(),
+            current_image_sha256: String::new(),
+            target_device: String::new(),
+            rollback_index: 1,
+            files: entries,
+            directories,
+            signature_hex: None,
+            public_key_hex: None,
+        };
+        sign_payload(&mut manifest, sk);
+        (serde_json::to_vec(&manifest).unwrap(), bodies)
+    }
+
+    fn spawn_http_server(routes: Vec<(String, Vec<u8>)>) -> String {
+        let listener = TcpListener::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).expect("bind");
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(routes.len() + 4) {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let body = routes
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .map(|(_, b)| b.clone());
+                let (status, payload) = match body {
+                    Some(b) => ("200 OK", b),
+                    None => ("404 Not Found", Vec::new()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&payload);
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn fetch_payload_downloads_verifies_and_stages() {
+        let tmp = TestDir::new("payload-ok");
+        let keys = tmp.path().join("keys");
+        let staging = tmp.path().join("staging");
+        let sk = SigningKey::from_bytes(&[9u8; 32]);
+        trust_key(&keys, "release", &sk);
+
+        let files: &[(&str, &[u8], u32)] = &[
+            ("etc/os-release", b"NAME=OnuronOS\n", 0o644),
+            ("usr/bin/tool", b"#!/bin/sh\necho hi\n", 0o755),
+        ];
+        let (manifest, bodies) = signed_payload_bytes(&sk, files);
+        let mut routes = vec![("/payload.json".to_string(), manifest)];
+        for (path, body) in bodies {
+            routes.push((format!("/files/{path}"), body));
+        }
+        let base = spawn_http_server(routes);
+
+        let staged = fetch_payload(
+            &format!("{base}/payload.json"),
+            None,
+            &staging,
+            &keys,
+            &FetchUpdateOptions { allow_insecure: true },
+        )
+        .expect("fetch payload");
+        assert!(staged.join("payload.json").is_file());
+        assert_eq!(
+            fs::read(staged.join("files/etc/os-release")).unwrap(),
+            b"NAME=OnuronOS\n"
+        );
+        let verified = crate::payload::verify_payload(&staged, &keys).expect("verify");
+        assert_eq!(verified.files.len(), 2);
+        let _ = fs::remove_dir_all(&staged);
+    }
+
+    #[test]
+    fn fetch_payload_rejects_a_tampered_file_and_cleans_staging() {
+        let tmp = TestDir::new("payload-tamper");
+        let keys = tmp.path().join("keys");
+        let staging = tmp.path().join("staging");
+        let sk = SigningKey::from_bytes(&[10u8; 32]);
+        trust_key(&keys, "release", &sk);
+
+        let files: &[(&str, &[u8], u32)] = &[("etc/os-release", b"NAME=OnuronOS\n", 0o644)];
+        let (manifest, _) = signed_payload_bytes(&sk, files);
+        let base = spawn_http_server(vec![
+            ("/payload.json".to_string(), manifest),
+            ("/files/etc/os-release".to_string(), b"NAME=EvilOS!!\n".to_vec()),
+        ]);
+
+        let err = fetch_payload(
+            &format!("{base}/payload.json"),
+            None,
+            &staging,
+            &keys,
+            &FetchUpdateOptions { allow_insecure: true },
+        )
+        .unwrap_err();
+        assert!(err.contains("SHA-256"), "unexpected error: {err}");
+        let leftovers: Vec<_> = fs::read_dir(&staging)
+            .map(|d| d.flatten().collect())
+            .unwrap_or_default();
+        assert!(leftovers.is_empty(), "staging not cleaned: {leftovers:?}");
+    }
+
 }

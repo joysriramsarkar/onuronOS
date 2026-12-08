@@ -40,8 +40,15 @@ use nilpkg::{compute_sha256, hex, is_revoked, trusted_publisher, verify_signatur
 mod crash;
 pub mod fetch;
 pub mod payload;
-pub use fetch::{fetch_update, fetch_update_with_agent, FetchUpdateOptions, FetchedUpdate};
-pub use payload::{apply_payload, sign_payload, verify_payload, PayloadFile, PayloadManifest};
+pub use fetch::{
+    fetch_payload, fetch_payload_with_agent, fetch_update, fetch_update_with_agent,
+    FetchUpdateOptions, FetchedUpdate,
+};
+pub use payload::{
+    apply_payload, capture_source_xattrs, read_xattrs, sign_payload, validate_payload,
+    verify_payload, PayloadDirectory, PayloadFile, PayloadManifest, PayloadXattr, PAYLOAD_FORMAT,
+    PAYLOAD_FORMAT_VERSION,
+};
 
 /// The two A/B slots. Exactly one is active at a time.
 pub const SLOTS: [&str; 2] = ["A", "B"];
@@ -142,6 +149,15 @@ pub struct SlotMeta {
     /// `trees/<id>`. Empty for an image slot.
     #[serde(default)]
     pub tree: String,
+    /// Payload digest format this slot was written with (1 = legacy, 2 =
+    /// mode/uid/gid-aware, 3 = directories and xattrs). Image slots leave the
+    /// default.
+    #[serde(default = "default_payload_format_version")]
+    pub payload_format_version: u32,
+}
+
+fn default_payload_format_version() -> u32 {
+    1
 }
 
 /// The image the boot chain is currently running. In a full measured-boot
@@ -414,6 +430,12 @@ pub struct Status {
 
 /// Default install root for the system image. Development hosts keep it under
 /// the user profile; the device uses a fixed path.
+/// Verify a slot's completeness (image digest or payload tree) without changing
+/// anything. Used by the QEMU power-cut harness and by recovery tooling.
+pub fn check_slot(install_root: &std::path::Path, slot: &str) -> Result<SlotMeta, String> {
+    payload::verify_slot_tree(install_root, slot)
+}
+
 pub fn get_install_root() -> std::path::PathBuf {
     #[cfg(target_os = "windows")]
     {
@@ -740,6 +762,7 @@ pub fn initialize_install_root(
         rollback_index: 0,
         format: "image".into(),
         tree: String::new(),
+        payload_format_version: 1,
     };
     write_file_atomic(
         &slot_meta_path(install_root, "A"),
@@ -883,6 +906,7 @@ fn commit_prepared(
         rollback_index: manifest.rollback_index,
         format: "image".into(),
         tree: String::new(),
+        payload_format_version: 1,
     };
     write_file_atomic(
         &slot_meta_path(install_root, &target),
@@ -1305,8 +1329,12 @@ pub fn run_daemon() -> ! {
             };
             println!("\x1b[1;32m[nilupd] [  OK  ]\x1b[0m IPC Server listening on /run/onuron/update.sock");
 
+            let policy = nilsd::auth::load_default_policy();
             for stream in listener.incoming() {
                 if let Ok(mut sock) = stream {
+                    if !nilsd::auth::authorize_stream(&policy, "nilupd", &sock) {
+                        continue;
+                    }
                     let root = root_ipc.clone();
                     let key = key_ipc.clone();
                     std::thread::spawn(move || {

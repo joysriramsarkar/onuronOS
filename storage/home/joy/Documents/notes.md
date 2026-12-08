@@ -1,6 +1,6 @@
-﻿# NilOS User Notes
+﻿# Onuron OS User Notes
 ## আজকের নোট
-- NilOS কনফিগার করতে হবে
+- Onuron OS কনফিগার করতে হবে
 - VLC-তে নতুন মিডিয়া যোগ করুন
 - ডকুমেন্টেশন পড়ুন
 

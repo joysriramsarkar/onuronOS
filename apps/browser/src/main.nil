@@ -1,5 +1,5 @@
 // File: main.nil
-// NilZar Browser - Cross-platform Web Browser for NilOS, Android, iOS & Linux
+// NilZar Browser - Cross-platform Web Browser for Onuron OS, Android, iOS & Linux
 
 import { App, Column, Row, Text, Input, Button, Icon, Progress, Stack } from "nil/ui"
 import { WebView, WebViewRef, WebViewEvent } from "nil/web"   // Platform WebView Adapter
@@ -45,7 +45,7 @@ app NilZarBrowser {
 
     // ----- ডিফল্ট বুকমার্ক -----
     private defaultBookmarks: Bookmark[] = [
-        { id: "1", name: "NilOS", url: "https://github.com/joysriramsarkar/nilos", icon: "🏠" },
+        { id: "1", name: "Onuron OS", url: "https://github.com/joysriramsarkar/nilos", icon: "🏠" },
         { id: "2", name: "NilX Framework", url: "https://github.com/joysriramsarkar/nilx", icon: "⚡" },
         { id: "3", name: "Go Language", url: "https://go.dev", icon: "🐹" },
         { id: "4", name: "GitHub", url: "https://github.com", icon: "🐙" }

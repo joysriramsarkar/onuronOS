@@ -7,7 +7,7 @@ use hal_dispatch::HalDispatcher;
 
 fn main() {
     println!("=========================================================");
-    println!("           NilOS System Daemon (nild)                    ");
+    println!("           Onuron OS System Daemon (nild)                    ");
     println!("=========================================================");
 
     let _dispatcher = HalDispatcher::init();

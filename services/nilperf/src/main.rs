@@ -1,13 +1,41 @@
 // services/nilperf/src/main.rs — Launch Latency & Frame Pacing Profiler (nilperf)
 // Monitors CPU utilization, load averages, application cold/warm launch latency,
 // and frame pacing/jank metrics across the Onuron OS userspace.
+// IPC: nilprotocol frames on /run/nilos/perf.sock (message range 0x1300).
+use nilprotocol::{Frame, MessageType};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const PERF_METRICS_PATH: &str = "/data/perf/metrics.json";
 pub const PERF_SOCK_PATH: &str = "/run/nilos/perf.sock";
+
+pub const PERF_STATUS: u16 = 0x1301;
+pub const PERF_SNAPSHOT: u16 = 0x1302;
+pub const PERF_RECORD_LAUNCH: u16 = 0x1303;
+pub const PERF_LAUNCH_RESULT: u16 = 0x1304;
+pub const PERF_RECORD_FRAME: u16 = 0x1305;
+pub const PERF_FRAME_RESULT: u16 = 0x1306;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct PerfLaunchRequest {
+    pub app_id: String,
+    #[serde(default = "default_launch_type")]
+    pub launch_type: String,
+    pub latency_ms: u64,
+}
+
+fn default_launch_type() -> String {
+    "cold".to_string()
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct PerfFrameRequest {
+    pub frame_time_ms: f64,
+}
+
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct CpuLoad {
@@ -172,20 +200,80 @@ impl PerfProfiler {
     }
 }
 
+fn handle_frame(profiler: &Mutex<PerfProfiler>, frame: &Frame) -> Frame {
+    const MSG_PING: u16 = 0x0001;
+    const MSG_STATUS_REQUEST: u16 = 0x0005;
+    match frame.message_type {
+        MSG_PING => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
+        PERF_STATUS | MSG_STATUS_REQUEST => {
+            let snap = profiler.lock().unwrap().snapshot();
+            nilsd::ipc::json_frame(PERF_SNAPSHOT, frame.request_id, &snap)
+        }
+        PERF_RECORD_LAUNCH => match frame.parse_json::<PerfLaunchRequest>() {
+            Ok(req) => {
+                profiler.lock().unwrap().record_launch(
+                    &req.app_id,
+                    &req.launch_type,
+                    req.latency_ms,
+                );
+                nilsd::ipc::json_frame(
+                    PERF_LAUNCH_RESULT,
+                    frame.request_id,
+                    &serde_json::json!({ "recorded": true }),
+                )
+            }
+            Err(e) => {
+                nilsd::ipc::error_frame(frame.request_id, format!("invalid launch payload: {e}"))
+            }
+        },
+        PERF_RECORD_FRAME => match frame.parse_json::<PerfFrameRequest>() {
+            Ok(req) => {
+                if req.frame_time_ms.is_finite() && req.frame_time_ms >= 0.0 {
+                    profiler.lock().unwrap().record_frame(Duration::from_secs_f64(
+                        req.frame_time_ms / 1000.0,
+                    ));
+                }
+                nilsd::ipc::json_frame(
+                    PERF_FRAME_RESULT,
+                    frame.request_id,
+                    &serde_json::json!({ "recorded": true }),
+                )
+            }
+            Err(e) => {
+                nilsd::ipc::error_frame(frame.request_id, format!("invalid frame payload: {e}"))
+            }
+        },
+        other => nilsd::ipc::error_frame(
+            frame.request_id,
+            format!("unknown nilperf message type {other:#06x}"),
+        ),
+    }
+}
+
 fn main() {
     println!("\x1b[1;32m[nilperf]\x1b[0m Launch Latency & Frame Pacing Profiler active.");
-    let mut profiler = PerfProfiler::default();
-
-    #[cfg(unix)]
-    let _listener = nilsd::first_listener_or_bind(PERF_SOCK_PATH);
+    let profiler = Arc::new(Mutex::new(PerfProfiler::default()));
 
     // Initial warm profile record
-    profiler.record_launch("org.onuron.launcher", "cold", 145);
-    let _ = profiler.persist_snapshot();
+    profiler
+        .lock()
+        .unwrap()
+        .record_launch("org.onuron.launcher", "cold", 145);
+    let _ = profiler.lock().unwrap().persist_snapshot();
+
+    #[cfg(unix)]
+    {
+        let perf = Arc::clone(&profiler);
+        std::thread::spawn(move || {
+            nilsd::ipc::serve("nilperf", PERF_SOCK_PATH, move |frame| {
+                handle_frame(&perf, frame)
+            })
+        });
+    }
 
     loop {
         std::thread::sleep(Duration::from_secs(30));
-        let _ = profiler.persist_snapshot();
+        let _ = profiler.lock().unwrap().persist_snapshot();
     }
 }
 

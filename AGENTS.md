@@ -211,11 +211,38 @@ Environment: Debian 13 (trixie). Rust stable via `source $HOME/.cargo/env`.
   `python3 build/gen-maturity.py --check`. The generator rejects any entry that
   declares `ui_screens` without `simulated = true`, and rejects registry keys in
   `shell/src/simulated.rs` that no entry claims. Tests: `python3 -m unittest build.test_gen_maturity`.
-- `build/mkinitramfs.py` copies an explicit `bins` list into the rootfs. A new
-  daemon or app binary must be added to that list or it will not ship.
-  `nilrecovery` was missing from that list while the recovery code existed —
-  the menu was unreachable on built images until the QEMU recovery harness
-  (below) made the gap visible. Anything PID 1 execs must be in `bins`.
+- `build/mkinitramfs.py` ships `SHIPPED_BINS`, and `etc/nilos/services.toml` is
+  the supervision list. Both directions are now enforced: a supervised binary
+  that is not shipped fails `build/test_mkinitramfs.py`, and the rootfs is
+  cleaned before repopulating so a removed binary cannot linger from an earlier
+  build. `nilrecovery` was once missing from the list while the recovery code
+  existed — the menu was unreachable on built images until the QEMU recovery
+  harness made the gap visible. Anything PID 1 execs must be in `SHIPPED_BINS`.
+
+### Packaging: no fake build paths, no unshipped "services"
+
+`docs/packaging.md` is the map. Rules learned the hard way:
+
+- **A script that prints success must do the work.** `build-libhybris.sh`,
+  `mkinitramfs.sh` and `mkinstaller.sh` printed `[OK]` while only creating
+  directories or a GRUB config; they are deleted. Do not reintroduce a
+  placeholder that claims to compile, package or flash.
+- **One shell implementation.** `shell/*.c` was a "complete Wayland compositor"
+  that printed a banner and slept, and `build/build.sh` installed it over the
+  Rust `nilshell`. The C files are gone; the Rust binary is canonical.
+- **A daemon with a sleeping `main()` is not a service.** `backupd`, `dnsd`,
+  `mediad`, `nilsr`, `nilstore` and `niltrace` used to construct state and sleep;
+  they now serve framed `nilprotocol` requests, are listed in `ipc-policy.toml`,
+  and ship. Wiring another one up means an IPC loop (`nilsd::ipc::serve`), a
+  `SHIPPED_BINS` entry, a `services.toml` entry, a policy entry, and the
+  packaging test.
+- **`fs::read("/dev/urandom")` never returns** (the device has no EOF). Reading
+  it hung `backupd` the first time a backup was created; read exactly the bytes
+  you need with `read_exact`.
+- **`docs/src` is generated.** `tools/mkdocs.sh --check` (run by
+  `build/test_docs_sync.py`) fails when the mdBook copy drifts from `docs/*.md`.
+  Edit the canonical page, not the copy.
+
 
 ### Simulator shell: one tap dispatcher, proven by walkthrough
 
@@ -550,10 +577,16 @@ dirfd/cwd and answers allow or `-EACCES`. Four things worth not re-deriving:
   `truncate`); glibc and musl pick different ones. `openat2`/`renameat2` must not
   sit in the plain allowlist — without a listener they have to be `EPERM`, or
   they become a bypass.
-- **Allow is `SECCOMP_USER_NOTIF_FLAG_CONTINUE`, which is not race-free**: the
-  kernel redoes the lookup, so another app thread can swap a symlink in the
-  window. Denied paths are already blocked; closing the allow-side window needs
-  `ADDFD` and is a documented follow-up, not a solved problem.
+- **Open allow is ADDFD, not CONTINUE.** The supervisor opens the already
+  resolved path under `/proc/<pid>/root` with the app's fsuid/fsgid and installs
+  the fd with `SECCOMP_IOCTL_NOTIF_ADDFD`; a symlink swapped after the check
+  cannot redirect it. `newfd` must be `0` without `SECCOMP_ADDFD_FLAG_SETFD`
+  (`-1` is `EINVAL`). `CONTINUE` is only a fallback for `openat2`,
+  `O_PATH`/`O_TMPFILE`, `/proc`/`/sys` (reader-relative/masked), the non-open
+  ops (`unlink`/`rename`/`mkdir`/`truncate`) and kernels without `ADDFD`; those
+  fallback paths are still re-lookup racy, denials never are. Do not open
+  `/proc/self`-style paths through `/proc/<pid>/root` for injection — that reads
+  the supervisor's view.
 
 Fail closed: an unsupported kernel (`EINVAL`/`ENOSYS`/`EOPNOTSUPP` on
 `SECCOMP_FILTER_FLAG_NEW_LISTENER`), a listener that does not arrive within the
@@ -691,6 +724,23 @@ The ten-point power-cut matrix lives in `payload.rs`
 injector is `#[cfg(test)]`-only (`payload::crash`), so a production build has no
 crash switch to flip. Each case must end in exactly the old or the new complete
 system, never a mix.
+
+**The real cache-loss matrix is a QEMU harness, not a unit test.**
+`build/qemu-powercut-test.py` builds a throwaway guest with the test-only
+`powercut` feature (a separate build; release builds compile `crash_point` to a
+no-op), applies a payload, halts at each boundary, and SIGKILLs QEMU with
+`cache=none` so unsynced writes are genuinely lost. The next boot must show a
+complete active slot. It caught a real bug in the harness itself: `/proc/cmdline`
+values include the trailing newline, so `pc_crash=Point` never matched until the
+value was stripped. All ten boundaries pass.
+
+**v3 metadata (ADR-0025).** Directories are declared entries (`PayloadDirectory`)
+with mode/owner/xattrs; file xattrs are limited to `user.*`,
+`security.capability` and `system.posix_acl_access/default`. The v3 digest
+covers both lists; apply creates dirs parent-first, applies directory xattrs and
+modes child-before-parent, and fails the update when a required xattr is
+refused. `security.selinux` is deliberately refused until a policy exists —
+do not add it as a "just another xattr" without testing an enforcing boot.
 
 Limits, stated in ADR-0021 and not to be papered over: `nilupd fetch` still
 fetches single-image updates only (a payload is applied from a local directory);

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build/qemu-boot.sh — NilOS QEMU Boot Launcher (Linux / macOS / WSL, Phase 1+2)
+# build/qemu-boot.sh — Onuron OS QEMU Boot Launcher (Linux / macOS / WSL, Phase 1+2)
 set -euo pipefail
 
 TOP="$(cd "$(dirname "$0")/.." && pwd)"
@@ -37,7 +37,7 @@ for arg in "$@"; do
 done
 
 echo "========================================================="
-echo "          NilOS QEMU Bootloader (Phase 1+2)              "
+echo "          Onuron OS QEMU Bootloader (Phase 1+2)              "
 echo "========================================================="
 
 # 1. Check QEMU
@@ -49,7 +49,7 @@ echo "[OK] Using QEMU: $(command -v qemu-system-x86_64)"
 
 # 2. Create data partition image if missing
 if [ "$NO_DISK" -eq 0 ]; then
-    echo "==> Preparing NilOS data partition image..."
+    echo "==> Preparing Onuron OS data partition image..."
     python3 "$TOP/build/mkdisk.py"
     if [ ! -f "$DISK" ]; then
         echo "[WARN] nilos.img not found — booting without persistent disk."
@@ -61,14 +61,14 @@ fi
 
 # 3. Build initramfs if needed
 if [ "$NO_REBUILD" -eq 0 ]; then
-    echo "==> Generating NilOS initramfs image..."
+    echo "==> Generating Onuron OS initramfs image..."
     python3 "$TOP/build/mkinitramfs.py"
 fi
 
 [ -f "$KERNEL" ] || { echo "Error: Kernel missing at $KERNEL"; exit 1; }
 [ -f "$INITRD" ] || { echo "Error: Initramfs missing at $INITRD"; exit 1; }
 
-echo "==> Starting NilOS in QEMU..."
+echo "==> Starting Onuron OS in QEMU..."
 echo "    Kernel:    $KERNEL"
 echo "    Initramfs: $INITRD"
 [ "$NO_DISK" -eq 0 ] && echo "    Data Disk: $DISK (virtio-blk -> /dev/vda -> /data)"
@@ -111,7 +111,7 @@ fi
 
 echo ""
 echo "========================================================="
-echo "  NilOS UI Controls (once booted):"
+echo "  Onuron OS UI Controls (once booted):"
 echo "    OOBE Wizard:  Follow on-screen prompts"
 echo "    Lockscreen:   Enter your PIN"
 echo "    Home:         Type 1-8 and Enter to open apps"

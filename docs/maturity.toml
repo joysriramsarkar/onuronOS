@@ -29,8 +29,8 @@
 [[entries]]
 name = "Linux Kernel Boot (x86_64)"
 tier = "functional-prototype"
-details = "Linux LTS 6.6 x86_64, bootable under QEMU with initramfs; boot completes in ~200ms with 7 core services active"
-evidence = ["build/qemu-smoke.py", "build/qemu-run.sh", "build/qemu-boot.sh", "docs/boot-process.md"]
+details = "Linux LTS 6.6 x86_64, bootable under QEMU with initramfs; boot completes in ~600ms with 18 services active (7 core readiness sockets verified)"
+evidence = ["build/qemu-smoke.py", "docs/boot-process.md"]
 simulated = false
 
 [[entries]]
@@ -64,8 +64,8 @@ simulated = false
 [[entries]]
 name = "Wayland Compositor (nilui-gpu, hand-rolled protocol)"
 tier = "functional-prototype"
-details = "A Wayland server written directly against the wire protocol (no libwayland): message framing, wl_display/wl_registry/wl_compositor/wl_surface/wl_shm/wl_shm_pool/wl_buffer/wl_callback/wl_output/wl_seat/wl_touch, SCM_RIGHTS descriptor passing, memfd pools, and wl_display.error before close. Committed surfaces are composited on the CPU (scale-to-fit, source-over alpha, fullscreen/tiled layouts) into the existing DRM/KMS present path, with an eventfd wake so a presenter blocks instead of polling. Verified by 101 in-crate tests plus a cross-process test that runs the real `wayland_compositor` and `wayland_surface_producer` binaries against each other over a real socket (and that test was confirmed to fail when compositing is disabled). NOT implemented: linux-dmabuf/GPU buffer import, wl_region clipping, wl_surface damage-limited redraw, pointer/keyboard events, subsurfaces, and xdg-shell. No physical panel has run this"
-evidence = ["runtime/nilui-gpu/src/wayland/wire.rs", "runtime/nilui-gpu/src/wayland/protocol.rs", "runtime/nilui-gpu/src/wayland/shm.rs", "runtime/nilui-gpu/src/wayland/server.rs", "runtime/nilui-gpu/src/wayland/compose.rs", "runtime/nilui-gpu/src/wayland/client.rs", "runtime/nilui-gpu/src/bin/wayland_compositor.rs", "runtime/nilui-gpu/src/bin/wayland_surface_producer.rs", "runtime/nilui-gpu/tests/wayland_cross_process.rs"]
+details = "A Wayland server written directly against the wire protocol (no libwayland): message framing, wl_display/wl_registry/wl_compositor/wl_surface/wl_shm/wl_shm_pool/wl_buffer/wl_callback/wl_output/wl_seat/wl_touch, SCM_RIGHTS descriptor passing, memfd pools, and wl_display.error before close; xdg-shell core (xdg_wm_base/xdg_surface/xdg_toplevel, configure/ack, title/app_id, ping/pong, cascade-safe role lifetime) is implemented. Committed surfaces are composited on the CPU (scale-to-fit, source-over alpha, fullscreen/tiled layouts) into the existing DRM/KMS present path, with an eventfd wake so a presenter blocks instead of polling. Verified by 111 in-crate tests plus a cross-process test that runs the real `wayland_compositor` and `wayland_surface_producer` binaries against each other over a real socket. NOT implemented: xdg popups, linux-dmabuf/GPU buffer import, wl_region clipping, damage-limited redraw, pointer/keyboard events, subsurfaces, xdg-decoration. No stock toolkit has been run and no physical panel has run this"
+evidence = ["runtime/nilui-gpu/src/wayland/wire.rs", "runtime/nilui-gpu/src/wayland/protocol.rs", "runtime/nilui-gpu/src/wayland/shm.rs", "runtime/nilui-gpu/src/wayland/server.rs", "runtime/nilui-gpu/src/wayland/compose.rs", "runtime/nilui-gpu/src/wayland/client.rs", "runtime/nilui-gpu/src/bin/wayland_compositor.rs", "runtime/nilui-gpu/src/bin/wayland_surface_producer.rs", "runtime/nilui-gpu/tests/wayland_cross_process.rs", "docs/adr/0026-xdg-shell-minimal.md"]
 simulated = false
 
 [[entries]]
@@ -247,10 +247,24 @@ evidence = ["runtime/nilrt/src/notify.rs", "runtime/nilrt/src/permissions.rs", "
 simulated = false
 
 [[entries]]
+name = "Backup, DNS, Media, Speech, Chunk & Trace Daemons"
+tier = "functional-prototype"
+details = "backupd (encrypted .nilbak create/status), dnsd (hosts + TTL cache resolve), mediad (scan/query), nilsr (announce/focus/expand), nilstore (chunk put/get/has) and niltrace (ftrace start/stop/mark) serve framed nilprotocol IPC on /run/nilos/*.sock with ipc-policy authorization; handle_frame tests cover round-trips and malformed payloads. Not exercised on hardware; niltrace falls back when ftrace is absent"
+evidence = ["services/backupd/src/main.rs", "services/dnsd/src/main.rs", "services/mediad/src/main.rs", "services/nilsr/src/main.rs", "services/nilstore/src/main.rs", "services/niltrace/src/main.rs", "docs/packaging.md"]
+simulated = false
+
+[[entries]]
 name = "Package Manager (nilpkg)"
 tier = "functional-prototype"
 details = "Signed .nilax package format (nilpkg pack), atomic unpack & install, upgrade with rollback, uninstall, crash-recovery journal, cross-process locking, key trust/revocation, and shell integration"
 evidence = ["pkg/nilpkg/"]
+simulated = false
+
+[[entries]]
+name = "SBOM & Release Verification"
+tier = "functional-prototype"
+details = "Deterministic CycloneDX 1.5 SBOM generated from Cargo.lock (sorted components, purl, lock checksums, no timestamps) with a --check drift gate; release directory verification checks checksums.txt digests and sizes, manifest kernel/initramfs digests and sizes, required artifacts, and runs the signed-update verifier when a local nilup/nilupd plus trust store exist. Signature verification is explicitly SKIP (or FAIL with --require-signature) when the tooling is absent; no license resolution or dependency graph yet"
+evidence = ["build/gen-sbom.py", "build/check-release.py", "docs/sbom.cdx.json", "docs/release-verification.md"]
 simulated = false
 
 [[entries]]

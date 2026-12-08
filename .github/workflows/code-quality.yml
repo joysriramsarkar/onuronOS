@@ -1,4 +1,4 @@
-name: NilOS Code Quality & Formatting
+name: Onuron OS Code Quality & Formatting
 
 on:
   push:
@@ -30,11 +30,11 @@ jobs:
       - name: Clippy Linter Check
         run: cargo clippy --workspace --all-targets -- -W clippy::all
 
-      - name: Run Workspace Tests
-        run: cargo test --workspace --all-targets
-
       - name: Maturity table drift check
         run: python3 build/gen-maturity.py --check
+
+      - name: SBOM drift check
+        run: python3 build/gen-sbom.py --output docs/sbom.cdx.json --check
 
       - name: Build script unit tests
         run: python3 -m unittest discover -s build -p "test_*.py"

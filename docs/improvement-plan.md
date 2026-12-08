@@ -304,7 +304,7 @@ device safely.
   a signed update image is verified (streamed SHA-256 + size + Ed25519 over the
   canonical manifest + trusted/revoked publisher) before anything is written,
   then applied to the inactive A/B slot with a durable journal + atomic pointer
-  flip, and recoverable after an interrupted apply. 7 tests cover valid apply,
+  flip, and recoverable after an interrupted apply. Tests cover valid apply,
   tampered payload, untrusted publisher, a running-image-hash replay guard,
   crash recovery, and reversible rollback. **Not implemented:** a hardware-rooted
   measured boot / TPM attestation of the kernel or initramfs. The "running image
@@ -377,7 +377,7 @@ device safely.
 
 ### D1. Named target board
 
-- **Goal:** Pick one supported device (PinePhone or a QEMU virt machine) and
+- **Goal:** Pick one supported device (the OnePlus 6T per ADR-0007, or a QEMU virt machine) and
   make it the reference target.
 - **Why now:** "Hardware support" is currently a collection of HAL traits
   with no device where they all work together.
@@ -389,12 +389,13 @@ device safely.
 - **Risks:** Real hardware is unavailable in CI. Keep QEMU as the CI target
   and document manual steps for physical devices.
 - **Status:** A reference target is now named in `docs/reference-board.md`:
-  QEMU x86_64 as the primary (and only wired) CI target, QEMU aarch64 `-M virt`
-  as planned, and PinePhone (Allwinner A64) as an explicit "candidate, not
-  validated". The document records the real build/QEMU invocations from the
-  repo and a hardware test matrix in which **no row is VALIDATED** on QEMU or
-  hardware. It states plainly that a trait or driver file existing is not
-  evidence of hardware support.
+  QEMU x86_64 as the primary CI target, QEMU aarch64 `-M virt` in the
+  `aarch64-qemu` job, and the **OnePlus 6T (`fajita`, SDM845)** as the single
+  physical candidate per ADR-0007 — explicit "candidate, not validated", with
+  PinePhone references marked historical. The document records the real
+  build/QEMU invocations from the repo and a hardware test matrix in which
+  **no physical row is VALIDATED**. It states plainly that a trait or driver
+  file existing is not evidence of hardware support.
 
 ### D2. Power and thermal management
 
@@ -487,9 +488,15 @@ device safely.
   integration test proves device-open/outside-write/symlink-escape/proc-self-root
   all return `EACCES` while a data-dir write succeeds, and the attack harness
   gained a `notify-race` case that creates the denied device entry *after* the
-  mount plan is applied and is still denied (6/6 cases pass). **Limits:** allow
-  uses `SECCOMP_USER_NOTIF_FLAG_CONTINUE`, so an app thread can still swap a
-  symlink inside the re-lookup window (closing it needs `ADDFD`); the real
+  mount plan is applied and is still denied (6/6 cases pass). **Open allow is
+  now race-free:** `open`/`openat`/`creat` are answered with
+  `SECCOMP_IOCTL_NOTIF_ADDFD` after the supervisor opens the already-resolved
+  path under `/proc/<pid>/root` with the app's fsuid/fsgid; a symlink swapped
+  after the check cannot redirect it (unit test opens the resolved path after a
+  swap). `CONTINUE` remains only as a fallback for `openat2`, `O_PATH`/
+  `O_TMPFILE`, `/proc`/`/sys`, the non-open operations (`unlink`/`rename`/
+  `mkdir`/`truncate`), and kernels without `ADDFD` (logged once); those fallback
+  paths are still re-lookup racy, and denials never are. **Limits:** the real
   namespace tests use the no-rootfs sandbox (a mediated `pivot_root` rootfs app
   has not been booted); the arm64 syscall table is compiled out on this host;
   `openat2`/`renameat2` argument handling is classifier-tested only; the
@@ -572,7 +579,7 @@ device safely.
   is trusted (and not revoked); the previous slot is never touched until the new
   image is fully staged and fsynced, and the active slot is flipped with an
   atomic rename. `recover_pending` repairs an interrupted apply, and `rollback`
-  restores the prior slot and is itself reversible. 7 tests cover valid apply,
+  restores the prior slot and is itself reversible. Tests cover valid apply,
   tamper, untrusted publisher, replay guard, crash recovery, and rollback.
   `services/nilupd/src/fetch.rs` additionally implements retrieval inside
   `nilupd` (`nilupd fetch`): HTTPS with TLS validation, bounded downloads,
@@ -598,11 +605,21 @@ device safely.
   asserts recovery yields exactly the old or the new complete system, that
   journal/staging are cleared, and that a later apply and rollback still work.
   `nilupd apply`/`verify` auto-detect the layout; `apply-payload`/`verify-payload`
-  are explicit. **Not done:** remote multi-file fetch (`nilupd fetch` still
-  handles single images), a publisher-side payload packaging CLI, preservation of
-  ownership/xattrs/capabilities/ACLs/SELinux labels, directory modes, and a real
-  power cut on hardware (the host page cache is not actually lost); the tree
-  digest also excludes `mode`. Those limits are stated in ADR-0021.
+  are explicit. **Payload format v2** (ADR-0024) puts `mode`/`uid`/`gid` into the
+  tree digest, applies ownership (root apply) and records the format version in
+  slot metadata; v1 payloads still verify with their old digest. **v3**
+  (ADR-0025) adds declared directories, directory modes/owners, and xattrs
+  (`user.*`, `security.capability`, `system.posix_acl_*`) to the digest and the
+  apply, with child-before-parent directory application and a hard failure when
+  an xattr is refused. SELinux labels (`security.selinux`) remain out of scope
+  until a policy exists. **A real
+  power-cut matrix now runs in QEMU** (`build/qemu-powercut-test.py`): a guest
+  applies the payload with the test-only `powercut` feature, halts at each of
+  the ten durable boundaries, and the host SIGKILLs QEMU with `cache=none` so
+  unsynced writes are actually lost; the next boot must show a complete active
+  slot (old or new, never a mix). All ten boundaries pass. **Not done:**
+  preservation of xattrs, capabilities, ACLs, SELinux labels and directory
+  modes; a power cut on physical hardware.
 
 ### F3. Endurance and soak testing
 

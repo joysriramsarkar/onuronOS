@@ -572,7 +572,11 @@ fn main() {
             println!("[camerad] Listening for IPC at {}", sock_path.display());
             let mgr = Arc::clone(&manager);
             thread::spawn(move || {
+                let policy = nilsd::auth::load_default_policy();
                 for stream in listener.incoming().flatten() {
+                    if !nilsd::auth::authorize_stream(&policy, "camerad", &stream) {
+                        continue;
+                    }
                     let mut stream = stream;
                     let mgr = Arc::clone(&mgr);
                     thread::spawn(move || {

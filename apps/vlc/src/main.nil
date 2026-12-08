@@ -1,6 +1,6 @@
 // File: apps/vlc/src/main.nil
-// VLC Media Player (org.videolan.vlc) for NilOS — Official Full Open Source Media Engine
-// Cross-platform libvlc / medialibrary architecture for NilOS, Linux & Mobile
+// VLC Media Player (org.videolan.vlc) for Onuron OS — Official Full Open Source Media Engine
+// Cross-platform libvlc / medialibrary architecture for Onuron OS, Linux & Mobile
 
 import { App, Column, Row, Text, Input, Button, Icon, Progress, Slider, Stack, LazyList, Grid } from "nil/ui"
 import { MediaPlayer, MediaSession, Codec, HardwareAcceleration } from "nil/media"

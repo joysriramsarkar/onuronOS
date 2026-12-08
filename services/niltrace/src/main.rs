@@ -1,7 +1,12 @@
 // services/niltrace/src/main.rs — Kernel ftrace to Chrome JSON Profiler (niltrace)
 // Interacts with Linux ftrace (/sys/kernel/tracing) and userspace trace_marker,
 // converts kernel scheduling, irq, and UI markers into Chrome/Perfetto Trace Event JSON format.
+// IPC: nilprotocol frames on /run/nilos/trace.sock (message range 0x1200).
 
+use nilprotocol::{Frame, MessageType};
+
+const MSG_PING: u16 = 0x0001;
+const MSG_STATUS_REQUEST: u16 = 0x0005;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -12,6 +17,41 @@ use std::time::Duration;
 
 pub const TRACE_SOCK_PATH: &str = "/run/nilos/trace.sock";
 pub const TRACE_OUTPUT_DIR: &str = "/data/perf";
+
+pub const TRACE_START: u16 = 0x1201;
+pub const TRACE_STOP: u16 = 0x1202;
+pub const TRACE_STATUS: u16 = 0x1203;
+pub const TRACE_MARK: u16 = 0x1204;
+pub const TRACE_STOP_RESULT: u16 = 0x1205;
+pub const TRACE_MARK_RESULT: u16 = 0x1206;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TraceStartRequest {
+    #[serde(default)]
+    pub categories: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TraceStopRequest {
+    #[serde(default)]
+    pub out_dir: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TraceStopResult {
+    pub path: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TraceMarkRequest {
+    pub tag: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TraceMarkResult {
+    pub written: bool,
+}
+
 pub const SYSFS_TRACING_PRIMARY: &str = "/sys/kernel/tracing";
 pub const SYSFS_TRACING_DEBUG: &str = "/sys/kernel/debug/tracing";
 
@@ -395,17 +435,92 @@ impl NilTraceService {
             last_trace_file: st.last_exported_file.clone(),
         }
     }
+
+    /// Answer one framed IPC request. Pure enough to unit-test without a socket.
+    pub fn handle_frame(&self, frame: &Frame) -> Frame {
+        match frame.message_type {
+            MSG_PING => {
+                Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec())
+            }
+            TRACE_START => {
+                let categories = frame
+                    .parse_json::<TraceStartRequest>()
+                    .map(|req| req.categories)
+                    .unwrap_or_default();
+                match self.start_tracing(&categories) {
+                    Ok(()) => nilsd::ipc::json_frame(
+                        TRACE_STATUS,
+                        frame.request_id,
+                        &self.get_status(),
+                    ),
+                    Err(e) => nilsd::ipc::error_frame(frame.request_id, e),
+                }
+            }
+            TRACE_STOP => {
+                let out_dir = frame
+                    .parse_json::<TraceStopRequest>()
+                    .ok()
+                    .and_then(|req| req.out_dir)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(TRACE_OUTPUT_DIR));
+                match self.stop_and_export(&out_dir) {
+                    Ok(path) => nilsd::ipc::json_frame(
+                        TRACE_STOP_RESULT,
+                        frame.request_id,
+                        &TraceStopResult {
+                            path: path.to_string_lossy().to_string(),
+                        },
+                    ),
+                    Err(e) => nilsd::ipc::error_frame(frame.request_id, e),
+                }
+            }
+            TRACE_STATUS | MSG_STATUS_REQUEST => {
+                nilsd::ipc::json_frame(TRACE_STATUS, frame.request_id, &self.get_status())
+            }
+            TRACE_MARK => match frame.parse_json::<TraceMarkRequest>() {
+                Ok(req) => {
+                    let written = {
+                        let st = self.state.lock().unwrap();
+                        st.ftrace_path
+                            .as_ref()
+                            .map(|path| write_trace_marker(path, &req.tag).is_ok())
+                            .unwrap_or(false)
+                    };
+                    nilsd::ipc::json_frame(
+                        TRACE_MARK_RESULT,
+                        frame.request_id,
+                        &TraceMarkResult { written },
+                    )
+                }
+                Err(e) => {
+                    nilsd::ipc::error_frame(frame.request_id, format!("invalid mark payload: {e}"))
+                }
+            },
+            other => nilsd::ipc::error_frame(
+                frame.request_id,
+                format!("unknown niltrace message type {other:#06x}"),
+            ),
+        }
+    }
 }
 
 fn main() {
     println!("[niltrace] ftrace to Chrome JSON Profiler daemon starting...");
-    let service = NilTraceService::new();
+    let service = Arc::new(NilTraceService::new());
 
     let status = service.get_status();
     println!(
         "[niltrace] Status: active={}, ftrace_path={}",
         status.active, status.tracing_path
     );
+
+    #[cfg(unix)]
+    {
+        let svc = Arc::clone(&service);
+        std::thread::spawn(move || {
+            nilsd::ipc::serve("niltrace", TRACE_SOCK_PATH, move |frame| svc.handle_frame(frame))
+        });
+    }
 
     // Keep service active in daemon loop
     loop {
@@ -471,5 +586,26 @@ mod tests {
         assert_eq!(doc.trace_events[1].name, "RenderScene");
         assert_eq!(doc.trace_events[1].ph, "B");
         assert_eq!(doc.trace_events[2].ph, "E");
+    }
+}
+
+#[cfg(test)]
+mod ipc_tests {
+    use super::*;
+
+    #[test]
+    fn status_and_mark_are_answered_without_ftrace() {
+        let svc = NilTraceService::new();
+        let status: TraceStatusResponse = svc
+            .handle_frame(&Frame::new(TRACE_STATUS, 1, Vec::new()))
+            .parse_json()
+            .unwrap();
+        assert!(!status.active);
+
+        let req = TraceMarkRequest { tag: "ui-frame".to_string() };
+        let resp = svc.handle_frame(&Frame::with_json(TRACE_MARK, 2, &req).unwrap());
+        assert_eq!(resp.message_type, TRACE_MARK_RESULT);
+        let result: TraceMarkResult = resp.parse_json().unwrap();
+        assert!(!result.written, "no ftrace path in a unit test");
     }
 }

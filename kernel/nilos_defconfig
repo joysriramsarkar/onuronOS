@@ -1,4 +1,4 @@
-# kernel/nilos_defconfig — NilOS LTS Kernel Base Fragment
+# kernel/nilos_defconfig — Onuron OS LTS Kernel Base Fragment
 CONFIG_NAMESPACES=y
 CONFIG_UTS_NS=y
 CONFIG_IPC_NS=y

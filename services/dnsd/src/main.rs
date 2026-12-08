@@ -1,7 +1,12 @@
 // services/dnsd/src/main.rs — DNS-over-TLS Secure Resolver & Local Cache Daemon (dnsd)
 // Provides encrypted DNS queries (RFC 7858 DoT / RFC 1035 wire format),
 // local hosts table resolution, and in-memory TTL caching for OnuronOS networking.
+// IPC: nilprotocol frames on /run/nilos/dns.sock (message range 0x0E00).
 
+use nilprotocol::{Frame, MessageType};
+
+const MSG_PING: u16 = 0x0001;
+const MSG_STATUS_REQUEST: u16 = 0x0005;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -12,6 +17,38 @@ use std::time::Duration;
 pub const DNS_SOCK_PATH: &str = "/run/nilos/dns.sock";
 pub const HOSTS_PATH: &str = "/etc/hosts";
 pub const DEFAULT_UPSTREAM_DOT: &str = "1.1.1.1:853";
+
+pub const DNS_RESOLVE: u16 = 0x0E01;
+pub const DNS_INSERT_CACHE: u16 = 0x0E02;
+pub const DNS_STATS: u16 = 0x0E03;
+pub const DNS_RESOLVE_RESULT: u16 = 0x0E04;
+pub const DNS_INSERT_RESULT: u16 = 0x0E05;
+pub const DNS_STATS_RESULT: u16 = 0x0E06;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct DnsResolveRequest {
+    pub domain: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct DnsResolveResult {
+    pub found: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct DnsInsertRequest {
+    pub domain: String,
+    pub ip: String,
+    #[serde(default = "default_ttl")]
+    pub ttl_secs: u32,
+}
+
+fn default_ttl() -> u32 {
+    300
+}
+
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 pub struct DnsCacheEntry {
@@ -281,17 +318,85 @@ impl DnsService {
             hosts_overrides_count: st.hosts.len(),
         }
     }
+
+    /// Answer one framed IPC request. Pure enough to unit-test without a socket.
+    pub fn handle_frame(&self, frame: &Frame) -> Frame {
+        match frame.message_type {
+            MSG_PING => {
+                Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec())
+            }
+            DNS_RESOLVE => match frame.parse_json::<DnsResolveRequest>() {
+                Ok(req) => {
+                    let ip = self.resolve(&req.domain, now_secs());
+                    nilsd::ipc::json_frame(
+                        DNS_RESOLVE_RESULT,
+                        frame.request_id,
+                        &DnsResolveResult {
+                            found: ip.is_some(),
+                            ip: ip.map(|addr| addr.to_string()),
+                        },
+                    )
+                }
+                Err(e) => {
+                    nilsd::ipc::error_frame(frame.request_id, format!("invalid resolve payload: {e}"))
+                }
+            },
+            DNS_INSERT_CACHE => match frame.parse_json::<DnsInsertRequest>() {
+                Ok(req) => match req.ip.parse::<Ipv4Addr>() {
+                    Ok(ip) => {
+                        self.insert_cache(&req.domain, ip, req.ttl_secs, now_secs());
+                        nilsd::ipc::json_frame(
+                            DNS_INSERT_RESULT,
+                            frame.request_id,
+                            &serde_json::json!({ "inserted": true }),
+                        )
+                    }
+                    Err(e) => nilsd::ipc::error_frame(
+                        frame.request_id,
+                        format!("invalid IPv4 address: {e}"),
+                    ),
+                },
+                Err(e) => {
+                    nilsd::ipc::error_frame(frame.request_id, format!("invalid insert payload: {e}"))
+                }
+            },
+            DNS_STATS | MSG_STATUS_REQUEST => nilsd::ipc::json_frame(
+                DNS_STATS_RESULT,
+                frame.request_id,
+                &self.get_stats(),
+            ),
+            other => nilsd::ipc::error_frame(
+                frame.request_id,
+                format!("unknown dnsd message type {other:#06x}"),
+            ),
+        }
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 fn main() {
     println!("[dnsd] DNS-over-TLS Secure Resolver & Local Cache Daemon starting...");
-    let service = DnsService::new();
+    let service = Arc::new(DnsService::new());
 
     let stats = service.get_stats();
     println!(
         "[dnsd] Loaded {} hosts entries. Upstream: {}",
         stats.hosts_overrides_count, DEFAULT_UPSTREAM_DOT
     );
+
+    #[cfg(unix)]
+    {
+        let svc = Arc::clone(&service);
+        std::thread::spawn(move || {
+            nilsd::ipc::serve("dnsd", DNS_SOCK_PATH, move |frame| svc.handle_frame(frame))
+        });
+    }
 
     loop {
         std::thread::sleep(Duration::from_secs(60));
@@ -386,5 +491,36 @@ mod tests {
 
         // After expiry
         assert_eq!(svc.resolve("api.onuron.org", 1070), None);
+    }
+}
+
+#[cfg(test)]
+mod ipc_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_hosts_and_cache_insert_over_frames() {
+        let svc = DnsService::new();
+        let req = DnsResolveRequest { domain: "localhost".to_string() };
+        let resp = svc.handle_frame(&Frame::with_json(DNS_RESOLVE, 1, &req).unwrap());
+        assert_eq!(resp.message_type, DNS_RESOLVE_RESULT);
+        let result: DnsResolveResult = resp.parse_json().unwrap();
+        assert!(result.found);
+        assert_eq!(result.ip.as_deref(), Some("127.0.0.1"));
+
+        let insert = DnsInsertRequest {
+            domain: "example.test".to_string(),
+            ip: "10.0.0.7".to_string(),
+            ttl_secs: 60,
+        };
+        let resp = svc.handle_frame(&Frame::with_json(DNS_INSERT_CACHE, 2, &insert).unwrap());
+        assert_eq!(resp.message_type, DNS_INSERT_RESULT);
+
+        let req = DnsResolveRequest { domain: "example.test".to_string() };
+        let result: DnsResolveResult = svc
+            .handle_frame(&Frame::with_json(DNS_RESOLVE, 3, &req).unwrap())
+            .parse_json()
+            .unwrap();
+        assert_eq!(result.ip.as_deref(), Some("10.0.0.7"));
     }
 }

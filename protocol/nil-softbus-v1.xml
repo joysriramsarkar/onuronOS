@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="nil_softbus_v1">
   <interface name="nil_softbus_manager" version="1">
-    <description summary="NilOS Distributed SoftBus Manager Interface">
+    <description summary="Onuron OS Distributed SoftBus Manager Interface">
       Enables discovery, cross-device drag-and-drop, state handoff, and remote resource streaming.
     </description>
 

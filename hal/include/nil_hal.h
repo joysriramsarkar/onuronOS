@@ -1,4 +1,4 @@
-/* hal/include/nil_hal.h — Stable C-ABI for NilOS Hardware Abstraction */
+/* hal/include/nil_hal.h — Stable C-ABI for Onuron OS Hardware Abstraction */
 #ifndef NIL_HAL_H
 #define NIL_HAL_H
 

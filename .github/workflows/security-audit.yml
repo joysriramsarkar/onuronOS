@@ -1,4 +1,4 @@
-name: NilOS Security Audit
+name: Onuron OS Security Audit
 
 on:
   push:

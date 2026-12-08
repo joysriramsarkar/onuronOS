@@ -1,13 +1,61 @@
 // services/nilsr/src/main.rs — Accessibility Screen Reader (nilsr)
 // Listens for accessibility focus and tree changes from NilUI and applications,
 // translates visual elements, roles, and icons into spoken descriptions (Bangla & English).
+// IPC: nilprotocol frames on /run/nilos/sr.sock (see the SR_* message types).
 
+use nilprotocol::{Frame, MessageType};
+
+const MSG_PING: u16 = 0x0001;
+const MSG_STATUS_REQUEST: u16 = 0x0005;
 use serde::{Deserialize, Serialize};
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const SR_SOCK_PATH: &str = "/run/nilos/sr.sock";
+
+// Message types (protocol 0x1000 range; MessageType::Custom on the client side).
+pub const SR_ANNOUNCE: u16 = 0x1001;
+pub const SR_NEXT: u16 = 0x1002;
+pub const SR_FOCUS: u16 = 0x1003;
+pub const SR_EXPAND_ICONS: u16 = 0x1004;
+pub const SR_STATUS: u16 = 0x1005;
+pub const SR_ANNOUNCEMENT: u16 = 0x1006;
+pub const SR_STATUS_INFO: u16 = 0x1007;
+pub const SR_EXPANDED_TEXT: u16 = 0x1008;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SrAnnounceRequest {
+    pub text: String,
+    #[serde(default)]
+    pub priority: Option<AnnouncementPriority>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SrFocusRequest {
+    pub node: AccessibilityNode,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SrExpandRequest {
+    pub text: String,
+    #[serde(default)]
+    pub lang: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SrExpandedText {
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SrStatusInfo {
+    pub enabled: bool,
+    pub queued: usize,
+    pub history_len: usize,
+    pub lang: String,
+}
+
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct AccessibilityNode {
@@ -245,11 +293,80 @@ impl ScreenReaderService {
         }
         item
     }
+
+    /// Answer one framed IPC request. Pure enough to unit-test without a socket.
+    pub fn handle_frame(&self, frame: &Frame) -> Frame {
+        match frame.message_type {
+            MSG_PING => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
+            SR_ANNOUNCE => match frame.parse_json::<SrAnnounceRequest>() {
+                Ok(req) => {
+                    let priority = req.priority.unwrap_or(AnnouncementPriority::Polite);
+                    self.post_announcement(&req.text, priority);
+                    nilsd::ipc::json_frame(SR_STATUS_INFO, frame.request_id, &self.status_info())
+                }
+                Err(e) => nilsd::ipc::error_frame(
+                    frame.request_id,
+                    format!("invalid announce payload: {e}"),
+                ),
+            },
+            SR_FOCUS => match frame.parse_json::<SrFocusRequest>() {
+                Ok(req) => {
+                    self.on_focus_node(&req.node);
+                    nilsd::ipc::json_frame(SR_STATUS_INFO, frame.request_id, &self.status_info())
+                }
+                Err(e) => nilsd::ipc::error_frame(
+                    frame.request_id,
+                    format!("invalid focus payload: {e}"),
+                ),
+            },
+            SR_NEXT => nilsd::ipc::json_frame(
+                SR_ANNOUNCEMENT,
+                frame.request_id,
+                &self.pop_next_announcement(),
+            ),
+            SR_EXPAND_ICONS => match frame.parse_json::<SrExpandRequest>() {
+                Ok(req) => {
+                    let lang = req.lang.unwrap_or_else(|| self.current_lang());
+                    let text = expand_icons_to_words(&req.text, &lang);
+                    nilsd::ipc::json_frame(
+                        SR_EXPANDED_TEXT,
+                        frame.request_id,
+                        &SrExpandedText { text },
+                    )
+                }
+                Err(e) => nilsd::ipc::error_frame(
+                    frame.request_id,
+                    format!("invalid expand payload: {e}"),
+                ),
+            },
+            SR_STATUS | MSG_STATUS_REQUEST => {
+                nilsd::ipc::json_frame(SR_STATUS_INFO, frame.request_id, &self.status_info())
+            }
+            other => nilsd::ipc::error_frame(
+                frame.request_id,
+                format!("unknown nilsr message type {other:#06x}"),
+            ),
+        }
+    }
+
+    pub fn status_info(&self) -> SrStatusInfo {
+        let st = self.state.lock().unwrap();
+        SrStatusInfo {
+            enabled: st.enabled,
+            queued: st.queue.len(),
+            history_len: st.history.len(),
+            lang: st.current_lang.clone(),
+        }
+    }
+
+    fn current_lang(&self) -> String {
+        self.state.lock().unwrap().current_lang.clone()
+    }
 }
 
 fn main() {
     println!("[nilsr] Accessibility Screen Reader service starting...");
-    let sr = ScreenReaderService::new();
+    let sr = Arc::new(ScreenReaderService::new());
 
     // Initial greeting announcement
     let initial_node = AccessibilityNode {
@@ -264,8 +381,12 @@ fn main() {
 
     sr.on_focus_node(&initial_node);
 
-    if let Some(ann) = sr.pop_next_announcement() {
-        println!("[nilsr] Spoken Output: \"{}\"", ann.text);
+    #[cfg(unix)]
+    {
+        let svc = Arc::clone(&sr);
+        std::thread::spawn(move || {
+            nilsd::ipc::serve("nilsr", SR_SOCK_PATH, move |frame| svc.handle_frame(frame))
+        });
     }
 
     loop {
@@ -328,5 +449,35 @@ mod tests {
 
         // Queue was cleared by Interrupt, so next should be None
         assert!(sr.pop_next_announcement().is_none());
+    }
+}
+
+#[cfg(test)]
+mod ipc_tests {
+    use super::*;
+
+    #[test]
+    fn announce_then_next_round_trips_over_frames() {
+        let svc = ScreenReaderService::new();
+        let req = SrAnnounceRequest {
+            text: "নমস্কার".to_string(),
+            priority: Some(AnnouncementPriority::Interrupt),
+        };
+        let frame = Frame::with_json(SR_ANNOUNCE, 7, &req).unwrap();
+        let resp = svc.handle_frame(&frame);
+        assert_eq!(resp.message_type, SR_STATUS_INFO);
+        assert_eq!(resp.request_id, 7);
+
+        let next = svc.handle_frame(&Frame::new(SR_NEXT, 8, Vec::new()));
+        let item: Option<AnnouncementItem> = next.parse_json().unwrap();
+        assert_eq!(item.expect("queued announcement").text, "নমস্কার");
+    }
+
+    #[test]
+    fn malformed_payload_is_an_error_frame_not_a_panic() {
+        let svc = ScreenReaderService::new();
+        let resp = svc.handle_frame(&Frame::new(SR_ANNOUNCE, 9, b"{not json".to_vec()));
+        assert_eq!(resp.message_type, u16::from(MessageType::ErrorResponse));
+        assert_eq!(resp.request_id, 9);
     }
 }

@@ -100,3 +100,84 @@ socket_activation = "/run/nilos/tts.sock"
 name = "nilandroidd"
 exec = "/usr/bin/nilandroidd"
 socket_activation = "/run/nilos/android.sock"
+
+# Shipped daemons that previously had no start path. Each main() is a real
+# supervisor loop; a binary that is shipped but never started is dead weight,
+# and a daemon listed here but missing from SHIPPED_BINS is a silent boot
+# failure (build/test_mkinitramfs.py enforces the second direction).
+[[services]]
+name = "authd"
+exec = "/usr/bin/authd"
+restart = "always"
+
+[[services]]
+name = "alarmd"
+exec = "/usr/bin/alarmd"
+restart = "always"
+
+[[services]]
+name = "clipd"
+exec = "/usr/bin/clipd"
+restart = "always"
+
+[[services]]
+name = "crashd"
+exec = "/usr/bin/crashd"
+restart = "always"
+
+[[services]]
+name = "logd"
+exec = "/usr/bin/logd"
+restart = "always"
+
+[[services]]
+name = "userd"
+exec = "/usr/bin/userd"
+restart = "always"
+
+[[services]]
+name = "vpnd"
+exec = "/usr/bin/vpnd"
+restart = "always"
+
+[[services]]
+name = "ntpd"
+exec = "/usr/bin/ntpd"
+restart = "always"
+
+[[services]]
+name = "nilperf"
+exec = "/usr/bin/nilperf"
+restart = "always"
+
+# Formerly unshipped prototype daemons; each now serves a nilprotocol IPC socket
+# (see docs/packaging.md) and is authorized through etc/nilos/ipc-policy.toml.
+[[services]]
+name = "backupd"
+exec = "/usr/bin/backupd"
+restart = "always"
+
+[[services]]
+name = "dnsd"
+exec = "/usr/bin/dnsd"
+restart = "always"
+
+[[services]]
+name = "mediad"
+exec = "/usr/bin/mediad"
+restart = "always"
+
+[[services]]
+name = "nilsr"
+exec = "/usr/bin/nilsr"
+restart = "always"
+
+[[services]]
+name = "nilstore"
+exec = "/usr/bin/nilstore"
+restart = "always"
+
+[[services]]
+name = "niltrace"
+exec = "/usr/bin/niltrace"
+restart = "always"

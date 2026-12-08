@@ -20,7 +20,7 @@ Phase 2: "Usable Prototype & Shell Architecture"
 
 Phase 3: "Real Hardware & Core Subsystems" (CURRENT FOCUS)
 ├── Goal: DRM/KMS framebuffer, evdev input daemon, power & battery daemon, network abstraction,
-│         Ed25519 signed nilpkg, ARM64 QEMU & PinePhone target
+│         Ed25519 signed nilpkg, ARM64 QEMU & OnePlus 6T target (candidate) │
 └── Status: 🟡 ACTIVE ENGINEERING
 
 Phase 4: "Native Application Platform"
@@ -60,7 +60,7 @@ Phase 6: "Production Hardening"
 - **Power Management (`powerd`)**: Reading `/sys/class/power_supply/`, tracking battery capacity/temperature, handling wakelocks, and screen timeout.
 - **Network Management (`netd`)**: Monitoring `/sys/class/net/` interfaces, carrier states, IP assignment, and DNS servers.
 - **Cryptographic Package Security (`nilpkg`)**: Ed25519 digital signature signing and SHA-256 integrity verification for `.nilax` packages.
-- **ARM64 Reference Port**: QEMU aarch64 (`-M virt`) and PinePhone (Allwinner A64) single-target focus.
+- **ARM64 Reference Port**: QEMU aarch64 (`-M virt`) and the OnePlus 6T (`fajita`, SDM845) as the single physical candidate (ADR-0007).
 
 ### Phase 4: "Native Application Platform"
 - **NilLang Native Apps**: First-class execution of compiled `.nil` applications.
@@ -97,5 +97,5 @@ Phase 6: "Production Hardening"
 
 ## 4. Governance & Open-Source Principles
 
-- **Copyleft Guarantee**: Onuron OS is licensed under **GNU GPLv3**. All derivatives and vendor modifications must remain open source.
+- **Copyleft Guarantee**: Onuron OS is licensed under the **GNU Affero General Public License v3.0 (AGPLv3)**. All derivatives and vendor modifications must remain open source, including when the software is offered to users over a network.
 - **Community First**: Decisions are conducted via public RFCs (Request For Comments) with open technical discussion.

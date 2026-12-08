@@ -2,7 +2,7 @@
 
 > **Architectural Classification (Track B)**: Per [ADR-0001](adr/0001-native-os-vs-android-host.md) and [ADR-0007](adr/0007-first-native-reference-phone.md), the Samsung Galaxy S25 is **strictly Track B (Hosted Android Runtime via APK/NDK)**. It is **not** a bare-metal flash target (Track C reference target is OnePlus 6/6T `fajita` running mainline Linux LTS). Locked bootloaders, Samsung Knox, and proprietary firmware prevent native Linux LTS booting on retail S25 devices.
 >
-> **Strategic Principle**: Operating System independence is achieved through unified abstractions. We do not need a PinePhone to build real hardware integrations. The Samsung Galaxy S25 (Snapdragon 8 Elite) serves as our production-grade **Hardware Laboratory and Mobile Runtime**, while QEMU maintains pure bare-metal OS integrity.
+> **Strategic Principle**: Operating System independence is achieved through unified abstractions. We do not need a validated physical phone to build real hardware integrations. The Samsung Galaxy S25 (Snapdragon 8 Elite) serves as our production-grade **Hardware Laboratory and Mobile Runtime**, while QEMU maintains pure bare-metal OS integrity.
 
 ---
 
@@ -35,7 +35,7 @@
 | Dimension | Mode 1: QEMU | Mode 2: Android Hosted (S25) | Mode 3: Native ARM64 |
 | :--- | :--- | :--- | :--- |
 | **Host Environment** | Virtual Machine / VirtIO | Samsung Android 15/16 | Bare Metal Hardware |
-| **Target Hardware** | Emulated QEMU aarch64 / x86_64 | Snapdragon 8 Elite (SM8750) | Custom ARM64 Phone (PinePhone / Open SoC) |
+| **Target Hardware** | Emulated QEMU aarch64 / x86_64 | Snapdragon 8 Elite (SM8750) | OnePlus 6T (`fajita`, SDM845) candidate |
 | **Display Path** | Minifb / Virtual Framebuffer | 120 Hz Dynamic AMOLED 2X Surface | Direct DRM/KMS |
 | **Input Pipeline** | Emulated Evdev / Mouse | MotionEvent Bridge → `inputd` gestures | Kernel Evdev Multi-Touch B |
 | **Connectivity** | VirtIO Network (`eth0`) | ConnectivityManager (Wi-Fi 7, 5G) | Linux `wpa_supplicant` / `ModemManager` |
@@ -141,7 +141,7 @@ android-host/
 
 ## 5. Summary: Architectural Superiority
 
-By separating the **Host Bridge** from the **Userspace Runtime**, we turn our lack of a PinePhone into an architectural asset:
+By separating the **Host Bridge** from the **Userspace Runtime**, we turn our lack of a validated reference phone into an architectural asset:
 1. **Developer Experience**: We can develop and test complex apps on a real Snapdragon 8 Elite with 120Hz display, high-resolution cameras, GPS, and 5G.
 2. **Identical Code**: The exact same `Hello.nil`, `Phone.nil`, `Settings.nil`, and `Camera.nil` apps run on desktop QEMU and the S25 without a single conditional compile tag.
 3. **Future Proofing**: When open-hardware native ARM64 phones become available, we simply add a native driver to `nilhal` without modifying any upper-layer components.

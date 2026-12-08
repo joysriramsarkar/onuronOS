@@ -1,4 +1,4 @@
-// apps/hello/src/main.rs — First Native NilOS App (Stateful Counter with Handoff)
+// apps/hello/src/main.rs — First Native Onuron OS App (Stateful Counter with Handoff)
 // Using the official OnuronOS Design System (dark/light themes)
 use nilui::design::{DesignSystem, Palette};
 use nilui::{App, Element, Ev};
@@ -13,7 +13,7 @@ pub struct State {
 pub fn update(state: &mut State, ev: Ev) {
     if let Ev::Click(1) = ev {
         state.count += 1;
-        state.message = format!("NilOS Button Tapped {} times!", state.count);
+        state.message = format!("Onuron OS Button Tapped {} times!", state.count);
     }
 }
 

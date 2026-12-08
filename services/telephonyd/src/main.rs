@@ -710,9 +710,13 @@ fn run_unix_socket_server(manager: Arc<Mutex<TelephonyManager>>, sock_path: Path
         sock_path.display()
     );
 
+    let policy = nilsd::auth::load_default_policy();
     for stream in listener.incoming() {
         match stream {
             Ok(mut sock) => {
+                if !nilsd::auth::authorize_stream(&policy, "telephonyd", &sock) {
+                    continue;
+                }
                 let mgr = Arc::clone(&manager);
                 thread::spawn(move || {
                     while let Ok(frame) = nilprotocol::read_frame(&mut sock) {

@@ -1,4 +1,4 @@
-// runtime/nilbus-client/src/lib.rs — Client library for NilOS SoftBus (Super Device)
+// runtime/nilbus-client/src/lib.rs — Client library for Onuron OS SoftBus (Super Device)
 //
 // Communicates with the nilbus daemon via /run/nilos/bus.sock (using both
 // nilprotocol framed IPC and plain-text fallback) and maintains the local

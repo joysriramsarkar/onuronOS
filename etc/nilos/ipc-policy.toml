@@ -34,3 +34,58 @@ allowed_uids = [0, 1000]
 
 [services.android-agent]
 allowed_uids = [0]
+
+# Daemons that serve the UI and app layer. uid 0 covers supervised system
+# callers; uid 1000 is the Onuron UI/shell user. Add a service here before it
+# opens a socket: runtime/nilsd denies unknown services.
+[services.clipd]
+allowed_uids = [0, 1000]
+
+[services.authd]
+allowed_uids = [0, 1000]
+
+[services.backupd]
+allowed_uids = [0, 1000]
+
+[services.dnsd]
+allowed_uids = [0, 1000]
+
+[services.mediad]
+allowed_uids = [0, 1000]
+
+[services.nilsr]
+allowed_uids = [0, 1000]
+
+[services.nilstore]
+allowed_uids = [0, 1000]
+
+[services.niltrace]
+allowed_uids = [0, 1000]
+
+[services.audiod]
+allowed_uids = [0, 1000]
+
+[services.btd]
+allowed_uids = [0, 1000]
+
+[services.camerad]
+allowed_uids = [0, 1000]
+
+[services.inputd]
+allowed_uids = [0, 1000]
+
+[services.netd]
+allowed_uids = [0, 1000]
+
+[services.powerd]
+allowed_uids = [0, 1000]
+
+[services.telephonyd]
+allowed_uids = [0, 1000]
+
+[services.nilperf]
+allowed_uids = [0, 1000]
+
+[services.nilupd]
+# Update apply/rollback is privileged: root only.
+allowed_uids = [0]

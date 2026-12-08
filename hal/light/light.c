@@ -41,8 +41,8 @@ nil_light_device_t NIL_HAL_MODULE_INFO = {
     .common = {
         .api_version = NIL_HAL_API_VERSION,
         .type = NIL_HAL_LIGHT,
-        .name = "NilOS Generic Light HAL",
-        .author = "NilOS Core Team",
+        .name = "Onuron OS Generic Light HAL",
+        .author = "Onuron OS Core Team",
         .init = light_init,
         .deinit = light_deinit,
     },

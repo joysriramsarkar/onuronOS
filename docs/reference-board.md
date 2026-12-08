@@ -48,9 +48,9 @@ used by the checked-in scripts.
 | Artifact / step | Script | What it actually does |
 |---|---|---|
 | Workspace build | `build/build.py` (default arg `aarch64-generic`) | Runs `cargo build --release --workspace`, creates a rootfs skeleton under `out/<target>/`, writes a 1 MiB `system_a.img` and a text `vbmeta_a.img`. It does **not** cross-compile to aarch64 and does not boot anything. |
-| Full image build | `build/build.sh` (default `x86_64-generic`) | Builds the workspace and installs binaries into `out/<device>/usr/bin`; calls `build/mkimage-x86.sh` (GPT A/B + userdata disk `nilos-disk.raw`); signs `vbmeta_a.img` via `build/mkvbmeta.sh`. |
-| Kernel | `build/mkinitramfs.py` | Downloads **Alpine v3.19 x86_64 `vmlinuz-lts`** from `dl-cdn.alpinelinux.org` into `out/x86_64-generic/vmlinuz-lts`. x86_64 only. |
-| Initramfs | `build/mkinitramfs.py` | Packages `out/x86_64-generic/rootfs` into `out/x86_64-generic/nilos-initramfs.cpio.gz` (SVR4 cpio, gzip). Requires a built `nilinit`. The binary list already includes `powerd` and `thermald`.
+| Full image build (legacy) | `build/build.sh` (default `x86_64-generic`) | Manual experiment only; **not** used by CI. Builds the workspace and installs binaries into `out/<device>/usr/bin`, calls `build/mkimage-x86.sh` (GPT A/B + userdata disk `nilos-disk.raw`), and signs `vbmeta_a.img` via `build/mkvbmeta.sh`. The canonical, tested image is the initramfs below. |
+| Kernel | `build/mkinitramfs.py` | Downloads the pinned Alpine kernel (`vmlinuz-virt`) into `out/<target>/` and verifies its SHA-256 from `targets/*/target.toml`. Both `qemu-x86_64` and `qemu-aarch64` targets are pinned; a mismatch is refused. |
+| Initramfs | `build/mkinitramfs.py` | Rebuilds `out/<target>/rootfs` from a clean tree (stale binaries are removed) and packages it into `nilos-initramfs.cpio.gz` (SVR4 cpio, gzip). `SHIPPED_BINS` is the single source of truth; `build/test_mkinitramfs.py` fails if a supervised service binary is missing. |
 | Data disk | `build/mkdisk.py` | Creates a 256 MB sparse ext2 image `out/x86_64-generic/nilos.img` (mounted at `/dev/vda` → `/data` on first boot).
 
 ### 2.2 QEMU invocations present in the repo
@@ -89,7 +89,11 @@ and finally `python3 build/qemu-smoke.py`.
 It targets **x86_64 musl** and executes automated headless QEMU boot verification.
 
 > Status: The automated x86_64 QEMU boot smoke test and persistent-data harness are **VALIDATED IN CI**.
-> Physical mobile hardware (PinePhone / A64) remains unexecuted (**NOT RUN**).
+> Physical mobile hardware (OnePlus 6T / SDM845) remains unexecuted (**NOT RUN**).
+>
+> The reference device is the OnePlus 6T (`fajita`) per ADR-0007. PinePhone
+> references in older documents are historical, not a second target. The matrix
+> below is the OnePlus 6T candidate and every physical row is NOT RUN.
 
 ---
 
@@ -100,7 +104,7 @@ Legend:
 - **NOT RUN** — script/support exists in repo but has not been executed on target hardware.
 - **PLANNED** — architectural target, not yet wired.
 
-| Capability | QEMU-ci (x86_64) | Physical (PinePhone candidate) | Notes |
+| Capability | QEMU-ci (x86_64) | Physical (OnePlus 6T candidate) | Notes |
 |---|---|---|---|
 | Boot to `nilinit` completion | VALIDATED (CI/QEMU) | NOT RUN | `build/qemu-smoke.py` asserts `Onuron OS boot completed` and verifies all core services are healthy. Passes green in CI. |
 | Display on/off | NOT RUN | NOT RUN | `-vga std` exists; automated DRM/KMS presentation assertion pending. |
@@ -114,13 +118,12 @@ Legend:
 
 ## 4. What remains before the physical target can be claimed supported
 
-At minimum, before "PinePhone (Allwinner A64) is supported" can be written
-anywhere:
+At minimum, before "OnePlus 6T (SDM845) is supported" can be written anywhere:
 
-1. A bootable aarch64 kernel + device tree (DTB) for the A64 and a bootloader
-   (e.g. U-Boot) path, none of which exist in this repo yet.
-2. A real aarch64 QEMU `-M virt` build + boot path and a CI job that exercises
-   it (the current tooling is x86_64-only).
+1. A bootable aarch64 kernel + device tree (DTB) for SDM845 and a bootloader
+   path, none of which exist in this repo yet.
+2. The aarch64 QEMU `-M virt` build + boot path now runs in CI (`aarch64-qemu`);
+   the physical DTB/bootloader path is still missing.
 3. Display: DRM/KMS bring-up on the actual panel, not a stub
    (`docs/drm-kms-compositor.md` describes intent, not a verified driver).
 4. Input: evdev touch controller enumerated and delivering events to

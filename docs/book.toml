@@ -1,6 +1,6 @@
 [book]
-authors = ["NilOS Core Team"]
+authors = ["OnuronOS contributors"]
 language = "en"
 multilingual = false
 src = "src"
-title = "NilOS Developer & Porting Guide"
+title = "Onuron OS Developer Guide"

@@ -1,4 +1,4 @@
-// softbus/src/main.rs — NilOS Distributed SoftBus Daemon (nilbus)
+// softbus/src/main.rs — Onuron OS Distributed SoftBus Daemon (nilbus)
 //
 // On Linux/Unix: full async daemon with mDNS-SD + QUIC/TLS 1.3.
 // On Windows dev-hosts: stub that prints a message and exits cleanly
@@ -20,7 +20,7 @@ async fn main() {
     use std::sync::{Arc, Mutex};
 
     println!("=========================================================");
-    println!("        NilOS Distributed SoftBus Daemon (nilbus)        ");
+    println!("        Onuron OS Distributed SoftBus Daemon (nilbus)        ");
     println!("=========================================================");
 
     let device_id = get_or_create_device_id();

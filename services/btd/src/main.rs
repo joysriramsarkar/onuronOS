@@ -289,8 +289,12 @@ fn main() {
                 println!("[btd] Listening for IPC at {}", sock_path.display());
                 let mgr = Arc::clone(&manager);
                 thread::spawn(move || {
+                    let policy = nilsd::auth::load_default_policy();
                     for stream in listener.incoming() {
                         if let Ok(mut stream) = stream {
+                            if !nilsd::auth::authorize_stream(&policy, "btd", &stream) {
+                                continue;
+                            }
                             let mgr = Arc::clone(&mgr);
                             thread::spawn(move || {
                                 while let Ok(frame) = nilprotocol::read_frame(&mut stream) {

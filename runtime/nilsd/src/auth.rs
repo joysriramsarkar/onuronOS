@@ -270,4 +270,22 @@ mod tests {
     fn malformed_policy_is_rejected() {
         assert!(IpcPolicy::from_toml("this is not = = toml").is_err());
     }
+
+    #[test]
+    fn embedded_policy_covers_every_socket_service() {
+        // Every daemon that calls authorize_stream must have an entry here; a
+        // missing entry denies all peers (this happened to clipd/authd before).
+        let policy = IpcPolicy::from_toml(DEFAULT_POLICY_TOML).expect("embedded policy");
+        for service in [
+            "keyd", "notifyd", "nilimed", "nilttsd", "nilandroidd", "softbus",
+            "android-agent", "clipd", "authd", "backupd", "dnsd", "mediad",
+            "nilsr", "nilstore", "niltrace", "audiod", "btd", "camerad",
+            "inputd", "netd", "powerd", "telephonyd", "nilperf", "nilupd",
+        ] {
+            assert!(
+                policy.authorize(service, cred(0, 0, 1)).is_ok(),
+                "embedded policy has no entry for socket service '{service}'"
+            );
+        }
+    }
 }

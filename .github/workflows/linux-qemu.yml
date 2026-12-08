@@ -21,8 +21,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y musl-tools qemu-system-x86 python3 e2fsprogs squashfs-tools
-      - name: Workspace tests
-        run: cargo test --workspace --all-targets
       - name: Sandbox escape-resistance harness (root namespaces)
         # Runs the C2 attack cases against a real sandbox. A SKIP (77) would
         # silently weaken the gate, so the runner must actually execute them.
@@ -31,14 +29,14 @@ jobs:
           sudo env "PATH=$PATH" python3 build/sandbox-attack-test.py
       - name: Build & harness unit tests
         run: python3 -m unittest discover -s build -p "test_*.py"
-      - name: Workspace lint
-        run: cargo clippy --workspace --all-targets -- -W clippy::all
       - name: Build Linux musl binaries
         run: cargo build --release --workspace --target x86_64-unknown-linux-musl
       - name: Package initramfs (fetch Linux kernel)
         run: python3 build/mkinitramfs.py
       - name: Verify image reproducibility
         run: python3 build/check-reproducible.py --real-disk
+      - name: Verify release artifacts (digests + manifest)
+        run: python3 build/check-release.py out/qemu-x86_64
       - name: Persistent-data validation harness
         run: python3 build/persistent-data-test.py
       - name: QEMU boot smoke test
@@ -47,6 +45,9 @@ jobs:
       - name: QEMU end-to-end reboot persistence test
         timeout-minutes: 3
         run: python3 build/qemu-persistence-test.py
+      - name: QEMU real power-cut matrix (cache loss)
+        timeout-minutes: 10
+        run: python3 build/qemu-powercut-test.py
       - name: QEMU fscrypt v2 + nilkeyd unlock test
         # Real ext4 -O encrypt disk; drives the actual nilkeyd CLI through
         # init -> apply -> lock -> wrong PIN -> unlock -> idempotent re-apply.

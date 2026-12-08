@@ -9,14 +9,18 @@
 //     files/<relative-path> one file per manifest entry
 //
 // The manifest lists every file with its relative path, byte size, SHA-256 and
-// permission bits. Path traversal, absolute paths, duplicate paths, a path that
-// is both a file and a directory, and symlinked payload files are rejected
-// before anything is staged.
+// permission bits. Format v2 adds ownership (uid/gid); format v3 adds file
+// xattrs, directory entries with mode/owner/xattrs, and covers all of it in the
+// tree digest. v1/v2 manifests keep their old digest and canonical bytes.
+// Path traversal, absolute paths, duplicate paths, a path that is both a file
+// and a directory, a file/directory collision, an undeclared parent directory
+// in v3, and symlinked payload files are rejected before anything is staged.
 //
 // Apply is transactional:
 //
 //   1. verify every manifest/file digest against the signed manifest;
-//   2. stage all files under `slots/<target>/.root.staging`;
+//   2. stage all directories, files and metadata under
+//      `slots/<target>/.root.staging`;
 //   3. fsync every staged file and directory, then verify every staged digest;
 //   4. write + fsync the pending journal;
 //   5. rename the complete tree to `slots/<target>/trees/<id>`;
@@ -29,7 +33,9 @@
 // a completed flip, and falls back to the previous slot if an active payload
 // tree is incomplete. `rollback` re-verifies the target tree before flipping.
 //
-// Limits are recorded in docs/adr/0021-multi-file-update-payload.md.
+// Limits are recorded in docs/adr/0021-multi-file-update-payload.md,
+// docs/adr/0024-payload-format-v2-metadata.md and
+// docs/adr/0025-payload-format-v3-metadata.md.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -56,7 +62,7 @@ use crate::{
 pub const PAYLOAD_FORMAT: &str = "onuron-update-payload";
 /// Current on-disk schema version. Older/newer versions are rejected rather
 /// than parsed optimistically.
-pub const PAYLOAD_FORMAT_VERSION: u32 = 1;
+pub const PAYLOAD_FORMAT_VERSION: u32 = 3;
 
 pub(crate) const PAYLOAD_MANIFEST_FILE: &str = "payload.json";
 pub(crate) const PAYLOAD_FILES_DIR: &str = "files";
@@ -65,12 +71,60 @@ pub(crate) const TREES_DIR: &str = "trees";
 
 /// The signed manifest is larger than the single-image one because it lists
 /// every file, but it is still bounded before parsing.
-const MAX_PAYLOAD_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_PAYLOAD_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PAYLOAD_FILES: usize = 4096;
+const MAX_PAYLOAD_DIRECTORIES: usize = 4096;
 const MAX_PAYLOAD_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 1024;
 
+/// v3 xattrs are bounded before anything is written. The Linux limits are
+/// 255 bytes for a name and 64 KiB for a value; the count bound is ours.
+pub const MAX_XATTRS_PER_ENTRY: usize = 32;
+pub const MAX_XATTR_NAME_BYTES: usize = 255;
+pub const MAX_XATTR_VALUE_BYTES: usize = 64 * 1024;
+
+/// The only xattr namespaces v3 carries. Capabilities and POSIX ACLs are
+/// ordinary xattrs here — there is no second encoding for them.
+///
+/// `security.selinux` is deliberately **not** in this set: a label is only
+/// meaningful with a matching policy, the kernel refuses the write without
+/// one, and a fresh file gets a label from the filesystem anyway. Carrying
+/// labels needs its own policy decision (ADR-0025).
+pub const USER_XATTR_PREFIX: &str = "user.";
+pub const CAPABILITY_XATTR: &str = "security.capability";
+pub const POSIX_ACL_ACCESS_XATTR: &str = "system.posix_acl_access";
+pub const POSIX_ACL_DEFAULT_XATTR: &str = "system.posix_acl_default";
+
 static TREE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// One extended attribute, as a name plus the raw value bytes in lower-case
+/// hex. POSIX ACLs (`system.posix_acl_*`) and file capabilities
+/// (`security.capability`) use this same encoding.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PayloadXattr {
+    pub name: String,
+    /// Lower-case hex of the raw value bytes; empty for a zero-length value.
+    pub value: String,
+}
+
+/// One directory in a v3 payload. v3 requires an entry for every directory in
+/// the tree, so the digest of the manifest and the digest of the staged tree
+/// enumerate the same set.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PayloadDirectory {
+    /// Relative path using `/` separators, e.g. `system/bin`.
+    pub path: String,
+    /// Permission bits (0o000–0o777, owner read+search required).
+    pub mode: u32,
+    #[serde(default)]
+    pub uid: u32,
+    #[serde(default)]
+    pub gid: u32,
+    /// Sorted by name; applied after the directory's files are staged so a
+    /// default ACL cannot silently rewrite the children.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub xattrs: Vec<PayloadXattr>,
+}
 
 /// One file in a multi-file payload.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -83,6 +137,19 @@ pub struct PayloadFile {
     /// Permission bits (0o000–0o777). Applied on Unix; ignored on Windows.
     #[serde(default = "default_file_mode")]
     pub mode: u32,
+    /// Owner uid (v2 payloads). Ignored on Windows; applied only when running
+    /// as root, otherwise a mismatch fails the apply instead of silently
+    /// keeping the wrong owner.
+    #[serde(default)]
+    pub uid: u32,
+    /// Owner gid (v2 payloads).
+    #[serde(default)]
+    pub gid: u32,
+    /// v3 extended attributes (name + hex value), sorted by name. Skipped in
+    /// serialization when empty so a v1/v2 manifest's canonical signature
+    /// bytes do not change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub xattrs: Vec<PayloadXattr>,
 }
 
 fn default_file_mode() -> u32 {
@@ -115,6 +182,10 @@ pub struct PayloadManifest {
     /// Every file in the payload, with its digest and mode.
     #[serde(default)]
     pub files: Vec<PayloadFile>,
+    /// Every directory in the payload (v3). Empty and omitted for v1/v2 so
+    /// old manifests keep their exact canonical bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directories: Vec<PayloadDirectory>,
     /// Hex Ed25519 signature over the canonical manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_hex: Option<String>,
@@ -148,7 +219,109 @@ pub fn sign_payload(manifest: &mut PayloadManifest, signing_key: &SigningKey) {
     manifest.public_key_hex = Some(hex::encode(signing_key.verifying_key().to_bytes()));
 }
 
-// ── Path and manifest validation ────────────────────────────────────────────
+// ── Path, xattr and manifest validation ─────────────────────────────────────
+
+/// Namespaces v3 carries. `trusted.*` (overlay/immutable attributes) and
+/// `security.selinux` (policy-specific) are rejected rather than attempted.
+fn xattr_name_is_supported(name: &str) -> bool {
+    name.starts_with(USER_XATTR_PREFIX)
+        || name == CAPABILITY_XATTR
+        || name == POSIX_ACL_ACCESS_XATTR
+        || name == POSIX_ACL_DEFAULT_XATTR
+}
+
+/// Reject an xattr the schema does not own, or a name the kernel could not
+/// accept. Keeping the set closed is what makes the digest stable across
+/// hosts: a filesystem-assigned `security.selinux` label never enters it.
+fn validate_xattr_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("Payload xattr name is empty".into());
+    }
+    if name.len() > MAX_XATTR_NAME_BYTES {
+        return Err(format!(
+            "Payload xattr name '{}' is longer than {MAX_XATTR_NAME_BYTES} bytes",
+            truncate_for_error(name)
+        ));
+    }
+    if !name.is_ascii() {
+        return Err(format!(
+            "Payload xattr name '{}' is not ASCII",
+            truncate_for_error(name)
+        ));
+    }
+    if name.contains('/') || name.contains('\0') {
+        return Err(format!(
+            "Payload xattr name '{}' contains a forbidden byte",
+            truncate_for_error(name)
+        ));
+    }
+    if name
+        .chars()
+        .any(|c| c.is_ascii_control() || c.is_ascii_whitespace())
+    {
+        return Err(format!(
+            "Payload xattr name '{}' contains whitespace or a control character",
+            truncate_for_error(name)
+        ));
+    }
+    if !xattr_name_is_supported(name) {
+        return Err(format!(
+            "Payload xattr '{}' is not a supported name (allowed: 'user.*', '{CAPABILITY_XATTR}', '{POSIX_ACL_ACCESS_XATTR}', '{POSIX_ACL_DEFAULT_XATTR}')",
+            truncate_for_error(name)
+        ));
+    }
+    if name == USER_XATTR_PREFIX {
+        return Err("Payload xattr name 'user.' has no attribute name after the namespace".into());
+    }
+    Ok(())
+}
+
+fn truncate_for_error(name: &str) -> String {
+    // A rejected name may be non-ASCII or huge; never slice at a non-boundary.
+    name.chars().take(96).collect()
+}
+
+fn validate_xattrs(owner: &str, xattrs: &[PayloadXattr]) -> Result<(), String> {
+    if xattrs.len() > MAX_XATTRS_PER_ENTRY {
+        return Err(format!(
+            "Payload path '{owner}' lists {} xattrs; the limit is {MAX_XATTRS_PER_ENTRY}",
+            xattrs.len()
+        ));
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    for xattr in xattrs {
+        validate_xattr_name(&xattr.name)?;
+        if xattr.value.len() > MAX_XATTR_VALUE_BYTES * 2 {
+            return Err(format!(
+                "Payload xattr '{}' on '{owner}' is larger than {MAX_XATTR_VALUE_BYTES} bytes",
+                truncate_for_error(&xattr.name)
+            ));
+        }
+        if xattr.value.len() % 2 != 0 {
+            return Err(format!(
+                "Payload xattr '{}' on '{owner}' has an odd-length hex value",
+                truncate_for_error(&xattr.name)
+            ));
+        }
+        if !xattr
+            .value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(format!(
+                "Payload xattr '{}' on '{owner}' must be lower-case hex",
+                truncate_for_error(&xattr.name)
+            ));
+        }
+        if !seen.insert(xattr.name.as_str()) {
+            return Err(format!(
+                "Payload path '{owner}' lists xattr '{}' more than once",
+                truncate_for_error(&xattr.name)
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Reject anything that could escape the payload root or name a device path.
 fn validate_relative_path(path: &str) -> Result<(), String> {
@@ -199,9 +372,9 @@ fn validate_payload_manifest(manifest: &PayloadManifest) -> Result<(), String> {
             manifest.format
         ));
     }
-    if manifest.format_version != PAYLOAD_FORMAT_VERSION {
+    if !(1..=PAYLOAD_FORMAT_VERSION).contains(&manifest.format_version) {
         return Err(format!(
-            "Unsupported payload format version {} (this updater understands {PAYLOAD_FORMAT_VERSION})",
+            "Unsupported payload format version {} (this updater understands 1..={PAYLOAD_FORMAT_VERSION})",
             manifest.format_version
         ));
     }
@@ -219,6 +392,29 @@ fn validate_payload_manifest(manifest: &PayloadManifest) -> Result<(), String> {
             "Payload lists {} files; the limit is {MAX_PAYLOAD_FILES}",
             manifest.files.len()
         ));
+    }
+    if manifest.directories.len() > MAX_PAYLOAD_DIRECTORIES {
+        return Err(format!(
+            "Payload lists {} directories; the limit is {MAX_PAYLOAD_DIRECTORIES}",
+            manifest.directories.len()
+        ));
+    }
+    // v1/v2 predate directories and xattrs. Accepting either on an old
+    // manifest would apply metadata its digest does not cover, so reject it
+    // instead of silently widening what a v2 signature means.
+    if manifest.format_version < 3 {
+        if !manifest.directories.is_empty() {
+            return Err(format!(
+                "Payload format version {} cannot carry directory entries; v3 is required",
+                manifest.format_version
+            ));
+        }
+        if manifest.files.iter().any(|f| !f.xattrs.is_empty()) {
+            return Err(format!(
+                "Payload format version {} cannot carry file xattrs; v3 is required",
+                manifest.format_version
+            ));
+        }
     }
 
     let mut seen: HashSet<String> = HashSet::new();
@@ -252,6 +448,7 @@ fn validate_payload_manifest(manifest: &PayloadManifest) -> Result<(), String> {
                 file.path, file.mode
             ));
         }
+        validate_xattrs(&file.path, &file.xattrs)?;
         total = total
             .checked_add(file.size)
             .ok_or("Payload total size overflow")?;
@@ -282,41 +479,244 @@ fn validate_payload_manifest(manifest: &PayloadManifest) -> Result<(), String> {
             ));
         }
     }
+
+    // ── Directory entries (v3) ────────────────────────────────────────────
+    let mut dir_keys: HashSet<String> = HashSet::new();
+    for directory in &manifest.directories {
+        validate_relative_path(&directory.path)?;
+        if directory.mode > 0o777 {
+            return Err(format!(
+                "Payload directory '{}' has invalid mode {:#o} (only 0o000–0o777 are allowed)",
+                directory.path, directory.mode
+            ));
+        }
+        // The staged tree must stay traversable for the post-staging re-hash.
+        if directory.mode & 0o500 != 0o500 {
+            return Err(format!(
+                "Payload directory '{}' mode {:#o} must include owner-read and owner-search (0o500) for verification",
+                directory.path, directory.mode
+            ));
+        }
+        validate_xattrs(&directory.path, &directory.xattrs)?;
+        let key = directory.path.to_ascii_lowercase();
+        if seen.contains(&key) || !dir_keys.insert(key) {
+            return Err(format!(
+                "Payload path '{}' is listed as both a file and a directory, or twice",
+                directory.path
+            ));
+        }
+        // A file can never be an ancestor directory of a listed directory.
+        let mut prefix = String::new();
+        for component in directory.path.split('/') {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(component);
+            if seen.contains(&prefix.to_ascii_lowercase()) {
+                return Err(format!(
+                    "Payload path '{prefix}' is both a file and a directory prefix of '{}'",
+                    directory.path
+                ));
+            }
+        }
+    }
+
+    if manifest.format_version >= 3 {
+        // Every directory in the staged tree must be declared, otherwise the
+        // tree digest would include an entry the signed manifest does not.
+        for file in &manifest.files {
+            require_declared_ancestors("file", &file.path, &dir_keys)?;
+        }
+        for directory in &manifest.directories {
+            require_declared_ancestors("directory", &directory.path, &dir_keys)?;
+        }
+    }
     Ok(())
+}
+
+/// v3 requires a `directories` entry for every non-root directory in the tree
+/// (parent before child), so `digest_tree` sees exactly the signed set.
+fn require_declared_ancestors(
+    kind: &str,
+    path: &str,
+    dir_keys: &HashSet<String>,
+) -> Result<(), String> {
+    let mut prefix = String::new();
+    for component in path.split('/') {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(component);
+        if prefix.len() == path.len() {
+            break;
+        }
+        if !dir_keys.contains(&prefix.to_ascii_lowercase()) {
+            return Err(format!(
+                "Payload {kind} '{path}' requires a directory entry for '{prefix}' (v3 payloads must list every directory)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate a manifest's schema, paths, xattr bounds and limits without reading
+/// any payload file. Used by `nilup payload-pack` so it cannot sign a payload
+/// the device would reject.
+pub fn validate_payload(manifest: &PayloadManifest) -> Result<(), String> {
+    validate_payload_manifest(manifest)
 }
 
 // ── Digests ─────────────────────────────────────────────────────────────────
 
 #[derive(Serialize)]
-struct DigestEntry<'a> {
+struct DigestEntryV1<'a> {
     path: &'a str,
     size: u64,
     sha256: &'a str,
 }
 
-/// Digest over the manifest's file list (paths sorted, mode deliberately
-/// excluded so the digest is identical on Unix and Windows).
-fn digest_file_list(files: &[PayloadFile]) -> Result<String, String> {
-    let mut entries: Vec<DigestEntry<'_>> = files
-        .iter()
-        .map(|f| DigestEntry {
-            path: &f.path,
-            size: f.size,
-            sha256: &f.sha256,
+#[derive(Serialize)]
+struct DigestEntryV2<'a> {
+    path: &'a str,
+    size: u64,
+    sha256: &'a str,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+#[derive(Serialize)]
+struct XattrDigest<'a> {
+    name: &'a str,
+    value: &'a str,
+}
+
+#[derive(Serialize)]
+struct DigestEntryV3File<'a> {
+    path: &'a str,
+    size: u64,
+    sha256: &'a str,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    xattrs: Vec<XattrDigest<'a>>,
+}
+
+#[derive(Serialize)]
+struct DigestEntryV3Dir<'a> {
+    path: &'a str,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    xattrs: Vec<XattrDigest<'a>>,
+}
+
+#[derive(Serialize)]
+struct DigestV3<'a> {
+    files: Vec<DigestEntryV3File<'a>>,
+    directories: Vec<DigestEntryV3Dir<'a>>,
+}
+
+fn sorted_xattr_digests(xattrs: &[PayloadXattr]) -> Vec<XattrDigest<'_>> {
+    let mut refs: Vec<&PayloadXattr> = xattrs.iter().collect();
+    refs.sort_unstable_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    refs.into_iter()
+        .map(|x| XattrDigest {
+            name: &x.name,
+            value: &x.value,
         })
-        .collect();
-    entries.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
-    let bytes = serde_json::to_vec(&entries)
-        .map_err(|e| format!("Could not serialize payload digest: {e}"))?;
+        .collect()
+}
+
+/// Digest over the manifest's file list (and, for v3, its directory list),
+/// sorted by path.
+///
+/// v1 deliberately excluded mode so the digest was identical on Unix and
+/// Windows. v2 includes mode/uid/gid so a post-signature mode or owner change
+/// is detected. v3 adds xattrs and directory entries, and hashes a JSON object
+/// (`{"files":…,"directories":…}`) instead of a bare array, so a v3 digest can
+/// never collide with a v2 one. v1/v2 payloads are still accepted and keep
+/// their old digest exactly.
+fn digest_file_list(
+    files: &[PayloadFile],
+    directories: &[PayloadDirectory],
+    format_version: u32,
+) -> Result<String, String> {
+    let bytes = if format_version >= 3 {
+        let mut file_entries: Vec<DigestEntryV3File<'_>> = files
+            .iter()
+            .map(|f| DigestEntryV3File {
+                path: &f.path,
+                size: f.size,
+                sha256: &f.sha256,
+                mode: f.mode,
+                uid: f.uid,
+                gid: f.gid,
+                xattrs: sorted_xattr_digests(&f.xattrs),
+            })
+            .collect();
+        file_entries.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+        let mut dir_entries: Vec<DigestEntryV3Dir<'_>> = directories
+            .iter()
+            .map(|d| DigestEntryV3Dir {
+                path: &d.path,
+                mode: d.mode,
+                uid: d.uid,
+                gid: d.gid,
+                xattrs: sorted_xattr_digests(&d.xattrs),
+            })
+            .collect();
+        dir_entries.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+        serde_json::to_vec(&DigestV3 {
+            files: file_entries,
+            directories: dir_entries,
+        })
+    } else if format_version == 2 {
+        let mut entries: Vec<DigestEntryV2<'_>> = files
+            .iter()
+            .map(|f| DigestEntryV2 {
+                path: &f.path,
+                size: f.size,
+                sha256: &f.sha256,
+                mode: f.mode,
+                uid: f.uid,
+                gid: f.gid,
+            })
+            .collect();
+        entries.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+        serde_json::to_vec(&entries)
+    } else {
+        let mut entries: Vec<DigestEntryV1<'_>> = files
+            .iter()
+            .map(|f| DigestEntryV1 {
+                path: &f.path,
+                size: f.size,
+                sha256: &f.sha256,
+            })
+            .collect();
+        entries.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+        serde_json::to_vec(&entries)
+    }
+    .map_err(|e| format!("Could not serialize payload digest: {e}"))?;
     Ok(compute_sha256(&bytes))
 }
 
 /// The digest the next update's `current_image_sha256` must name.
 pub(crate) fn manifest_tree_digest(manifest: &PayloadManifest) -> Result<String, String> {
-    digest_file_list(&manifest.files)
+    digest_file_list(
+        &manifest.files,
+        &manifest.directories,
+        manifest.format_version,
+    )
 }
 
-fn walk_tree(base: &Path, dir: &Path, found: &mut Vec<PayloadFile>) -> Result<(), String> {
+fn walk_tree(
+    base: &Path,
+    dir: &Path,
+    format_version: u32,
+    files: &mut Vec<PayloadFile>,
+    directories: &mut Vec<PayloadDirectory>,
+) -> Result<(), String> {
     let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(dir)
         .map_err(|e| format!("Could not read staged tree {}: {e}", dir.display()))?
         .collect::<Result<Vec<_>, _>>()
@@ -327,22 +727,40 @@ fn walk_tree(base: &Path, dir: &Path, found: &mut Vec<PayloadFile>) -> Result<()
         let file_type = entry
             .file_type()
             .map_err(|e| format!("Could not stat {}: {e}", path.display()))?;
+        let rel = path
+            .strip_prefix(base)
+            .map_err(|_| format!("{} is outside the payload tree", path.display()))?
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
         if file_type.is_dir() {
-            walk_tree(base, &path, found)?;
+            if format_version >= 3 {
+                let (mode, uid, gid) = path_metadata(&path);
+                directories.push(PayloadDirectory {
+                    path: rel,
+                    mode,
+                    uid,
+                    gid,
+                    xattrs: read_xattrs(&path)?,
+                });
+            }
+            walk_tree(base, &path, format_version, files, directories)?;
         } else if file_type.is_file() {
-            let rel = path
-                .strip_prefix(base)
-                .map_err(|_| format!("{} is outside the payload tree", path.display()))?
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
             let (sha256, size) = hash_file(&path)?;
-            found.push(PayloadFile {
+            let (mode, uid, gid) = path_metadata(&path);
+            files.push(PayloadFile {
                 path: rel,
                 size,
                 sha256,
-                mode: 0,
+                mode,
+                uid,
+                gid,
+                xattrs: if format_version >= 3 {
+                    read_xattrs(&path)?
+                } else {
+                    Vec::new()
+                },
             });
         } else {
             return Err(format!(
@@ -354,13 +772,287 @@ fn walk_tree(base: &Path, dir: &Path, found: &mut Vec<PayloadFile>) -> Result<()
     Ok(())
 }
 
-/// Digest of an on-disk tree, using the same canonical file list as the
-/// manifest. Missing, extra, truncated, modified or symlinked entries all
-/// change the result.
-fn digest_tree(root: &Path) -> Result<String, String> {
+/// Digest of an on-disk tree, using the same canonical lists as the manifest.
+/// Missing, extra, truncated, modified or symlinked entries all change the
+/// result. For v3 the tree digest also covers directory modes/owners/xattrs.
+fn digest_tree(root: &Path, format_version: u32) -> Result<String, String> {
+    let mut files = Vec::new();
+    let mut directories = Vec::new();
+    walk_tree(root, root, format_version, &mut files, &mut directories)?;
+    digest_file_list(&files, &directories, format_version)
+}
+
+#[cfg(unix)]
+fn path_metadata(path: &Path) -> (u32, u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => (meta.mode() & 0o777, meta.uid(), meta.gid()),
+        Err(_) => (0o644, 0, 0),
+    }
+}
+
+#[cfg(not(unix))]
+fn path_metadata(_path: &Path) -> (u32, u32, u32) {
+    (0o644, 0, 0)
+}
+
+// ── Extended attributes ─────────────────────────────────────────────────────
+
+/// Decode a schema xattr value, or explain why it cannot be used.
+fn xattr_value_bytes(xattr: &PayloadXattr) -> Result<Vec<u8>, String> {
+    hex::decode(&xattr.value).map_err(|e| {
+        format!(
+            "Payload xattr '{}' has an invalid hex value: {e}",
+            truncate_for_error(&xattr.name)
+        )
+    })
+}
+
+/// Read the xattrs v3 owns. Anything outside the supported set (including a
+/// filesystem-assigned `security.selinux` label) is ignored, so the digest is
+/// stable across hosts with different policies.
+///
+/// A filesystem that reports `ENOTSUP`/`ENOSYS` yields an empty list; a payload
+/// that requires xattrs would already have failed at `setxattr`, and a payload
+/// without xattrs compares equal. Nothing else is skipped.
+#[cfg(unix)]
+pub fn read_xattrs(path: &Path) -> Result<Vec<PayloadXattr>, String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| format!("Path {} contains a NUL byte", path.display()))?;
+    let Some(names) = list_xattr_names(&c_path, path)? else {
+        return Ok(Vec::new());
+    };
+
     let mut found = Vec::new();
-    walk_tree(root, root, &mut found)?;
-    digest_file_list(&found)
+    for name in names {
+        if !xattr_name_is_supported(&name) {
+            continue;
+        }
+        let c_name = CString::new(name.as_str())
+            .map_err(|_| format!("xattr name '{name}' contains a NUL byte"))?;
+        let value = read_one_xattr(&c_path, &c_name, path, &name)?;
+        found.push(PayloadXattr {
+            name,
+            value: hex::encode(value),
+        });
+    }
+    found.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    Ok(found)
+}
+
+#[cfg(unix)]
+fn read_one_xattr(
+    c_path: &std::ffi::CString,
+    c_name: &std::ffi::CString,
+    path: &Path,
+    name: &str,
+) -> Result<Vec<u8>, String> {
+    loop {
+        let size =
+            unsafe { libc::getxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
+        if size < 0 {
+            return Err(format!(
+                "Could not read xattr '{name}' on {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let mut value = vec![0u8; size as usize];
+        let n = unsafe {
+            libc::getxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                value.as_mut_ptr() as *mut libc::c_void,
+                value.len(),
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ERANGE) {
+                continue;
+            }
+            return Err(format!(
+                "Could not read xattr '{name}' on {}: {err}",
+                path.display()
+            ));
+        }
+        value.truncate(n as usize);
+        return Ok(value);
+    }
+}
+
+/// Capture pack-time xattrs from a source path.
+///
+/// `user.*` is captured always. `security.capability` and the POSIX ACLs are
+/// captured only when the kernel lets this process read them (they need
+/// privileges a non-root packer usually lacks); an unreadable privileged name
+/// is skipped, never invented. A filesystem without xattr support yields an
+/// empty list.
+#[cfg(unix)]
+pub fn capture_source_xattrs(path: &Path) -> Result<Vec<PayloadXattr>, String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| format!("Path {} contains a NUL byte", path.display()))?;
+    let names = match list_xattr_names(&c_path, path)? {
+        Some(names) => names,
+        None => return Ok(Vec::new()),
+    };
+    let mut found = Vec::new();
+    for name in names {
+        if !xattr_name_is_supported(&name) {
+            continue;
+        }
+        let privileged = !name.starts_with(USER_XATTR_PREFIX);
+        let c_name = match CString::new(name.as_str()) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        match read_one_xattr(&c_path, &c_name, path, &name) {
+            Ok(value) => found.push(PayloadXattr {
+                name,
+                value: hex::encode(value),
+            }),
+            Err(_) if privileged => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    found.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    Ok(found)
+}
+
+#[cfg(unix)]
+fn list_xattr_names(
+    c_path: &std::ffi::CString,
+    path: &Path,
+) -> Result<Option<Vec<String>>, String> {
+    loop {
+        let size = unsafe { libc::listxattr(c_path.as_ptr(), std::ptr::null_mut(), 0) };
+        if size < 0 {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(libc::ENOTSUP) | Some(libc::ENOSYS) => Ok(None),
+                _ => Err(format!(
+                    "Could not list xattrs on {}: {err}",
+                    path.display()
+                )),
+            };
+        }
+        if size == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let mut buf = vec![0u8; size as usize];
+        let n = unsafe {
+            libc::listxattr(
+                c_path.as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ERANGE) {
+                continue;
+            }
+            return match err.raw_os_error() {
+                Some(libc::ENOTSUP) | Some(libc::ENOSYS) => Ok(None),
+                _ => Err(format!(
+                    "Could not list xattrs on {}: {err}",
+                    path.display()
+                )),
+            };
+        }
+        buf.truncate(n as usize);
+        return Ok(Some(
+            buf.split(|b| *b == 0)
+                .filter(|raw| !raw.is_empty())
+                .filter_map(|raw| std::str::from_utf8(raw).ok().map(str::to_string))
+                .collect(),
+        ));
+    }
+}
+
+#[cfg(not(unix))]
+pub fn read_xattrs(_path: &Path) -> Result<Vec<PayloadXattr>, String> {
+    Ok(Vec::new())
+}
+
+#[cfg(not(unix))]
+pub fn capture_source_xattrs(_path: &Path) -> Result<Vec<PayloadXattr>, String> {
+    Ok(Vec::new())
+}
+
+/// Set every declared xattr on `path` (before its fsync). A failure is fatal:
+/// an apply that silently drops a capability or ACL would land a different
+/// system than the one that was signed.
+#[cfg(unix)]
+fn write_xattrs(path: &Path, xattrs: &[PayloadXattr]) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    if xattrs.is_empty() {
+        return Ok(());
+    }
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| format!("Path {} contains a NUL byte", path.display()))?;
+    for xattr in xattrs {
+        let c_name = CString::new(xattr.name.as_str())
+            .map_err(|_| format!("xattr name '{}' contains a NUL byte", xattr.name))?;
+        let value = xattr_value_bytes(xattr)?;
+        let rc = unsafe {
+            libc::setxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                value.as_ptr() as *const libc::c_void,
+                value.len(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(format!(
+                "Could not set xattr '{}' on {}: {} (required by the payload; refusing to continue)",
+                xattr.name,
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_xattrs(path: &Path, xattrs: &[PayloadXattr]) -> Result<(), String> {
+    if xattrs.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "Payload requires {} xattr(s) on {}, but xattrs are not supported on this platform",
+        xattrs.len(),
+        path.display()
+    ))
+}
+
+/// Confirm the on-disk xattr set is exactly the declared one. A filesystem
+/// that reports no xattr support returns an empty set from `read_xattrs`; a
+/// payload with xattrs cannot have staged successfully there anyway.
+fn verify_xattrs(path: &Path, expected: &[PayloadXattr]) -> Result<(), String> {
+    let actual = read_xattrs(path)?;
+    if actual == expected {
+        return Ok(());
+    }
+    Err(format!(
+        "xattr re-verification failed on {}: expected {} attribute(s), found {}",
+        path.display(),
+        expected.len(),
+        actual.len()
+    ))
 }
 
 // ── Verification ────────────────────────────────────────────────────────────
@@ -407,6 +1099,28 @@ fn verify_source_file(payload_dir: &Path, file: &PayloadFile) -> Result<(), Stri
         ));
     }
     Ok(())
+}
+
+/// Verify a signed payload manifest that has been read into memory (used by the
+/// remote fetch path before any file is downloaded).
+pub fn verify_payload_manifest_bytes(
+    bytes: &[u8],
+    key_dir: &Path,
+) -> Result<PayloadManifest, String> {
+    if bytes.len() as u64 > MAX_PAYLOAD_MANIFEST_BYTES {
+        return Err("Payload manifest is too large".into());
+    }
+    let manifest: PayloadManifest =
+        serde_json::from_slice(bytes).map_err(|e| format!("Invalid payload manifest: {e}"))?;
+    validate_payload_manifest(&manifest)?;
+    let canonical = manifest.canonical_bytes()?;
+    verify_signed_envelope(
+        &canonical,
+        manifest.signature_hex.as_deref(),
+        manifest.public_key_hex.as_deref(),
+        key_dir,
+    )?;
+    Ok(manifest)
 }
 
 /// Verify a signed multi-file payload *before anything is written to the
@@ -522,7 +1236,14 @@ fn prepare_payload_update(
     Ok((manifest, tree_digest, tree_id))
 }
 
-fn stage_one_file(src: &Path, dest: &Path, mode: u32) -> Result<(), String> {
+fn stage_one_file(
+    src: &Path,
+    dest: &Path,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    xattrs: &[PayloadXattr],
+) -> Result<(), String> {
     let mut reader =
         File::open(src).map_err(|e| format!("Could not open {}: {e}", src.display()))?;
     let mut writer = File::create(dest)
@@ -558,14 +1279,31 @@ fn stage_one_file(src: &Path, dest: &Path, mode: u32) -> Result<(), String> {
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         std::fs::set_permissions(dest, std::fs::Permissions::from_mode(mode))
             .map_err(|e| format!("Could not set mode on {}: {e}", dest.display()))?;
+        let meta = std::fs::metadata(dest)
+            .map_err(|e| format!("Could not stat staged file {}: {e}", dest.display()))?;
+        if meta.uid() != uid || meta.gid() != gid {
+            std::os::unix::fs::chown(dest, Some(uid), Some(gid)).map_err(|e| {
+                format!(
+                    "Could not set owner {uid}:{gid} on {}: {e} (apply must run as root to change ownership)",
+                    dest.display()
+                )
+            })?;
+        }
     }
     #[cfg(not(unix))]
     {
-        let _ = mode;
+        let _ = (mode, uid, gid);
     }
+
+    // Xattrs go on after the mode/owner (a chown can drop capabilities) and
+    // before the fsync, so the attribute is durable with the data. A failure is
+    // fatal: silently dropping a capability or ACL would land a different
+    // system than the signed one.
+    write_xattrs(dest, xattrs)?;
+    verify_xattrs(dest, xattrs)?;
 
     writer
         .sync_all()
@@ -574,8 +1312,51 @@ fn stage_one_file(src: &Path, dest: &Path, mode: u32) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn set_path_mode(path: &Path, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("Could not set mode on {}: {e}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_path_mode(path: &Path, mode: u32) -> Result<(), String> {
+    let _ = (path, mode);
+    Ok(())
+}
+
+/// Apply a directory's owner without requiring root when it already matches.
+fn set_path_owner(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("Could not stat {}: {e}", path.display()))?;
+        if meta.uid() != uid || meta.gid() != gid {
+            std::os::unix::fs::chown(path, Some(uid), Some(gid)).map_err(|e| {
+                format!(
+                    "Could not set owner {uid}:{gid} on {}: {e} (apply must run as root to change ownership)",
+                    path.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (uid, gid, path);
+        Ok(())
+    }
+}
+
 /// Stage every manifest file into the inactive slot and write the journal.
 /// The previously committed tree in that slot is untouched.
+///
+/// Order matters for v3 metadata: directories are created first (permissive
+/// enough to write into), then every file, then directory xattrs and modes are
+/// applied child-before-parent. A default ACL on a directory is therefore set
+/// after its children exist, so it cannot silently rewrite them, and a
+/// restrictive mode never blocks staging.
 fn stage_payload(
     payload_dir: &Path,
     install_root: &Path,
@@ -595,6 +1376,18 @@ fn stage_payload(
     std::fs::create_dir_all(&staging)
         .map_err(|e| format!("Could not create {}: {e}", staging.display()))?;
 
+    // Parents before children: validate_payload_manifest guarantees every
+    // directory on the path is declared, and sorting by path bytes puts a
+    // parent before its descendants.
+    let mut directories: Vec<&PayloadDirectory> = manifest.directories.iter().collect();
+    directories.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+    for directory in &directories {
+        let dest = staging.join(&directory.path);
+        std::fs::create_dir_all(&dest)
+            .map_err(|e| format!("Could not create directory {}: {e}", dest.display()))?;
+        set_path_owner(&dest, directory.uid, directory.gid)?;
+    }
+
     for file in &manifest.files {
         let src = checked_source_path(&payload_dir.join(PAYLOAD_FILES_DIR), &file.path)?;
         let dest = staging.join(&file.path);
@@ -603,7 +1396,24 @@ fn stage_payload(
             .ok_or_else(|| format!("{} has no parent directory", dest.display()))?;
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
-        stage_one_file(&src, &dest, file.mode)?;
+        stage_one_file(&src, &dest, file.mode, file.uid, file.gid, &file.xattrs)?;
+    }
+
+    // Directory metadata last, deepest first: a restrictive parent mode can
+    // never prevent fixing a child.
+    let mut deepest_first: Vec<&PayloadDirectory> = manifest.directories.iter().collect();
+    deepest_first.sort_unstable_by(|a, b| {
+        b.path
+            .matches('/')
+            .count()
+            .cmp(&a.path.matches('/').count())
+            .then_with(|| b.path.as_bytes().cmp(a.path.as_bytes()))
+    });
+    for directory in deepest_first {
+        let dest = staging.join(&directory.path);
+        write_xattrs(&dest, &directory.xattrs)?;
+        verify_xattrs(&dest, &directory.xattrs)?;
+        set_path_mode(&dest, directory.mode)?;
     }
 
     // Files first, then every directory, so the whole staging tree is durable.
@@ -630,7 +1440,7 @@ fn stage_payload(
             ));
         }
     }
-    let staged_digest = digest_tree(&staging)?;
+    let staged_digest = digest_tree(&staging, manifest.format_version)?;
     if staged_digest != tree_digest {
         return Err("Staged payload tree failed re-verification; aborting".into());
     }
@@ -689,7 +1499,7 @@ fn commit_payload(
     sync_dir(&slot)?;
     crash_point(CrashPoint::AfterTreeRename);
 
-    let readback = digest_tree(&final_tree)?;
+    let readback = digest_tree(&final_tree, manifest.format_version)?;
     if readback != tree_digest {
         return Err(format!(
             "Destination payload tree read-back verification failed: expected {tree_digest}, got {readback}"
@@ -703,6 +1513,7 @@ fn commit_payload(
         rollback_index: manifest.rollback_index,
         format: "payload".into(),
         tree: format!("{TREES_DIR}/{tree_id}"),
+        payload_format_version: manifest.format_version,
     };
     write_file_atomic(
         &slot_meta_path(install_root, &target),
@@ -772,7 +1583,7 @@ pub(crate) fn verify_slot_tree(install_root: &Path, slot: &str) -> Result<SlotMe
     }
 
     let tree = slot_dir(install_root, slot).join(&meta.tree);
-    let digest = digest_tree(&tree)
+    let digest = digest_tree(&tree, meta.payload_format_version)
         .map_err(|e| format!("Slot {slot} payload tree {} is incomplete: {e}", meta.tree))?;
     if digest != meta.image_sha256 {
         return Err(format!(
@@ -925,6 +1736,25 @@ mod tests {
         ("boot/vmlinuz", b"kernel-image-bytes-v2", 0o644),
     ];
 
+    fn test_owner(path: &Path) -> (u32, u32) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match std::fs::metadata(path) {
+                Ok(meta) => (meta.uid(), meta.gid()),
+                Err(_) => (0, 0),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            (0, 0)
+        }
+    }
+
+    /// Build a payload directory and a matching v3 manifest. Directory entries
+    /// are synthesized for every parent (0o755, the fixture's owner) because
+    /// v3 requires every directory in the tree to be declared.
     fn make_payload(
         dir: &Path,
         signer: &SigningKey,
@@ -935,6 +1765,7 @@ mod tests {
     ) -> PayloadManifest {
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir.join(PAYLOAD_FILES_DIR)).unwrap();
+        let (owner_uid, owner_gid) = test_owner(dir);
         let mut entries = Vec::new();
         for (path, content, mode) in files {
             let dest = dir.join(PAYLOAD_FILES_DIR).join(path);
@@ -945,8 +1776,12 @@ mod tests {
                 size: content.len() as u64,
                 sha256: compute_sha256(content),
                 mode: *mode,
+                uid: owner_uid,
+                gid: owner_gid,
+                xattrs: Vec::new(),
             });
         }
+        let directories = declared_parent_directories(files, owner_uid, owner_gid);
         let mut manifest = PayloadManifest {
             format: PAYLOAD_FORMAT.into(),
             format_version: PAYLOAD_FORMAT_VERSION,
@@ -957,12 +1792,44 @@ mod tests {
             target_device: String::new(),
             rollback_index,
             files: entries,
+            directories,
             signature_hex: None,
             public_key_hex: None,
         };
         sign_payload(&mut manifest, signer);
         write_manifest(dir, &manifest);
         manifest
+    }
+
+    fn declared_parent_directories(
+        files: &[(&str, &[u8], u32)],
+        uid: u32,
+        gid: u32,
+    ) -> Vec<PayloadDirectory> {
+        let mut dirs: Vec<String> = Vec::new();
+        for (path, _, _) in files {
+            let components: Vec<&str> = path.split('/').collect();
+            let mut prefix = String::new();
+            for component in &components[..components.len() - 1] {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(component);
+                if !dirs.contains(&prefix) {
+                    dirs.push(prefix.clone());
+                }
+            }
+        }
+        dirs.sort();
+        dirs.into_iter()
+            .map(|path| PayloadDirectory {
+                path,
+                mode: 0o755,
+                uid,
+                gid,
+                xattrs: Vec::new(),
+            })
+            .collect()
     }
 
     fn write_manifest(dir: &Path, manifest: &PayloadManifest) {
@@ -1011,7 +1878,7 @@ mod tests {
         } else {
             let tree = slot_dir(&fx.install, slot).join(&meta.tree);
             assert_eq!(
-                digest_tree(&tree).unwrap(),
+                digest_tree(&tree, meta.payload_format_version).unwrap(),
                 meta.image_sha256,
                 "payload slot {slot} is incomplete"
             );
@@ -1337,6 +2204,9 @@ mod tests {
                     size: 1,
                     sha256: compute_sha256(b"x"),
                     mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    xattrs: Vec::new(),
                 }],
             ),
             (
@@ -1346,6 +2216,9 @@ mod tests {
                     size: 1,
                     sha256: compute_sha256(b"x"),
                     mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    xattrs: Vec::new(),
                 }],
             ),
             (
@@ -1355,6 +2228,9 @@ mod tests {
                     size: 1,
                     sha256: compute_sha256(b"x"),
                     mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    xattrs: Vec::new(),
                 }],
             ),
             (
@@ -1364,6 +2240,9 @@ mod tests {
                     size: 1,
                     sha256: compute_sha256(b"x"),
                     mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    xattrs: Vec::new(),
                 }],
             ),
             (
@@ -1374,12 +2253,18 @@ mod tests {
                         size: 1,
                         sha256: compute_sha256(b"x"),
                         mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        xattrs: Vec::new(),
                     },
                     PayloadFile {
                         path: "etc/os-release".into(),
                         size: 1,
                         sha256: compute_sha256(b"x"),
                         mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        xattrs: Vec::new(),
                     },
                 ],
             ),
@@ -1391,12 +2276,18 @@ mod tests {
                         size: 1,
                         sha256: compute_sha256(b"x"),
                         mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        xattrs: Vec::new(),
                     },
                     PayloadFile {
                         path: "etc/os-release".into(),
                         size: 1,
                         sha256: compute_sha256(b"x"),
                         mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        xattrs: Vec::new(),
                     },
                 ],
             ),
@@ -1408,12 +2299,18 @@ mod tests {
                         size: 1,
                         sha256: compute_sha256(b"x"),
                         mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        xattrs: Vec::new(),
                     },
                     PayloadFile {
                         path: "etc/os-release".into(),
                         size: 1,
                         sha256: compute_sha256(b"x"),
                         mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        xattrs: Vec::new(),
                     },
                 ],
             ),
@@ -1433,6 +2330,7 @@ mod tests {
                 target_device: String::new(),
                 rollback_index: 1,
                 files: files.clone(),
+                directories: Vec::new(),
                 signature_hex: None,
                 public_key_hex: None,
             };
@@ -1477,7 +2375,11 @@ mod tests {
                 size: 18,
                 sha256: compute_sha256(b"outside-the-payload"),
                 mode: 0o644,
+                uid: 0,
+                gid: 0,
+                xattrs: Vec::new(),
             }],
+            directories: Vec::new(),
             signature_hex: None,
             public_key_hex: None,
         };
@@ -1762,5 +2664,535 @@ mod tests {
         // The installation remains usable: a fresh apply completes.
         apply_ok(&fx, &payload);
         assert_eq!(active(&fx), "B");
+    }
+
+    #[test]
+    fn v2_digest_covers_mode_and_owner() {
+        let mut manifest = PayloadManifest {
+            format: PAYLOAD_FORMAT.into(),
+            format_version: 2,
+            name: "digest".into(),
+            version: "1".into(),
+            target_slot: "B".into(),
+            current_image_sha256: String::new(),
+            target_device: String::new(),
+            rollback_index: 1,
+            files: vec![PayloadFile {
+                path: "system/bin/tool".into(),
+                size: 3,
+                sha256: compute_sha256(b"abc"),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                xattrs: Vec::new(),
+            }],
+            directories: Vec::new(),
+            signature_hex: None,
+            public_key_hex: None,
+        };
+        let base = manifest_tree_digest(&manifest).unwrap();
+
+        manifest.files[0].mode = 0o755;
+        let mode_changed = manifest_tree_digest(&manifest).unwrap();
+        assert_ne!(base, mode_changed, "v2 digest must cover mode");
+
+        manifest.files[0].mode = 0o644;
+        manifest.files[0].uid = 1000;
+        let uid_changed = manifest_tree_digest(&manifest).unwrap();
+        assert_ne!(base, uid_changed, "v2 digest must cover uid");
+    }
+
+    #[test]
+    fn v1_digest_keeps_the_legacy_meaning() {
+        let mut manifest = PayloadManifest {
+            format: PAYLOAD_FORMAT.into(),
+            format_version: 1,
+            name: "digest-v1".into(),
+            version: "1".into(),
+            target_slot: "B".into(),
+            current_image_sha256: String::new(),
+            target_device: String::new(),
+            rollback_index: 1,
+            files: vec![PayloadFile {
+                path: "etc/os-release".into(),
+                size: 3,
+                sha256: compute_sha256(b"abc"),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                xattrs: Vec::new(),
+            }],
+            directories: Vec::new(),
+            signature_hex: None,
+            public_key_hex: None,
+        };
+        let base = manifest_tree_digest(&manifest).unwrap();
+        manifest.files[0].mode = 0o755;
+        manifest.files[0].uid = 1000;
+        assert_eq!(
+            base,
+            manifest_tree_digest(&manifest).unwrap(),
+            "v1 digests must not change meaning"
+        );
+    }
+
+    // ── v3: directories and extended metadata ───────────────────────────────
+
+    fn digest_only_manifest(
+        format_version: u32,
+        files: Vec<PayloadFile>,
+        directories: Vec<PayloadDirectory>,
+    ) -> PayloadManifest {
+        PayloadManifest {
+            format: PAYLOAD_FORMAT.into(),
+            format_version,
+            name: "digest-v3".into(),
+            version: "1".into(),
+            target_slot: "B".into(),
+            current_image_sha256: String::new(),
+            target_device: String::new(),
+            rollback_index: 1,
+            files,
+            directories,
+            signature_hex: None,
+            public_key_hex: None,
+        }
+    }
+
+    fn digest_file(path: &str) -> PayloadFile {
+        PayloadFile {
+            path: path.into(),
+            size: 3,
+            sha256: compute_sha256(b"abc"),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            xattrs: Vec::new(),
+        }
+    }
+
+    fn digest_dir(path: &str) -> PayloadDirectory {
+        PayloadDirectory {
+            path: path.into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            xattrs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn v3_digest_covers_directory_metadata_and_xattrs() {
+        let file_xattr = PayloadXattr {
+            name: "user.flag".into(),
+            value: "01".into(),
+        };
+        let dir_xattr = PayloadXattr {
+            name: "user.dir".into(),
+            value: "02".into(),
+        };
+        let mut file = digest_file("etc/os-release");
+        file.xattrs = vec![file_xattr];
+        let mut directory = digest_dir("etc");
+        directory.xattrs = vec![dir_xattr];
+        let mut manifest = digest_only_manifest(3, vec![file], vec![directory]);
+        let base = manifest_tree_digest(&manifest).unwrap();
+
+        manifest.directories[0].mode = 0o750;
+        assert_ne!(
+            base,
+            manifest_tree_digest(&manifest).unwrap(),
+            "v3 digest must cover a directory mode"
+        );
+        manifest.directories[0].mode = 0o755;
+
+        manifest.directories[0].xattrs[0].value = "ff".into();
+        assert_ne!(
+            base,
+            manifest_tree_digest(&manifest).unwrap(),
+            "v3 digest must cover a directory xattr"
+        );
+        manifest.directories[0].xattrs[0].value = "02".into();
+
+        manifest.files[0].xattrs[0].value = "ff".into();
+        assert_ne!(
+            base,
+            manifest_tree_digest(&manifest).unwrap(),
+            "v3 digest must cover a file xattr"
+        );
+        manifest.files[0].xattrs[0].value = "01".into();
+        assert_eq!(base, manifest_tree_digest(&manifest).unwrap());
+
+        // The xattr list is a set: order must not change the digest.
+        manifest.files[0].xattrs = vec![
+            PayloadXattr {
+                name: "user.z".into(),
+                value: "03".into(),
+            },
+            PayloadXattr {
+                name: "user.a".into(),
+                value: "04".into(),
+            },
+        ];
+        let ordered = manifest_tree_digest(&manifest).unwrap();
+        manifest.files[0].xattrs.reverse();
+        assert_eq!(
+            ordered,
+            manifest_tree_digest(&manifest).unwrap(),
+            "xattr order must not change the digest"
+        );
+        manifest.files[0].xattrs.clear();
+
+        // v2 keeps its old columns: directories and xattrs are invisible to it.
+        let mut v2 = manifest.clone();
+        v2.format_version = 2;
+        let v2_with_metadata = manifest_tree_digest(&v2).unwrap();
+        v2.directories.clear();
+        v2.files[0].xattrs.clear();
+        assert_eq!(
+            v2_with_metadata,
+            manifest_tree_digest(&v2).unwrap(),
+            "v2 digests must keep their old meaning"
+        );
+
+        // v1 likewise, and a v3 digest is never equal to a v2 one.
+        let mut v1 = manifest.clone();
+        v1.format_version = 1;
+        let v1_digest = manifest_tree_digest(&v1).unwrap();
+        v1.directories.clear();
+        v1.files[0].xattrs.clear();
+        assert_eq!(v1_digest, manifest_tree_digest(&v1).unwrap());
+        assert_ne!(base, v2_with_metadata, "v3 must not collide with v2");
+    }
+
+    fn manifest_with_xattr(name: &str, value: &str) -> PayloadManifest {
+        let mut file = digest_file("tool");
+        file.xattrs = vec![PayloadXattr {
+            name: name.into(),
+            value: value.into(),
+        }];
+        digest_only_manifest(3, vec![file], Vec::new())
+    }
+
+    #[test]
+    fn v3_rejects_unsupported_xattr_names_and_bounds() {
+        for name in [
+            "trusted.overlay.origin",
+            "security.selinux",
+            "user",
+            "user.",
+            "user.bad/name",
+            "user.bad name",
+            "system.posix_acl_other",
+            "",
+        ] {
+            let err = validate_payload(&manifest_with_xattr(name, "00"))
+                .expect_err(&format!("xattr name '{name}' must be rejected"));
+            assert!(
+                err.contains("xattr"),
+                "name '{name}': unexpected error: {err}"
+            );
+        }
+
+        // Upper-case hex would not round-trip through the on-disk lower-case
+        // encoding used by the digest.
+        assert!(validate_payload(&manifest_with_xattr("user.test", "AB")).is_err());
+        // Odd length is not a byte string.
+        assert!(validate_payload(&manifest_with_xattr("user.test", "abc")).is_err());
+
+        // Duplicate names in one entry.
+        let mut manifest = manifest_with_xattr("user.test", "00");
+        manifest.files[0].xattrs.push(PayloadXattr {
+            name: "user.test".into(),
+            value: "01".into(),
+        });
+        assert!(validate_payload(&manifest)
+            .unwrap_err()
+            .contains("more than once"));
+
+        // Value size is bounded (hex length is two characters per byte).
+        let mut manifest = manifest_with_xattr("user.test", "00");
+        manifest.files[0].xattrs[0].value = "0".repeat((MAX_XATTR_VALUE_BYTES + 1) * 2);
+        assert!(validate_payload(&manifest).unwrap_err().contains("larger"));
+
+        // ...and the count is bounded.
+        let mut manifest = manifest_with_xattr("user.test", "00");
+        manifest.files[0].xattrs = (0..MAX_XATTRS_PER_ENTRY + 1)
+            .map(|i| PayloadXattr {
+                name: format!("user.n{i}"),
+                value: "00".into(),
+            })
+            .collect();
+        assert!(validate_payload(&manifest).unwrap_err().contains("limit"));
+
+        // v1/v2 cannot carry v3 metadata: that would apply data the old digest
+        // does not cover.
+        let manifest = manifest_with_xattr("user.test", "00");
+        for version in [1, 2] {
+            let mut old = manifest.clone();
+            old.format_version = version;
+            assert!(validate_payload(&old)
+                .unwrap_err()
+                .contains("v3 is required"));
+            let mut dirs_only = digest_only_manifest(version, vec![digest_file("tool")], vec![]);
+            dirs_only.directories = vec![digest_dir("etc")];
+            assert!(validate_payload(&dirs_only)
+                .unwrap_err()
+                .contains("v3 is required"));
+        }
+    }
+
+    #[test]
+    fn v3_requires_declared_directories_and_rejects_collisions() {
+        // Every parent must be declared, otherwise the staged tree would gain
+        // a directory the signed digest does not name.
+        let missing = digest_only_manifest(3, vec![digest_file("etc/os-release")], Vec::new());
+        let err = validate_payload(&missing).unwrap_err();
+        assert!(
+            err.contains("requires a directory entry for 'etc'"),
+            "unexpected error: {err}"
+        );
+
+        let ok = digest_only_manifest(
+            3,
+            vec![digest_file("etc/os-release")],
+            vec![digest_dir("etc")],
+        );
+        validate_payload(&ok).unwrap();
+
+        // Duplicate directory entries.
+        let duplicate = digest_only_manifest(
+            3,
+            vec![digest_file("etc/os-release")],
+            vec![digest_dir("etc"), digest_dir("etc")],
+        );
+        assert!(validate_payload(&duplicate).is_err());
+
+        // The same path as a file and a directory.
+        let collision = digest_only_manifest(3, vec![digest_file("etc")], vec![digest_dir("etc")]);
+        assert!(validate_payload(&collision)
+            .unwrap_err()
+            .contains("both a file and a directory"));
+
+        // A file can never be an ancestor directory of a listed directory.
+        let ancestor =
+            digest_only_manifest(3, vec![digest_file("etc")], vec![digest_dir("etc/sub")]);
+        assert!(validate_payload(&ancestor)
+            .unwrap_err()
+            .contains("both a file and a directory"));
+
+        // A directory that nothing can traverse is rejected for the same
+        // reason a file without owner-read is: the updater re-hashes the tree.
+        let mut untraversable = digest_only_manifest(
+            3,
+            vec![digest_file("etc/os-release")],
+            vec![digest_dir("etc")],
+        );
+        untraversable.directories[0].mode = 0o400;
+        assert!(validate_payload(&untraversable)
+            .unwrap_err()
+            .contains("0o500"));
+
+        // Directory paths obey the file path rules.
+        let traversal = digest_only_manifest(
+            3,
+            vec![digest_file("etc/os-release")],
+            vec![digest_dir("../etc")],
+        );
+        assert!(validate_payload(&traversal)
+            .unwrap_err()
+            .contains("traversal"));
+    }
+
+    /// Probe whether this filesystem accepts `user.*` xattrs. Containers and
+    /// some kernel/filesystem pairs refuse them; a test that cannot set one
+    /// reports the skip instead of pretending to have checked it.
+    #[cfg(unix)]
+    fn user_xattrs_supported(root: &Path) -> bool {
+        let probe = root.join(".xattr-probe");
+        std::fs::write(&probe, b"probe").unwrap();
+        let result = write_xattrs(
+            &probe,
+            &[PayloadXattr {
+                name: "user.test".into(),
+                value: nilpkg::hex::encode(b"ok"),
+            }],
+        );
+        let _ = std::fs::remove_file(&probe);
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!(
+                    "[nilupd-test] skipping xattr round-trip: filesystem refused user.* ({error})"
+                );
+                false
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v3_apply_preserves_directory_mode_and_user_xattrs() {
+        let fx = fixture("xattr-apply");
+        if !user_xattrs_supported(&fx.root) {
+            return;
+        }
+
+        let payload = fx.root.join("payload");
+        let mut manifest = make_payload(
+            &payload,
+            &fx.signer,
+            "B",
+            &compute_sha256(&fx.initial),
+            1,
+            &[("etc/os-release", b"NAME=OnuronOS\n", 0o640)],
+        );
+        let dir_xattr = PayloadXattr {
+            name: "user.test".into(),
+            value: nilpkg::hex::encode(b"directory-value"),
+        };
+        let file_xattr = PayloadXattr {
+            name: "user.test".into(),
+            value: nilpkg::hex::encode(b"file-value"),
+        };
+        manifest.directories[0].mode = 0o750;
+        manifest.directories[0].xattrs = vec![dir_xattr.clone()];
+        manifest.files[0].xattrs = vec![file_xattr.clone()];
+        sign_payload(&mut manifest, &fx.signer);
+        write_manifest(&payload, &manifest);
+
+        let expected_digest = manifest_tree_digest(&manifest).unwrap();
+        apply_ok(&fx, &payload);
+        assert_eq!(active(&fx), "B");
+
+        let meta = read_slot_meta(&fx.install, "B").unwrap();
+        assert_eq!(meta.payload_format_version, 3);
+        assert_eq!(meta.image_sha256, expected_digest);
+        let tree = slot_dir(&fx.install, "B").join(&meta.tree);
+
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(tree.join("etc"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o750, "directory mode must be applied");
+        let file_mode = std::fs::metadata(tree.join("etc/os-release"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o640, "file mode must still be applied");
+
+        assert!(
+            read_xattrs(&tree.join("etc")).unwrap().contains(&dir_xattr),
+            "directory xattr did not survive the apply"
+        );
+        assert!(
+            read_xattrs(&tree.join("etc/os-release"))
+                .unwrap()
+                .contains(&file_xattr),
+            "file xattr did not survive the apply"
+        );
+
+        // A post-commit xattr change is detected by the v3 tree digest.
+        write_xattrs(
+            &tree.join("etc"),
+            &[PayloadXattr {
+                name: "user.test".into(),
+                value: nilpkg::hex::encode(b"changed"),
+            }],
+        )
+        .unwrap();
+        assert!(
+            verify_slot_tree(&fx.install, "B").is_err(),
+            "a changed directory xattr must invalidate the slot digest"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_fails_when_a_required_xattr_is_refused() {
+        let fx = fixture("xattr-refused");
+        let payload = fx.root.join("payload");
+        let mut manifest = make_payload(
+            &payload,
+            &fx.signer,
+            "B",
+            &compute_sha256(&fx.initial),
+            1,
+            &[("etc/os-release", b"NAME=OnuronOS\n", 0o644)],
+        );
+        // A one-byte capability value is never a valid v2/v3 capability: the
+        // kernel refuses it with EINVAL (or EPERM without CAP_SETFCAP). The
+        // apply must surface that rather than land a binary without its
+        // declared capability.
+        manifest.files[0].xattrs = vec![PayloadXattr {
+            name: CAPABILITY_XATTR.into(),
+            value: "00".into(),
+        }];
+        sign_payload(&mut manifest, &fx.signer);
+        write_manifest(&payload, &manifest);
+
+        let err = apply(&payload, &fx.install, &fx.keys).unwrap_err();
+        assert!(err.contains(CAPABILITY_XATTR), "unexpected error: {err}");
+        assert!(
+            err.contains("Could not set xattr"),
+            "the apply must fail on the xattr write, not later: {err}"
+        );
+        assert_eq!(active(&fx), "A", "a refused xattr must not flip the slot");
+    }
+
+    #[test]
+    fn v3_pack_manifest_without_xattrs_still_verifies_as_v3() {
+        // A v3 manifest whose files carry no xattrs and whose directories are
+        // empty is valid; the digest just has an empty `directories` list and
+        // still differs from v2.
+        let manifest = digest_only_manifest(3, vec![digest_file("tool")], Vec::new());
+        validate_payload(&manifest).unwrap();
+        let mut v2 = manifest.clone();
+        v2.format_version = 2;
+        assert_ne!(
+            manifest_tree_digest(&manifest).unwrap(),
+            manifest_tree_digest(&v2).unwrap()
+        );
+    }
+
+    #[test]
+    fn v2_canonical_signature_bytes_do_not_gain_v3_fields() {
+        // An already-signed v2 manifest is a JSON document with no `xattrs` or
+        // `directories` keys. Re-serializing it must reproduce those bytes
+        // exactly, or every v2 signature would fail after this change.
+        let json = format!(
+            r#"{{"format":"{PAYLOAD_FORMAT}","format_version":2,"name":"legacy","version":"2.0.0","target_slot":"B","current_image_sha256":"","target_device":"","rollback_index":3,"files":[{{"path":"etc/os-release","size":3,"sha256":"{}","mode":420,"uid":0,"gid":0}}]}}"#,
+            compute_sha256(b"abc")
+        );
+        let manifest: PayloadManifest = serde_json::from_str(&json).unwrap();
+        assert!(manifest.files[0].xattrs.is_empty());
+        assert!(manifest.directories.is_empty());
+        let canonical = String::from_utf8(manifest.canonical_bytes().unwrap()).unwrap();
+        assert_eq!(
+            canonical, json,
+            "a v2 manifest's signed bytes must not change"
+        );
+    }
+
+    #[test]
+    fn v3_manifest_serializes_directories_and_xattrs() {
+        let mut file = digest_file("etc/os-release");
+        file.xattrs = vec![PayloadXattr {
+            name: "user.flag".into(),
+            value: "01".into(),
+        }];
+        let mut directory = digest_dir("etc");
+        directory.xattrs = vec![PayloadXattr {
+            name: "user.dir".into(),
+            value: "02".into(),
+        }];
+        let manifest = digest_only_manifest(3, vec![file], vec![directory]);
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let parsed: PayloadManifest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed, manifest);
+        assert_eq!(parsed.directories[0].mode, 0o755);
     }
 }

@@ -546,7 +546,13 @@ fn main() {
             bound.store(true, Ordering::SeqCst);
             println!("[authd] [  OK  ] IPC Server listening on {}", bind_path);
 
+            let policy = nilsd::auth::load_default_policy();
             for mut sock in listener.incoming().flatten() {
+                // Biometric/passkey requests are privileged: deny peers that the
+                // IPC policy does not list for authd (C1 deny-by-default).
+                if !nilsd::auth::authorize_stream(&policy, "authd", &sock) {
+                    continue;
+                }
                 let svc = Arc::clone(&svc_ipc);
                 std::thread::spawn(move || {
                     while let Ok(frame) = Frame::read_from(&mut sock) {

@@ -128,7 +128,7 @@ NilLang Native App (.nil)
   DRM/KMS Modesetting & Page Flipping (Double / Triple Buffering)
        │
        ▼
-Hardware Screen (PinePhone / QEMU VirtIO-GPU / Real Mobile Panel)
+Hardware Screen (OnePlus 6T / QEMU VirtIO-GPU / Real Mobile Panel)
 ```
 
 ---

@@ -1,4 +1,4 @@
-﻿NilOS 1.7.0 Release Notes
+﻿Onuron OS 1.7.0 Release Notes
 ==========================
 - VLC Media Player integration
 - NilZar Browser with WebKit

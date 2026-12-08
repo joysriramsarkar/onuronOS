@@ -584,8 +584,12 @@ fn main() {
                 "\x1b[1;32m[inputd] [  OK  ]\x1b[0m IPC Server listening on /run/onuron/input.sock"
             );
 
+            let policy = nilsd::auth::load_default_policy();
             for stream in listener.incoming() {
                 if let Ok(mut sock) = stream {
+                    if !nilsd::auth::authorize_stream(&policy, "inputd", &sock) {
+                        continue;
+                    }
                     let tracker = Arc::clone(&tracker_ipc);
                     let queue = Arc::clone(&queue_ipc);
                     thread::spawn(move || {

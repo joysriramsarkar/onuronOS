@@ -265,8 +265,12 @@ fn main() {
                 bind_path
             );
 
+            let policy = nilsd::auth::load_default_policy();
             for stream in listener.incoming() {
                 if let Ok(mut sock) = stream {
+                    if !nilsd::auth::authorize_stream(&policy, "netd", &sock) {
+                        continue;
+                    }
                     thread::spawn(move || {
                         while let Ok(frame) = Frame::read_from(&mut sock) {
                             let resp = handle_ipc_request(&frame);
