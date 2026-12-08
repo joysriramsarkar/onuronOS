@@ -836,7 +836,12 @@ named reason (unsigned / bad signature / untrusted publisher / no trust store /
 no tooling), and `build/test_release_signing.py` proves the wiring end to end
 against `build/tests/fixtures/release/TEST-ONLY-NOT-A-RELEASE-KEY.*`.
 
-- The test seed is committed, public, and labelled as such. **Never** provision
+- No private key material is committed, not even a test one. The fixture keeps
+  only the public key and its trust-store copy; the test seed is derived from a
+  documented label at runtime. A committed key trips secret scanners and invites
+  someone to copy the pattern — never add a `*.seed` or PEM under
+  `build/tests/fixtures/`.
+- The fixture is explicitly named `TEST-ONLY-NOT-A-RELEASE-KEY`: never provision
   it on a device, point a product default at it, or treat a green CI run as
   release authorization.
 - No release key exists yet; the ceremony (offline/HSM, provenance, revocation,
