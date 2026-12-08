@@ -69,6 +69,21 @@ media lives under `storage/home/joy/{Music,Videos}` only, and no log files are
 tracked. `storage/` stays in `.gitignore`; the seed files are force-added
 deliberately.
 
+### Running the simulator from the WSL share
+
+`run-simulator.bat` is designed to be double-clicked from a
+`\\wsl.localhost\...` checkout:
+
+- `cmd.exe` cannot use a UNC path as its current directory, so the script uses
+  `pushd` (which maps a temporary drive) instead of `cd /d`.
+- It uses a **Windows** `cargo` when one exists. The cargo inside WSL cannot
+  build or launch `nilsim`: it is a Windows GUI binary.
+- With no Windows toolchain it launches a prebuilt
+  `%LOCALAPPDATA%\OnuronOS\nilsim\nilsim.exe` (the CI artifact
+  `nilsim-windows-x64`). Copy that artifact there if the file is missing.
+- The simulator needs the Microsoft Edge WebView2 runtime.
+
+
 ## Reference material, not built
 
 - `hal/` — C reference HAL shims (`libnilhal_{light,camera,fp}.so`) loaded by
