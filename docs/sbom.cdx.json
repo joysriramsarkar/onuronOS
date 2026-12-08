@@ -63,6 +63,19 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:cargo/argon2@0.5.3",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "3c3610892ee6e0cbce8ae2700349fcf8f98adb0dbfbee85aec3c9179d29cc072"
+        }
+      ],
+      "name": "argon2",
+      "purl": "pkg:cargo/argon2@0.5.3",
+      "type": "library",
+      "version": "0.5.3"
+    },
+    {
       "bom-ref": "pkg:cargo/ash@0.37.3+1.3.251",
       "hashes": [
         {
@@ -130,6 +143,19 @@
       "version": "0.22.1"
     },
     {
+      "bom-ref": "pkg:cargo/base64ct@1.8.3",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+        }
+      ],
+      "name": "base64ct",
+      "purl": "pkg:cargo/base64ct@1.8.3",
+      "type": "library",
+      "version": "1.8.3"
+    },
+    {
       "bom-ref": "pkg:cargo/bitflags@1.3.2",
       "hashes": [
         {
@@ -154,6 +180,19 @@
       "purl": "pkg:cargo/bitflags@2.13.1",
       "type": "library",
       "version": "2.13.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/blake2@0.10.6",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "46502ad458c9a52b69d4d4d32775c788b7a1b85e8bc9d482d92250fc0e3f8efe"
+        }
+      ],
+      "name": "blake2",
+      "purl": "pkg:cargo/blake2@0.10.6",
+      "type": "library",
+      "version": "0.10.6"
     },
     {
       "bom-ref": "pkg:cargo/block-buffer@0.10.4",
@@ -1818,6 +1857,19 @@
       "purl": "pkg:cargo/parking_lot_core@0.9.12",
       "type": "library",
       "version": "0.9.12"
+    },
+    {
+      "bom-ref": "pkg:cargo/password-hash@0.5.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "346f04948ba92c43e8469c1ee6736c7563d71012b17d40745260fe106aac2166"
+        }
+      ],
+      "name": "password-hash",
+      "purl": "pkg:cargo/password-hash@0.5.0",
+      "type": "library",
+      "version": "0.5.0"
     },
     {
       "bom-ref": "pkg:cargo/percent-encoding@2.3.2",

@@ -49,7 +49,6 @@ fn default_ttl() -> u32 {
     300
 }
 
-
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 pub struct DnsCacheEntry {
     pub ip: Ipv4Addr,
@@ -322,9 +321,7 @@ impl DnsService {
     /// Answer one framed IPC request. Pure enough to unit-test without a socket.
     pub fn handle_frame(&self, frame: &Frame) -> Frame {
         match frame.message_type {
-            MSG_PING => {
-                Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec())
-            }
+            MSG_PING => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
             DNS_RESOLVE => match frame.parse_json::<DnsResolveRequest>() {
                 Ok(req) => {
                     let ip = self.resolve(&req.domain, now_secs());
@@ -337,9 +334,10 @@ impl DnsService {
                         },
                     )
                 }
-                Err(e) => {
-                    nilsd::ipc::error_frame(frame.request_id, format!("invalid resolve payload: {e}"))
-                }
+                Err(e) => nilsd::ipc::error_frame(
+                    frame.request_id,
+                    format!("invalid resolve payload: {e}"),
+                ),
             },
             DNS_INSERT_CACHE => match frame.parse_json::<DnsInsertRequest>() {
                 Ok(req) => match req.ip.parse::<Ipv4Addr>() {
@@ -356,15 +354,14 @@ impl DnsService {
                         format!("invalid IPv4 address: {e}"),
                     ),
                 },
-                Err(e) => {
-                    nilsd::ipc::error_frame(frame.request_id, format!("invalid insert payload: {e}"))
-                }
+                Err(e) => nilsd::ipc::error_frame(
+                    frame.request_id,
+                    format!("invalid insert payload: {e}"),
+                ),
             },
-            DNS_STATS | MSG_STATUS_REQUEST => nilsd::ipc::json_frame(
-                DNS_STATS_RESULT,
-                frame.request_id,
-                &self.get_stats(),
-            ),
+            DNS_STATS | MSG_STATUS_REQUEST => {
+                nilsd::ipc::json_frame(DNS_STATS_RESULT, frame.request_id, &self.get_stats())
+            }
             other => nilsd::ipc::error_frame(
                 frame.request_id,
                 format!("unknown dnsd message type {other:#06x}"),
@@ -501,7 +498,9 @@ mod ipc_tests {
     #[test]
     fn resolve_hosts_and_cache_insert_over_frames() {
         let svc = DnsService::new();
-        let req = DnsResolveRequest { domain: "localhost".to_string() };
+        let req = DnsResolveRequest {
+            domain: "localhost".to_string(),
+        };
         let resp = svc.handle_frame(&Frame::with_json(DNS_RESOLVE, 1, &req).unwrap());
         assert_eq!(resp.message_type, DNS_RESOLVE_RESULT);
         let result: DnsResolveResult = resp.parse_json().unwrap();
@@ -516,7 +515,9 @@ mod ipc_tests {
         let resp = svc.handle_frame(&Frame::with_json(DNS_INSERT_CACHE, 2, &insert).unwrap());
         assert_eq!(resp.message_type, DNS_INSERT_RESULT);
 
-        let req = DnsResolveRequest { domain: "example.test".to_string() };
+        let req = DnsResolveRequest {
+            domain: "example.test".to_string(),
+        };
         let result: DnsResolveResult = svc
             .handle_frame(&Frame::with_json(DNS_RESOLVE, 3, &req).unwrap())
             .parse_json()

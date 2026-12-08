@@ -1,3 +1,5 @@
-;; policy/50-media.cil — Media & Camera Domains
-(type camerad_t)
-(type audiod_t)
+;; policy/50-media.cil — Media and camera domains.
+;;
+;; Deliberately empty (ADR-0031). audiod and camerad are supervised by nilinit
+;; but their device access (/dev/snd, /dev/video*) has not been audited against
+;; a real device, so no domain is claimed here yet.

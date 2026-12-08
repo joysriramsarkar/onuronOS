@@ -1,2 +1,6 @@
-;; policy/31-android-bridge.cil — Android Container IPC Rules
-(type nilandroidd_t)
+;; policy/31-android-bridge.cil — Android compatibility domain.
+;;
+;; Deliberately deferred (ADR-0031). The compatibility layer runs a container
+;; whose kernel (binderfs) and userspace are not yet part of the native boot
+;; (ADR-0017), so declaring a nilandroidd_t domain with guessed permissions
+;; would be a skeleton again. No Android type is part of this policy yet.

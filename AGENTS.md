@@ -326,14 +326,18 @@ and do not print the access token. ADR-0015 owns these decisions.
 ### NilLang behaviour lives in the app, not the VM
 
 The VM no longer knows any control id. `on <event> { ... }` is parsed into
-handlers (assignment, `native <decl>`, `if/else`, `while`, `return`; expressions
-with `len/int/str/upper/lower/now`), and `dispatch_event` matches the control id
-against the handler name. User functions (`func name(a, b) { ... }`) are called
-from expressions; parameters are local to the call, everything else assigns app
-state. One shared 16384-statement budget bounds loops **and** the whole call
-tree; call depth is capped at 32. Adding behaviour means editing the `.nil`
-source — never adding another branch to the VM. A handler that starts and fails
-returns `false` and sets `NilVM::last_error`; partial state is not rolled back,
+handlers (assignment, `let` locals, `native <decl>`, `if/else`, `while`,
+`break`/`continue`, `return`; expressions with `len/int/str/upper/lower/now`),
+and `dispatch_event` matches the control id against the handler name. User
+functions (`func name(a, b) { ... }`) are called from expressions; parameters
+are local to the call, everything else assigns app state. Locals live in call
+frames, never in persisted state; a block's `let` stops being visible when the
+block ends. `break`/`continue` are only parsed inside a lexical loop — a callee
+cannot break its caller's loop. One shared 16384-statement budget bounds loops
+**and** the whole call tree; call depth is capped at 32. Adding behaviour means
+editing the `.nil` source — never adding another branch to the VM. A handler
+that starts and fails returns `false` and sets `NilVM::last_error` with
+line/column; partial state is not rolled back,
 so do not treat a `false` dispatch as "nothing happened". ADR-0016 owns this.
 
 Do not print invented system facts either: the simulator terminal's `free` and
@@ -349,7 +353,11 @@ test boots (Alpine `vmlinuz-virt`, pinned in `targets/qemu-x86_64/target.toml`)
 `binderfs_mount=FAIL errno=19` and exits 77. cgroup2, mount namespaces and PID
 namespaces already pass on it. A container claim therefore requires the kernel
 from `build/android/build-binderfs-kernel.sh`, and the probe must print READY
-(exit 0) before the compatibility layer is described as working. Two traps:
+(exit 0) before the compatibility layer is described as working. That kernel now
+exists and the probe prints READY (6.6.110, all checks OK;
+`docs/evidence/android/binderfs-probe.md`), with the kernel.org tarball SHA-256
+pinned in the script. This proves the **kernel contract only** — no Android
+userspace, no supervised container boot. Two traps:
 `BINDER_CTL_ADD` is `_IOWR('b', 1, …)` (nr 1, not 3), and
 `CONFIG_ANDROID_BINDER_DEVICES="binder"` pre-creates the device at mount, so
 `EEXIST` is success, not failure. The probe boots a single static PID 1 — it is
@@ -485,16 +493,26 @@ Do not add a Wayland crate here without the maintainer deciding to drop that gat
 
 Implemented and tested: framing, `wl_display`, `wl_registry`, `wl_compositor`,
 `wl_surface`, `wl_shm`/`wl_shm_pool`/`wl_buffer` (ARGB8888, XRGB8888),
-`wl_callback`, `wl_output`, `wl_seat`, `wl_touch`, SCM_RIGHTS passing, and
-`wl_display.error` before close. `wayland/compose.rs` blends committed surfaces
-on the CPU into the existing DRM present path. `wayland/client.rs` exposes
-`SurfaceProducer`, which is what a surface producer (including a future Android
-bridge) uses.
+`wl_callback`, `wl_output`, `wl_seat` (capabilities), `wl_touch`, and now
+`wl_pointer` (enter/leave/motion/button/axis/frame), `wl_keyboard` (XKB v1
+keymap over SCM_RIGHTS, key/modifiers with monotonic seat serials), the xdg-shell
+core (`xdg_wm_base`/`xdg_surface`/`xdg_toplevel`, ADR-0026) and a minimal
+`xdg_popup` with `popup_done` (ADR-0030). `wayland/compose.rs` blends committed
+surfaces on the CPU into the existing DRM present path. `wayland/client.rs`
+exposes `SurfaceProducer`. Input enters through
+`WaylandServer::inject_pointer/inject_key`; nothing in the compositor reads
+`/dev/input` (that is `services/inputd`).
 
 Not implemented, so do not claim it: `linux-dmabuf` (no GPU buffer import —
-every frame must be copied to `wl_shm`), `xdg-shell`, `wl_region` clipping,
-damage-limited redraw, `wl_pointer`/`wl_keyboard` events, subsurfaces. A stock
-GTK/Qt application will not run against this. No physical panel has run it.
+every frame must be copied to `wl_shm`), subsurfaces, `xdg-decoration`, cursor
+rendering, pointer/keyboard grabs, key repeat, enforced opaque/input regions,
+non-1 `buffer_scale` rendering, and popups are not composited as separate
+layers. `wl_region` and damage-limited redraw *are* implemented (ADR-0034):
+damage is coalesced into disjoint rectangles, clamped through the same scaling
+math as the blit, and the full-redraw fallbacks are documented — do not
+reintroduce a "redraw everything on every commit" path, and keep the
+byte-equality test when touching `compose.rs`. No stock GTK/Qt/winit client has
+been run against this, and no physical panel has run it.
 
 Two bugs worth remembering, because both were found by tests rather than by
 reading the code:
@@ -703,6 +721,127 @@ idempotent lock → wrong PIN refused → correct PIN re-unlock, plus a
 default-path lock before the reboot phase. `nilkeyd fscrypt lock` with the
 default target list also scrubs `/run/nilos/master.key`; a `--dir` subset leaves
 it and says so.
+
+### Key derivation: versioned records, fail closed
+
+PIN verification is Argon2id (`v2$argon2id$m=19456,t=2,p=1$<salt>$<hash>`);
+`nilkeyd` records name their KDF (`kdf`/`kdf_params`) so old PBKDF2-SHA256
+records still unwrap, and `nilpkg` writes `enc3$` while still decrypting
+`enc2$`. Three rules:
+
+- Parameters live in the record and are bounds-checked before derivation
+  (`m` 8192–262144 KiB, `t` 1–32, `p` 1–8, `m*t <= 1_000_000`); a hostile
+  record must fail fast, never hang the device.
+- A v1/legacy record verifies once and returns `VerifiedNeedsMigration`; the
+  caller rewrites it. `unwrap_master_key` stays pure and never rewrites (a test
+  pins that), and migration proves the new record decrypts before writing.
+- A 4–8 digit PIN is still at most 10^8 candidates and there is no TEE.
+  Argon2id raises the attack cost; it does not make the PIN strong. The
+  failed-attempt backoff is process-local and only the lockscreen uses it.
+
+### HAL provenance: a placeholder is never "Available"
+
+`runtime/nilhal` reports
+`HalValue<T> { Available, Simulated, Unavailable }`. Panel geometry is parsed
+from `/sys/class/drm/*/modes` (connected connector) or
+`/sys/class/graphics/fb0/virtual_size`; brightness from
+`/sys/class/backlight/*`. If the read fails the value is `Unavailable`, never a
+hardcoded 1080×2400 or 80. `LinuxInput` decodes real evdev records; an empty
+poll means nothing is pending, not that a device produced input. `nilui-gpu`
+still owns the DRM present path, so `present_frame` stays
+`BackendUnavailable` by design.
+
+### Build manifest: required means required
+
+`build/build.sh` execs `build/build.py`. `targets/*/target.toml` carries
+`[binaries] required/optional`; a missing or wrong-ELF-architecture required
+binary aborts before kernel download, and `build_manifest.json` records
+per-binary `present`/`sha256` plus `not_run` verification statuses with a
+reason. `runtime/nilrt` is a library, not a shipped executable — do not re-add
+it to the required list.
+
+### Reference device: one image, one phone
+
+`targets/oneplus-fajita/` is the only device image. It is for the OnePlus 6T
+(`fajita`, SDM845) and will not boot `enchilada`, carrier variants or any other
+SDM845 phone: the DTB, partition layout and bootloader policy are per-device.
+
+- `build/fajita/mkbootimg.py` is the canonical packer (Android header v2,
+  4096-byte pages, SHA-1 `id` over kernel/ramdisk/second/recovery_dtbo/dtb,
+  deterministic). It has a `--verify` mode; a produced image must round-trip.
+- `build/fajita/build_fajita.py` refuses to produce anything without a kernel
+  tree, toolchain, DTB, rootfs and firmware. `flashing_allowed` stays `false`
+  and `build_manifest.json` records `device_boot: not_run` until a phone
+  actually boots. Never hand-edit that field.
+- `flash-fajita.sh` is a dry-run by default and needs `--confirm`, `--slot`, a
+  matching sha256 **and** `flashing_allowed=true` to write.
+- No `vbmeta.img` is built, and disabling verity is not a verified-boot design.
+  Partition sizes are not GPT reads — get them with
+  `fastboot getvar partition-size:<name>`.
+- The upstream DTS uses **Synaptics RMI4** touch (`rmi4_f12`), not Goodix. The
+  stale Goodix claim reappears in old docs; correct it, do not copy it.
+
+### SELinux: compile, then enforce — never claim either early
+
+`security/selinux/policy/*.cil` compiles with `secilc` into `policy.33`
+(`build.sh --check` prints the size and hash; it is deterministic). The policy
+has a real `classorder`, `system_u`/`system_r`/`object_r`, `kernel`/`security`/
+`unlabeled` SIDs, `fsuse`/`genfscon` for the mounted filesystems, and `init_t`
+plus `nild_t`/`inputd_t`/`netd_t`/`powerd_t`/`nilkeyd_t` with exec transitions
+and generated `file_contexts`. Rules:
+
+- Grants are source-derived, not AVC-derived: there has been **no enforcing
+  boot**, no `setfiles` over the rootfs, and the image still passes
+  `onuron.selinux=off`. Do not describe the policy as enforced.
+- No unconfined user/role/domain, no `allow *`, no permissive domain.
+  `secilc` rejects more than 32 permissions in one class, which is why
+  `capability` and `capability2` are split.
+- Adding a domain means adding its `filecon`, its `typetransition` and an
+  entrypoint rule; a service with no domain is a known gap, not an allowed one.
+- MCS/MLS is `s0` only because per-app categories do not exist yet.
+
+### Alap: a framework with a contract, not a label
+
+`alap` owns app lifecycle, routing, component tree and state. Its transitions go
+through one table; an illegal transition returns `LifecycleError` and changes
+nothing. `HostRuntime` is how the host learns about foreground/background/exit —
+`alap` must not depend on `nilrt`, the shell or `nilui-gpu`
+(`alap/tests/boundaries.rs` parses the manifests and fails if it does).
+
+State is persisted as `onuron.alap.state` v1: deterministic JSON, atomic
+temp+fsync+rename with `0600`, and a restore that rejects corrupt or unknown
+versions instead of resetting a user's data. Saving/restoring is explicit; there
+is no automatic migration, background execution, notification API or permission
+prompt yet (ADR-0033). Do not describe `Paused` as a suspended process.
+
+### NilLang: one capability table, bounded values
+
+`runtime/nillang/src/capabilities.rs` is the only native-op → permission/caller
+map. The VM must consult it; do not add a second prefix list in `vm.rs` or a
+new `match` arm. Exact rows beat prefix rows (`db.read` is `storage.read`
+although `db.` is `storage.write`). `nilc capabilities [--json]` prints it, and
+`runtime/nillang/tests/capability_matrix.rs` fails if an app's `@Native` op has
+no row or its `manifest.json` omits the resolved permission.
+
+The VM returns typed errors for i64 overflow (`Overflow`) and for strings above
+1 MiB (`ValueTooLarge`) — a statement budget bounds steps, not bytes, so
+`while true { s = s + s }` used to grow without limit. Keep both limits. The
+fuzz smoke test (`tests/fuzz_smoke.rs`) is deterministic and bounded; it is not
+coverage-guided and does not replace a `cargo-fuzz` target.
+
+### Release signatures: the gate is real, the key is not
+
+`build/check-release.py --require-signature` turns every SKIP into a FAIL with a
+named reason (unsigned / bad signature / untrusted publisher / no trust store /
+no tooling), and `build/test_release_signing.py` proves the wiring end to end
+against `build/tests/fixtures/release/TEST-ONLY-NOT-A-RELEASE-KEY.*`.
+
+- The test seed is committed, public, and labelled as such. **Never** provision
+  it on a device, point a product default at it, or treat a green CI run as
+  release authorization.
+- No release key exists yet; the ceremony (offline/HSM, provenance, revocation,
+  trust-store provisioning) is a human process, not a CI step.
+- Do not add a flag that skips signature verification.
 
 ### Updates: a signed file list, not an archive
 

@@ -101,12 +101,15 @@ cargo test -p nilrt
 ## Lockscreen PIN is hashed, not plaintext
 
 - The device PIN was written to `/data/nilos/pin_hash` in cleartext and
-  compared with `==`. It is now stored as a `v1$iterations$salt$hash` record:
-  16-byte random salt, SHA-256 stretched 100,000 rounds, constant-time
-  comparison (`shell/src/pin.rs`).
+  compared with `==`. It is now stored as
+  `v2$argon2id$m=19456,t=2,p=1$<salt_hex>$<hash_hex>`: 16-byte random salt,
+  32-byte Argon2id tag with record-encoded parameters, constant-time comparison
+  (`shell/src/pin.rs`).
 - The file is written owner-only (`0o600`) on Unix.
-- Legacy plaintext files still unlock once, then are transparently re-hashed so
-  no device is bricked by the migration.
+- `v1$…` (iterated SHA-256) and legacy plaintext files still unlock once, then
+  are rewritten as v2 records so no device is bricked by the migration.
+- Failed attempts back off by a tested schedule (0 s, 0 s, 30 s, 5 min, then a
+  30 min cap); the wait is process-local.
 - OOBE now enforces 4–8 digits in code, not just in the prompt.
 
 ```sh
@@ -207,10 +210,12 @@ automated Linux/QEMU boot smoke test and persistent data harness now passing gre
 - **Soak (F3):** 10,000-iteration supervision bookkeeping test; not the
   24-hour QEMU run.
 
-- **Key encryption (`pkg/nilpkg/src/keymgmt.rs`):** upgraded to `enc2$`
-  (PBKDF2-HMAC-SHA256 100k rounds + Encrypt-then-MAC 32-byte HMAC-SHA256 over
-  salt and ciphertext, constant-time tag verification, RFC 4231 / RFC 6070
-  vector tests), while preserving read compatibility for legacy `enc1$` keys.
+- **Key encryption (`pkg/nilpkg/src/keymgmt.rs`):** `enc3$` uses Argon2id
+  (m=19456 KiB, t=2, p=1, record-encoded) plus Encrypt-then-MAC 32-byte
+  HMAC-SHA256 over params, salt and ciphertext, with constant-time tag
+  verification. Legacy `enc2$` (PBKDF2-HMAC-SHA256 100k rounds) and `enc1$`
+  keys still decrypt; malformed or out-of-range parameters are rejected before
+  deriving.
 - **OTA HTTPS fetch (`services/nilupd/src/fetch.rs` + `nilupd fetch`):**
   downloads `update.json` over HTTPS (TLS validation always on), verifies the
   Ed25519 signature and publisher trust before streaming the image payload,

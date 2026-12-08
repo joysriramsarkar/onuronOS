@@ -439,20 +439,16 @@ impl NilTraceService {
     /// Answer one framed IPC request. Pure enough to unit-test without a socket.
     pub fn handle_frame(&self, frame: &Frame) -> Frame {
         match frame.message_type {
-            MSG_PING => {
-                Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec())
-            }
+            MSG_PING => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
             TRACE_START => {
                 let categories = frame
                     .parse_json::<TraceStartRequest>()
                     .map(|req| req.categories)
                     .unwrap_or_default();
                 match self.start_tracing(&categories) {
-                    Ok(()) => nilsd::ipc::json_frame(
-                        TRACE_STATUS,
-                        frame.request_id,
-                        &self.get_status(),
-                    ),
+                    Ok(()) => {
+                        nilsd::ipc::json_frame(TRACE_STATUS, frame.request_id, &self.get_status())
+                    }
                     Err(e) => nilsd::ipc::error_frame(frame.request_id, e),
                 }
             }
@@ -518,7 +514,9 @@ fn main() {
     {
         let svc = Arc::clone(&service);
         std::thread::spawn(move || {
-            nilsd::ipc::serve("niltrace", TRACE_SOCK_PATH, move |frame| svc.handle_frame(frame))
+            nilsd::ipc::serve("niltrace", TRACE_SOCK_PATH, move |frame| {
+                svc.handle_frame(frame)
+            })
         });
     }
 
@@ -602,7 +600,9 @@ mod ipc_tests {
             .unwrap();
         assert!(!status.active);
 
-        let req = TraceMarkRequest { tag: "ui-frame".to_string() };
+        let req = TraceMarkRequest {
+            tag: "ui-frame".to_string(),
+        };
         let resp = svc.handle_frame(&Frame::with_json(TRACE_MARK, 2, &req).unwrap());
         assert_eq!(resp.message_type, TRACE_MARK_RESULT);
         let result: TraceMarkResult = resp.parse_json().unwrap();

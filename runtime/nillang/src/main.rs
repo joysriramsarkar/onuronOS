@@ -9,6 +9,29 @@ fn print_usage() {
     println!("  nilc check <source.nil>             Validate syntax");
     println!("  nilc compile <source.nil> -o <out>  Compile to bytecode (.nib)");
     println!("  nilc run <source.nil | pkg.nib>     Execute application");
+    println!("  nilc capabilities [--json]          Print the native-operation capability matrix");
+}
+
+/// Reads a file or reports the reason on stderr. A missing/unreadable input is
+/// not a panic and never looks like a successful compile.
+fn read_file(path: &str) -> Vec<u8> {
+    match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("[nilc] cannot read {path}: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn read_source(path: &str) -> String {
+    match fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(e) => {
+            eprintln!("[nilc] cannot read {path}: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn main() {
@@ -24,7 +47,7 @@ fn main() {
                 eprintln!("[nilc] Missing source file");
                 std::process::exit(1);
             }
-            let src = fs::read_to_string(&args[2]).expect("read source file");
+            let src = read_source(&args[2]);
             match nillang::Parser::new(&src).parse() {
                 Ok(prog) => {
                     println!(
@@ -46,7 +69,7 @@ fn main() {
                 std::process::exit(1);
             }
             let src_path = &args[2];
-            let src = fs::read_to_string(src_path).expect("read source file");
+            let src = read_source(src_path);
             let app_name = Path::new(src_path)
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -69,6 +92,20 @@ fn main() {
                 }
             }
         }
+        "capabilities" => {
+            let json = args.iter().skip(2).any(|arg| arg == "--json");
+            if json {
+                match nillang::capabilities::matrix_json() {
+                    Ok(text) => println!("{text}"),
+                    Err(e) => {
+                        eprintln!("[nilc] {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                print!("{}", nillang::capabilities::matrix_table());
+            }
+        }
         "run" => {
             if args.len() < 3 {
                 eprintln!("[nilc] Missing target file");
@@ -76,17 +113,29 @@ fn main() {
             }
             let path = &args[2];
             let bytes = if path.ends_with(".nil") {
-                let src = fs::read_to_string(path).expect("read source file");
+                let src = read_source(path);
                 let app_name = Path::new(path)
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("app");
-                nillang::compile_source(&src, app_name).expect("compile source")
+                match nillang::compile_source(&src, app_name) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        eprintln!("[nilc] Compilation failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
             } else {
-                fs::read(path).expect("read bytecode")
+                read_file(path)
             };
 
-            let mut vm = nillang::load_package(&bytes).expect("load bytecode");
+            let mut vm = match nillang::load_package(&bytes) {
+                Ok(vm) => vm,
+                Err(e) => {
+                    eprintln!("[nilc] Bytecode Error: {e}");
+                    std::process::exit(1);
+                }
+            };
             println!(
                 "[nilc] Executing native NilLang app: {}",
                 vm.package.app_name

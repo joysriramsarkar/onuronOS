@@ -10,15 +10,20 @@
 // Environment:
 //   XDG_RUNTIME_DIR   where `wayland-0` is created when --socket is not given
 //
+// `--input-demo` injects one pointer and keyboard burst into the first surface
+// a client commits. It is a development/CI driver for the same
+// `WaylandServer::inject_*` functions `services/inputd` will call; it reads no
+// device.
+//
 // Exit codes:
 //   0  ran to completion
 //   2  ran, but no panel was reached (offscreen backend); frames were still
 //      composited, they just had nowhere to go
 
-
 #[cfg(unix)]
 mod imp {
-    use nilui_gpu::wayland::compose::{composite, Layout};
+    use nilui_gpu::wayland::compose::{Compositor, Layout};
+    use nilui_gpu::wayland::input::{KeyInput, PointerInput};
     use nilui_gpu::wayland::server::{default_socket_path, OutputInfo, WaylandServer};
     use nilui_gpu::KmsPresenter;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +39,8 @@ mod imp {
         layout: Layout,
         /// Composite and present once, then exit. Useful for CI and smoke tests.
         once: bool,
+        /// Inject one pointer/keyboard burst into the first committed surface.
+        input_demo: bool,
     }
 
     fn parse_args() -> Result<Args, String> {
@@ -43,6 +50,7 @@ mod imp {
             height: 2400,
             layout: Layout::Fullscreen,
             once: false,
+            input_demo: false,
         };
         let mut it = std::env::args().skip(1);
         while let Some(a) = it.next() {
@@ -74,10 +82,11 @@ mod imp {
                     };
                 }
                 "--once" => args.once = true,
+                "--input-demo" => args.input_demo = true,
                 "--help" | "-h" => {
                     println!(
                         "wayland_compositor [--socket PATH] [--width N] [--height N] \
-                         [--layout fullscreen|tiled] [--once]"
+                         [--layout fullscreen|tiled] [--once] [--input-demo]"
                     );
                     std::process::exit(0);
                 }
@@ -227,10 +236,17 @@ mod imp {
         // backgrounded process has stdin at EOF and would exit immediately.
         let stop = Arc::new(AtomicBool::new(false));
         install_signal_handler(Arc::clone(&stop));
+        // State this only once the loop is about to poll. A test that waits for
+        // the socket file alone can race the presenter's device probing: a
+        // short-lived client can commit and destroy its surface before the loop
+        // ever drains, which looks like a dropped frame.
+        println!("[   OK   ] event loop ready");
 
         let mut last_generation = u64::MAX;
+        let mut compositor = Compositor::default();
         let mut presented = 0u64;
         let mut reached_panel = false;
+        let mut demo_done = false;
         let wake = server.wake_handle();
 
         loop {
@@ -269,6 +285,58 @@ mod imp {
                 );
             }
 
+            // A development input source. `services/inputd` owns evdev and will
+            // call these same functions; this flag only exists so the CI run can
+            // prove the injection path end to end through a real binary. It
+            // reads no device and is off unless asked for.
+            if args.input_demo && !demo_done {
+                if let Some(frame) = frames.last() {
+                    let target = frame.key;
+                    let burst = server
+                        .inject_pointer(PointerInput::Enter {
+                            target,
+                            x: 10.5,
+                            y: 20.25,
+                        })
+                        .and_then(|_| {
+                            server.inject_pointer(PointerInput::Motion { x: 12.0, y: 22.0 })
+                        })
+                        .and_then(|_| {
+                            server.inject_pointer(PointerInput::Button {
+                                button: 0x110,
+                                pressed: true,
+                            })
+                        })
+                        .and_then(|_| {
+                            server.inject_pointer(PointerInput::Button {
+                                button: 0x110,
+                                pressed: false,
+                            })
+                        })
+                        .and_then(|_| {
+                            server.inject_key(KeyInput::Key {
+                                keycode: 30,
+                                pressed: true,
+                            })
+                        })
+                        .and_then(|_| {
+                            server.inject_key(KeyInput::Key {
+                                keycode: 30,
+                                pressed: false,
+                            })
+                        });
+                    match burst {
+                        Ok(()) => println!(
+                            "[  INFO  ] input demo: injected pointer and key events into client {} surface {}",
+                            target.client, target.object
+                        ),
+                        // A dead client must not take the compositor down.
+                        Err(e) => eprintln!("[  WARN  ] input demo could not deliver: {e}"),
+                    }
+                    demo_done = true;
+                }
+            }
+
             // Only recomposite when something actually changed, so an idle
             // compositor does not burn CPU redrawing an identical frame.
             if generation != last_generation {
@@ -276,11 +344,11 @@ mod imp {
 
                 presenter.acquire_next_slot();
                 let back = presenter.back_buffer_mut();
-                back.clear(0xFF000000);
-                let drawn = {
-                    let st = state.lock().unwrap_or_else(|e| e.into_inner());
-                    composite(back, &st, args.layout)
+                let outcome = {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    compositor.composite(back, &mut st, args.layout)
                 };
+                let drawn = outcome.surfaces;
 
                 let stats = presenter.present_frame();
                 presented += 1;
@@ -291,6 +359,19 @@ mod imp {
                     "[  INFO  ] frame {}: {} surface(s) | {:.2}ms | {}",
                     stats.frame_index, drawn, stats.frame_time_ms, stats.backend
                 );
+                if std::env::var_os("ONURON_TRACE").is_some() {
+                    let s = outcome.stats;
+                    println!(
+                        "[ trace ] damage: full={} damaged={}/{} px \
+                         frames={} full_redraws={} avg_damage={:.1}%",
+                        outcome.full_redraw,
+                        outcome.damaged_pixels,
+                        outcome.total_pixels,
+                        s.frames,
+                        s.full_redraws,
+                        s.damaged_fraction() * 100.0,
+                    );
+                }
             }
 
             if args.once && presented > 0 {

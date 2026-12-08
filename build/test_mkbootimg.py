@@ -175,7 +175,19 @@ class TestMkBootImg(unittest.TestCase):
                 parsed = mkbootimg.parse_boot_img(f.read())
             self.assertEqual(parsed["board_name"], "fajita")
             self.assertEqual(parsed["page_size"], 4096)
-            self.assertIn("androidboot.hardware=qcom", parsed["cmdline"])
+            # The canonical fajita spec (not a hard-coded Android cmdline) is the
+            # source of truth shared by both boot image tools.
+            import tomllib
+
+            spec_path = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "targets",
+                "oneplus-fajita",
+                "target.toml",
+            )
+            with open(spec_path, "rb") as f:
+                expected_cmdline = tomllib.load(f)["bootimg"]["cmdline"]
+            self.assertEqual(parsed["cmdline"], expected_cmdline)
 
     def test_cli_profile_conflicting_arg_fails(self):
         with tempfile.TemporaryDirectory() as tmpdir:

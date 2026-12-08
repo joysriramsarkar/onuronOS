@@ -1,6 +1,7 @@
-﻿// runtime/nillang/src/vm.rs — Execution Virtual Machine for NilLang
-use crate::ast::{AppDef, BinOp, Expr, NativeDecl, Stmt, UIElement, UnOp};
+// runtime/nillang/src/vm.rs — Execution Virtual Machine for NilLang
+use crate::ast::{AppDef, BinOp, Expr, NativeDecl, Span, Stmt, UIElement, UnOp};
 use crate::bytecode::CompiledPackage;
+use crate::capabilities::{self, Caller};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -12,11 +13,44 @@ pub const MAX_HANDLER_STEPS: usize = 16_384;
 /// User function calls may nest this deep before the VM refuses, so a runaway
 /// recursion is an error rather than a stack overflow.
 pub const MAX_CALL_DEPTH: usize = 32;
+/// Ceiling on a string produced by `+`, `upper`/`lower`, so `s = s + s` in a
+/// loop is a typed error instead of memory exhaustion. Host-provided state is
+/// trusted input and is not re-measured.
+pub const MAX_VALUE_BYTES: usize = 1024 * 1024;
 
 /// What executing a block produced.
 enum Flow {
     Next,
     Return(Value),
+    /// `break` reached an enclosing loop.
+    Break,
+    /// `continue` reached an enclosing loop.
+    Continue,
+}
+
+/// The budget for one dispatch, shared by the handler and every function it
+/// calls (`while true {}` and `while true { continue }` both end here).
+fn budget_error() -> String {
+    format!("StatementBudgetExceeded: handler ran more than {MAX_HANDLER_STEPS} statements")
+}
+
+/// Integer arithmetic is checked: a fuzzed `i64::MAX + 1` must be a typed
+/// error rather than a debug-build panic or a silent wrap in release.
+fn overflow_error(op: &str) -> String {
+    format!("Overflow: integer arithmetic overflow in '{op}'")
+}
+
+fn value_too_large(len: usize) -> String {
+    format!("ValueTooLarge: computed string is {len} bytes (limit {MAX_VALUE_BYTES})")
+}
+
+/// Rejects a computed string over [`MAX_VALUE_BYTES`].
+fn bounded_string(text: String) -> Result<Value, String> {
+    if text.len() > MAX_VALUE_BYTES {
+        Err(value_too_large(text.len()))
+    } else {
+        Ok(Value::Str(text))
+    }
 }
 
 /// A value inside an expression. State is stored as strings (the bytecode and
@@ -59,7 +93,7 @@ impl Value {
         }
     }
 
-    fn to_state_string(self) -> String {
+    fn into_state_string(self) -> String {
         match self {
             Value::Str(text) => text,
             Value::Int(number) => number.to_string(),
@@ -152,10 +186,14 @@ pub struct NilVM {
     /// Why the last `dispatch_event` did not run (unknown event, expression
     /// error, denied capability). Cleared at the start of each dispatch.
     pub last_error: Option<String>,
-    /// Local variables of the function calls in flight (innermost last).
-    frames: Vec<HashMap<String, Value>>,
+    /// Call frames in flight (innermost last). Each call frame owns its block
+    /// scopes, so a caller's locals are invisible to a callee.
+    frames: Vec<Vec<HashMap<String, Value>>>,
     call_depth: usize,
     steps_left: usize,
+    /// Span of the last statement the VM started. Appended to a dispatch error
+    /// so the reason names a line/column as well as a token.
+    current_span: Option<Span>,
 }
 
 impl NilVM {
@@ -175,6 +213,7 @@ impl NilVM {
             frames: Vec::new(),
             call_depth: 0,
             steps_left: 0,
+            current_span: None,
         }
     }
 
@@ -220,16 +259,21 @@ impl NilVM {
             }
         }
 
-        let outcome = Self::required_capability_for_host_op(&decl.capability).and_then(|required| {
-            if self.has_capability(required) {
-                self.natives.invoke(&decl.capability, &args)
-            } else {
-                Err(format!(
-                    "CapabilityDenied: operation '{}' requires capability '{required}'",
-                    decl.capability
-                ))
-            }
-        });
+        let outcome = match capabilities::operation(&decl.capability) {
+            None => Err(format!(
+                "Unknown or forbidden host operation: {}",
+                decl.capability.trim()
+            )),
+            Some(row) if !row.allows(Caller::Native) => Err(format!(
+                "NoNativeBinding: the host does not provide '{}' (use a @Native declaration)",
+                decl.capability
+            )),
+            Some(row) if !self.has_capability(row.permission) => Err(format!(
+                "CapabilityDenied: operation '{}' requires capability '{}'",
+                decl.capability, row.permission
+            )),
+            Some(_) => self.natives.invoke(&decl.capability, &args),
+        };
 
         match outcome {
             Ok(value) => {
@@ -272,28 +316,13 @@ impl NilVM {
         self.granted_capabilities.contains(cap)
     }
 
-    /// Maps a host operation name (direct or indirect alias) to its required capability.
+    /// Maps a host operation name (direct or indirect alias) to its required
+    /// capability.
+    ///
+    /// The mapping lives in [`crate::capabilities`]; this is a thin delegate so
+    /// the VM cannot drift from the published matrix.
     pub fn required_capability_for_host_op(op: &str) -> Result<&'static str, String> {
-        let clean = op.trim();
-        if clean.starts_with("net.")
-            || clean.starts_with("http.")
-            || clean.starts_with("matrix.")
-            || clean == "fetch"
-        {
-            Ok("network")
-        } else if clean == "db.read" || clean == "storage.read" {
-            Ok("storage.read")
-        } else if clean.starts_with("db.") || clean.starts_with("storage.") || clean == "persist" {
-            Ok("storage.write")
-        } else if clean.starts_with("audio.") || clean.starts_with("std.audio.") {
-            Ok("audio")
-        } else if clean.starts_with("camera.") {
-            Ok("camera")
-        } else if clean.starts_with("location.") {
-            Ok("location")
-        } else {
-            Err(format!("Unknown or forbidden host operation: {clean}"))
-        }
+        capabilities::required_permission(op)
     }
 
     /// Authorizes a host operation without executing it: does it map to a
@@ -316,8 +345,15 @@ impl NilVM {
     /// instead of reporting a fake success.
     pub fn invoke_host_call(&mut self, op: &str, arg: &str) -> Result<String, String> {
         let required = self.authorize_host_op(op)?;
+        let legacy_allowed =
+            capabilities::operation(op).is_some_and(|row| row.allows(Caller::LegacyHostCall));
+        if !legacy_allowed {
+            return Err(format!(
+                "NoNativeBinding: the host does not provide '{op}' (use a @Native declaration)"
+            ));
+        }
         match required {
-            "storage.write" => {
+            capabilities::STORAGE_WRITE => {
                 if let Some((k, v)) = arg.split_once('=') {
                     self.state
                         .insert(k.trim().to_string(), v.trim().to_string());
@@ -333,7 +369,7 @@ impl NilVM {
     /// Persists the VM's reactive state to a JSON file inside the app's private data directory.
     /// Requires the `"storage.write"` capability.
     pub fn save_persistent_state(&self, path: &Path) -> Result<(), String> {
-        if !self.has_capability("storage.write") {
+        if !self.has_capability(capabilities::STORAGE_WRITE) {
             return Err(
                 "CapabilityDenied: saving persistent state requires 'storage.write'".into(),
             );
@@ -349,7 +385,7 @@ impl NilVM {
     /// Loads reactive state from a JSON file inside the app's private data directory.
     /// Requires the `"storage.read"` capability.
     pub fn load_persistent_state(&mut self, path: &Path) -> Result<(), String> {
-        if !self.has_capability("storage.read") {
+        if !self.has_capability(capabilities::STORAGE_READ) {
             return Err(
                 "CapabilityDenied: loading persistent state requires 'storage.read'".into(),
             );
@@ -401,76 +437,169 @@ impl NilVM {
 
         self.steps_left = MAX_HANDLER_STEPS;
         self.call_depth = 0;
+        self.current_span = None;
+        // The handler body runs in its own call frame. Block scopes are pushed
+        // and popped by `exec_block`, so a `let` dies with its block.
         self.frames.clear();
-        match self.exec_block(&body) {
-            Ok(_) => true,
+        self.frames.push(Vec::new());
+        let outcome = self.exec_block(&body);
+        self.frames.clear();
+        match outcome {
+            Ok(Flow::Next) | Ok(Flow::Return(_)) => true,
+            // The parser rejects both outside a loop, so this can only come
+            // from a hand-built AST. Report it instead of a silent success.
+            Ok(Flow::Break) | Ok(Flow::Continue) => {
+                let reason = self.with_position(
+                    "BreakOutsideLoop: 'break'/'continue' outside a loop".to_string(),
+                );
+                self.last_error = Some(reason);
+                false
+            }
             Err(reason) => {
+                let reason = self.with_position(reason);
                 self.last_error = Some(reason);
                 false
             }
         }
     }
 
+    /// Appends the last statement position (when known) to a dispatch error.
+    fn with_position(&self, reason: String) -> String {
+        match &self.current_span {
+            Some(span) => format!(
+                "{reason} (line {}, column {}, near '{}')",
+                span.line, span.column, span.token
+            ),
+            None => reason,
+        }
+    }
+
+    /// Executes a block in a fresh scope. The scope is popped on every exit
+    /// path — normal completion, `return`, `break`/`continue` and errors — so
+    /// a local can never outlive its block.
     fn exec_block(&mut self, body: &[Stmt]) -> Result<Flow, String> {
+        let created_frame = self.frames.is_empty();
+        if created_frame {
+            self.frames.push(Vec::new());
+        }
+        self.frames
+            .last_mut()
+            .expect("call frame exists")
+            .push(HashMap::new());
+        let result = self.exec_stmts(body);
+        if let Some(scopes) = self.frames.last_mut() {
+            scopes.pop();
+        }
+        if created_frame {
+            self.frames.pop();
+        }
+        result
+    }
+
+    fn exec_stmts(&mut self, body: &[Stmt]) -> Result<Flow, String> {
         for stmt in body {
             if self.steps_left == 0 {
-                return Err(format!(
-                    "StatementBudgetExceeded: handler ran more than {MAX_HANDLER_STEPS} statements"
-                ));
+                return Err(budget_error());
             }
             self.steps_left -= 1;
-            match stmt {
-                Stmt::Assign { target, value } => {
-                    let value = self.eval(value)?;
-                    self.assign(target, value);
-                }
-                Stmt::NativeCall { name } => {
-                    self.invoke_native(name)?;
-                }
-                Stmt::If {
-                    cond,
-                    then_body,
-                    else_body,
-                } => {
-                    let branch = if self.eval(cond)?.truthy() {
-                        then_body
-                    } else {
-                        else_body
-                    };
-                    if let Flow::Return(value) = self.exec_block(branch)? {
-                        return Ok(Flow::Return(value));
-                    }
-                }
-                Stmt::While { cond, body } => loop {
-                    if self.steps_left == 0 {
-                        return Err(format!(
-                            "StatementBudgetExceeded: handler ran more than {MAX_HANDLER_STEPS} statements"
-                        ));
-                    }
-                    self.steps_left -= 1;
-                    if !self.eval(cond)?.truthy() {
-                        break;
-                    }
-                    if let Flow::Return(value) = self.exec_block(body)? {
-                        return Ok(Flow::Return(value));
-                    }
-                },
-                Stmt::Return(expr) => return Ok(Flow::Return(self.eval(expr)?)),
+            match self.exec_stmt(stmt)? {
+                Flow::Next => {}
+                other => return Ok(other),
             }
         }
         Ok(Flow::Next)
     }
 
-    /// Assignments inside a function update its parameters/local variables;
-    /// anything else is app state.
-    fn assign(&mut self, target: &str, value: Value) {
-        if let Some(frame) = self.frames.last_mut() {
-            if frame.contains_key(target) {
-                frame.insert(target.to_string(), value);
-                return;
+    /// Executes one statement without charging the budget (the enclosing
+    /// `exec_stmts` does that once per source statement, including a
+    /// `Spanned` wrapper).
+    fn exec_stmt(&mut self, stmt: &Stmt) -> Result<Flow, String> {
+        match stmt {
+            Stmt::Spanned { span, stmt } => {
+                self.current_span = Some(span.clone());
+                self.exec_stmt(stmt)
+            }
+            Stmt::Assign { target, value } => {
+                let value = self.eval(value)?;
+                self.assign(target, value);
+                Ok(Flow::Next)
+            }
+            Stmt::Let { name, value } => {
+                let value = self.eval(value)?;
+                self.declare_local(name, value);
+                Ok(Flow::Next)
+            }
+            Stmt::NativeCall { name } => {
+                self.invoke_native(name)?;
+                Ok(Flow::Next)
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let branch = if self.eval(cond)?.truthy() {
+                    then_body
+                } else {
+                    else_body
+                };
+                self.exec_block(branch)
+            }
+            Stmt::While { cond, body } => self.exec_while(cond, body),
+            Stmt::Break => Ok(Flow::Break),
+            Stmt::Continue => Ok(Flow::Continue),
+            Stmt::Return(expr) => Ok(Flow::Return(self.eval(expr)?)),
+        }
+    }
+
+    fn exec_while(&mut self, cond: &Expr, body: &[Stmt]) -> Result<Flow, String> {
+        loop {
+            if self.steps_left == 0 {
+                return Err(budget_error());
+            }
+            self.steps_left -= 1;
+            if !self.eval(cond)?.truthy() {
+                return Ok(Flow::Next);
+            }
+            match self.exec_block(body)? {
+                // `continue` (like falling off the end) starts the next
+                // iteration; `break` leaves this loop and only this loop.
+                Flow::Next | Flow::Continue => {}
+                Flow::Break => return Ok(Flow::Next),
+                Flow::Return(value) => return Ok(Flow::Return(value)),
             }
         }
-        self.state.insert(target.to_string(), value.to_state_string());
+    }
+
+    /// Assignments update the nearest visible local, otherwise app state.
+    ///
+    /// Only the innermost call frame is searched: a callee cannot see (and so
+    /// cannot mutate) a caller's locals.
+    fn assign(&mut self, target: &str, value: Value) {
+        if let Some(scopes) = self.frames.last_mut() {
+            for scope in scopes.iter_mut().rev() {
+                if scope.contains_key(target) {
+                    scope.insert(target.to_string(), value);
+                    return;
+                }
+            }
+        }
+        self.state
+            .insert(target.to_string(), value.into_state_string());
+    }
+
+    fn declare_local(&mut self, name: &str, value: Value) {
+        if self.frames.is_empty() {
+            self.frames.push(Vec::new());
+        }
+        let scopes = self.frames.last_mut().expect("call frame exists");
+        if scopes.is_empty() {
+            scopes.push(HashMap::new());
+        }
+        scopes
+            .last_mut()
+            .expect("block scope exists")
+            .insert(name.to_string(), value);
     }
 
     fn eval(&mut self, expr: &Expr) -> Result<Value, String> {
@@ -479,9 +608,13 @@ impl NilVM {
             Expr::Int(number) => Ok(Value::Int(*number)),
             Expr::Bool(flag) => Ok(Value::Bool(*flag)),
             Expr::Var(name) => {
-                if let Some(frame) = self.frames.last() {
-                    if let Some(value) = frame.get(name) {
-                        return Ok(value.clone());
+                // Locals are looked up in the innermost call frame only, so a
+                // callee never reads a caller's block variable.
+                if let Some(scopes) = self.frames.last() {
+                    for scope in scopes.iter().rev() {
+                        if let Some(value) = scope.get(name) {
+                            return Ok(value.clone());
+                        }
                     }
                 }
                 match self.state.get(name) {
@@ -496,7 +629,10 @@ impl NilVM {
                 match op {
                     UnOp::Not => Ok(Value::Bool(!value.truthy())),
                     UnOp::Neg => match value {
-                        Value::Int(number) => Ok(Value::Int(-number)),
+                        Value::Int(number) => number
+                            .checked_neg()
+                            .map(Value::Int)
+                            .ok_or_else(|| overflow_error("-")),
                         other => Err(format!(
                             "TypeError: unary '-' needs a number, got {}",
                             other.type_name()
@@ -526,8 +662,11 @@ impl NilVM {
         let r = self.eval(right)?;
         match op {
             BinOp::Add => match (&l, &r) {
-                (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a + b)),
-                _ => Ok(Value::Str(format!("{}{}", l.display(), r.display()))),
+                (Value::Int(a), Value::Int(b)) => a
+                    .checked_add(*b)
+                    .map(Value::Int)
+                    .ok_or_else(|| overflow_error("+")),
+                _ => bounded_string(format!("{}{}", l.display(), r.display())),
             },
             BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
                 let (a, b) = match (&l, &r) {
@@ -541,23 +680,25 @@ impl NilVM {
                     }
                 };
                 let result = match op {
-                    BinOp::Sub => a - b,
-                    BinOp::Mul => a * b,
+                    BinOp::Sub => a.checked_sub(b),
+                    BinOp::Mul => a.checked_mul(b),
                     BinOp::Div => {
                         if b == 0 {
                             return Err("DivideByZero: division by zero".to_string());
                         }
-                        a / b
+                        a.checked_div(b)
                     }
                     BinOp::Mod => {
                         if b == 0 {
                             return Err("DivideByZero: modulo by zero".to_string());
                         }
-                        a % b
+                        a.checked_rem(b)
                     }
-                    _ => unreachable!(),
+                    _ => unreachable!("op is restricted to the arithmetic arms above"),
                 };
-                Ok(Value::Int(result))
+                result
+                    .map(Value::Int)
+                    .ok_or_else(|| overflow_error(op.symbol()))
             }
             BinOp::Eq => Ok(Value::Bool(l == r)),
             BinOp::Ne => Ok(Value::Bool(l != r)),
@@ -618,11 +759,11 @@ impl NilVM {
             }
             "upper" => {
                 want(1)?;
-                Ok(Value::Str(values[0].display().to_uppercase()))
+                bounded_string(values[0].display().to_uppercase())
             }
             "lower" => {
                 want(1)?;
-                Ok(Value::Str(values[0].display().to_lowercase()))
+                bounded_string(values[0].display().to_lowercase())
             }
             "now" => {
                 want(0)?;
@@ -658,12 +799,14 @@ impl NilVM {
                     ));
                 }
 
-                let mut frame = HashMap::new();
+                let mut params_scope = HashMap::new();
                 for (param, value) in function.params.iter().zip(values) {
-                    frame.insert(param.clone(), value);
+                    params_scope.insert(param.clone(), value);
                 }
                 self.call_depth += 1;
-                self.frames.push(frame);
+                // A new call frame: the callee's block scopes (and therefore
+                // its `let` variables) are separate from the caller's.
+                self.frames.push(vec![params_scope]);
                 let result = self.exec_block(&function.body);
                 self.frames.pop();
                 self.call_depth -= 1;
@@ -672,6 +815,11 @@ impl NilVM {
                     Flow::Return(value) => Ok(value),
                     // A function without a `return` yields an empty string.
                     Flow::Next => Ok(Value::Str(String::new())),
+                    // The parser rejects these outside a loop; a hand-built
+                    // AST gets an error rather than a silent value.
+                    Flow::Break | Flow::Continue => {
+                        Err("BreakOutsideLoop: 'break'/'continue' outside a loop".to_string())
+                    }
                 }
             }
         }
@@ -991,7 +1139,8 @@ mod tests {
     }
 
     #[test]
-    fn test_vm_recursion_depth_limit() {        let mut deeply_nested = UIElement {
+    fn test_vm_recursion_depth_limit() {
+        let mut deeply_nested = UIElement {
             tag: "Text".into(),
             text_content: Some("Leaf".into()),
             properties: vec![],
@@ -1305,7 +1454,413 @@ app Looper {
         let reason = vm.last_error.clone().expect("budget error");
         assert!(reason.contains("StatementBudgetExceeded"), "{reason}");
     }
+
+    const FLOW_NIL: &str = r#"
+app Flow {
+    @State out: string = ""
+    @State i: string = "0"
+
+    func own_loop() {
+        while true {
+            break
+        }
+        return "done"
+    }
+
+    on break_inner {
+        out = ""
+        i = "0"
+        while int(i) < 3 {
+            i = int(i) + 1
+            while true {
+                out = out + "i"
+                break
+            }
+            out = out + "-"
+        }
+    }
+
+    on continue_skip {
+        out = ""
+        i = "0"
+        while int(i) < 5 {
+            i = int(i) + 1
+            if int(i) % 2 == 0 {
+                continue
+            }
+            out = out + str(i)
+        }
+    }
+
+    on break_from_function {
+        out = ""
+        i = "0"
+        while int(i) < 2 {
+            i = int(i) + 1
+            out = out + own_loop()
+        }
+    }
+
+    on spin_continue {
+        while true {
+            continue
+        }
+    }
+
+    on spin_empty {
+        while true {
+        }
+    }
+
+    build() {
+        Column {
+            Text(out)
+        }
+    }
 }
+"#;
 
+    fn flow_vm() -> NilVM {
+        let bytes = crate::compile_source(FLOW_NIL, "flow").expect("compile");
+        crate::load_package(&bytes).expect("load")
+    }
 
+    #[test]
+    fn break_exits_only_the_innermost_loop() {
+        let mut vm = flow_vm();
+        assert!(vm.dispatch_event("break_inner", "tap"));
+        // One "i" per outer iteration, then a "-": the inner break did not
+        // escape the outer loop.
+        assert_eq!(vm.get_state("out"), Some("i-i-i-"));
+    }
 
+    #[test]
+    fn continue_skips_to_the_next_iteration() {
+        let mut vm = flow_vm();
+        assert!(vm.dispatch_event("continue_skip", "tap"));
+        assert_eq!(vm.get_state("out"), Some("135"));
+    }
+
+    #[test]
+    fn break_in_a_called_function_does_not_break_the_caller_loop() {
+        let mut vm = flow_vm();
+        assert!(vm.dispatch_event("break_from_function", "tap"));
+        // Two caller iterations, each running own_loop()'s own loop.
+        assert_eq!(vm.get_state("out"), Some("donedone"));
+    }
+
+    #[test]
+    fn a_continue_loop_still_hits_the_statement_budget() {
+        let mut vm = flow_vm();
+        assert!(!vm.dispatch_event("spin_continue", "tap"));
+        let reason = vm.last_error.clone().expect("budget error");
+        assert!(reason.contains("StatementBudgetExceeded"), "{reason}");
+    }
+
+    #[test]
+    fn an_empty_while_still_hits_the_statement_budget() {
+        let mut vm = flow_vm();
+        assert!(!vm.dispatch_event("spin_empty", "tap"));
+        let reason = vm.last_error.clone().expect("budget error");
+        assert!(reason.contains("StatementBudgetExceeded"), "{reason}");
+    }
+
+    const LOCALS_NIL: &str = r#"
+app Scopes {
+    @State count: string = "0"
+    @State status: string = "app"
+    @State out: string = ""
+    @State label: string = ""
+
+    func read_state_status() {
+        return status
+    }
+
+    func local_shadow() {
+        let status = "function"
+        return status
+    }
+
+    func recurse(n) {
+        if int(n) <= 0 {
+            return 0
+        }
+        let next = recurse(int(n) - 1)
+        return int(n) + int(next)
+    }
+
+    on shadow {
+        let status = "only-local"
+        out = status
+    }
+
+    on declare_only {
+        let status = "only-local"
+        out = "declared"
+    }
+
+    on mutate_local {
+        let count = "5"
+        count = int(count) + 1
+        out = count
+    }
+
+    on nested_assign {
+        let count = "1"
+        if true {
+            count = int(count) + 1
+        }
+        out = count
+    }
+
+    on after_block {
+        if true {
+            let status = "block"
+            out = status
+        }
+        label = status
+    }
+
+    on call_local {
+        let status = "caller"
+        out = local_shadow()
+        label = status
+    }
+
+    on recursion {
+        out = recurse(4)
+    }
+
+    on local_vs_state {
+        let status = "local"
+        out = status
+        label = read_state_status()
+    }
+
+    build() {
+        Column {
+            Text(out)
+        }
+    }
+}
+"#;
+
+    fn locals_vm() -> NilVM {
+        let bytes = crate::compile_source(LOCALS_NIL, "scopes").expect("compile");
+        crate::load_package(&bytes).expect("load")
+    }
+
+    #[test]
+    fn a_local_shadows_state_inside_its_block_only() {
+        let mut vm = locals_vm();
+        assert!(vm.dispatch_event("shadow", "tap"));
+        assert_eq!(vm.get_state("out"), Some("only-local"));
+        // The app state variable of the same name was not written.
+        assert_eq!(vm.get_state("status"), Some("app"));
+    }
+
+    #[test]
+    fn assigning_to_a_local_does_not_write_state() {
+        let mut vm = locals_vm();
+        assert!(vm.dispatch_event("mutate_local", "tap"));
+        assert_eq!(vm.get_state("out"), Some("6"));
+        assert_eq!(vm.get_state("count"), Some("0"));
+    }
+
+    #[test]
+    fn an_inner_block_updates_the_enclosing_local() {
+        let mut vm = locals_vm();
+        assert!(vm.dispatch_event("nested_assign", "tap"));
+        assert_eq!(vm.get_state("out"), Some("2"));
+        assert_eq!(vm.get_state("count"), Some("0"));
+    }
+
+    #[test]
+    fn a_local_is_invisible_after_its_block_ends() {
+        let mut vm = locals_vm();
+        assert!(vm.dispatch_event("after_block", "tap"));
+        assert_eq!(vm.get_state("out"), Some("block"));
+        // Outside the block the name resolves to app state again.
+        assert_eq!(vm.get_state("label"), Some("app"));
+    }
+
+    #[test]
+    fn locals_are_isolated_between_caller_and_callee() {
+        let mut vm = locals_vm();
+        assert!(vm.dispatch_event("call_local", "tap"));
+        // The callee's own `let` wins inside the callee...
+        assert_eq!(vm.get_state("out"), Some("function"));
+        // ...and the caller's local is unchanged by the call.
+        assert_eq!(vm.get_state("label"), Some("caller"));
+        assert_eq!(vm.get_state("status"), Some("app"));
+    }
+
+    #[test]
+    fn a_callee_cannot_read_the_callers_local() {
+        let mut vm = locals_vm();
+        assert!(vm.dispatch_event("local_vs_state", "tap"));
+        assert_eq!(vm.get_state("out"), Some("local"));
+        // read_state_status() sees app state, not the caller's `let status`.
+        assert_eq!(vm.get_state("label"), Some("app"));
+    }
+
+    #[test]
+    fn local_variables_are_independent_per_recursive_call() {
+        let mut vm = locals_vm();
+        assert!(vm.dispatch_event("recursion", "tap"));
+        assert_eq!(vm.get_state("out"), Some("10"));
+    }
+
+    #[test]
+    fn locals_do_not_enter_persistent_state() {
+        let mut vm = locals_vm();
+        vm.grant_capability("storage.write");
+        assert!(vm.dispatch_event("declare_only", "tap"));
+        assert_eq!(vm.get_state("out"), Some("declared"));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.json");
+        vm.save_persistent_state(&path).expect("save state");
+        let json = std::fs::read_to_string(&path).expect("read state");
+        // The block-local value never reached `state`, so it cannot be saved.
+        assert!(!json.contains("only-local"), "{json}");
+        assert_eq!(vm.get_state("status"), Some("app"));
+    }
+
+    const DIAG_NIL: &str = "app Diag {\n    @State count: string = \"0\"\n    @State out: string = \"\"\n\n    on boom {\n        count = 1 / 0\n    }\n\n    on unknown {\n        out = missing\n    }\n\n    build() {\n        Column {\n            Text(out)\n        }\n    }\n}\n";
+
+    fn diag_vm() -> NilVM {
+        let bytes = crate::compile_source(DIAG_NIL, "diag").expect("compile");
+        crate::load_package(&bytes).expect("load")
+    }
+
+    #[test]
+    fn a_dispatch_error_names_the_failing_statement_position() {
+        let mut vm = diag_vm();
+        assert!(!vm.dispatch_event("boom", "tap"));
+        let reason = vm.last_error.clone().expect("error");
+        assert!(reason.contains("DivideByZero"), "{reason}");
+        assert!(reason.contains("line 6, column 9"), "{reason}");
+        assert!(reason.contains("near 'count'"), "{reason}");
+    }
+
+    #[test]
+    fn an_unknown_variable_error_names_its_statement_position() {
+        let mut vm = diag_vm();
+        assert!(!vm.dispatch_event("unknown", "tap"));
+        let reason = vm.last_error.clone().expect("error");
+        assert!(reason.contains("UnknownVariable"), "{reason}");
+        assert!(reason.contains("line 10, column 9"), "{reason}");
+        assert!(reason.contains("near 'out'"), "{reason}");
+    }
+
+    /// Pins the VM half of the capability table's "callers" column: the legacy
+    /// host-call path may execute storage writes only, never network/audio.
+    #[test]
+    fn the_legacy_host_call_only_runs_rows_that_allow_it() {
+        let mut vm = make_test_vm();
+        vm.grant_capability("network");
+        vm.grant_capability("storage.read");
+        vm.grant_capability("storage.write");
+        vm.grant_capability("audio");
+
+        assert_eq!(
+            vm.invoke_host_call("db.write", "count=7"),
+            Ok("storage:ok:count=7".into())
+        );
+        assert_eq!(vm.get_state("count"), Some("7"));
+
+        for op in [
+            "db.read",
+            "storage.read",
+            "net.fetch",
+            "matrix.send",
+            "audio.play",
+        ] {
+            let err = vm
+                .invoke_host_call(op, "x")
+                .expect_err("legacy path must not execute this row");
+            assert!(err.contains("NoNativeBinding"), "{op}: {err}");
+        }
+        // Authorization still happens first, so an ungranted op reports the
+        // capability, not a missing binding.
+        vm.revoke_capability("network");
+        let err = vm.invoke_host_call("net.fetch", "x").expect_err("denied");
+        assert!(err.contains("CapabilityDenied"), "{err}");
+    }
+
+    fn handler_vm_with(states: &[(&str, &str)], body: &str) -> NilVM {
+        let mut source = String::from("app Fuzz {\n");
+        for (name, value) in states {
+            source.push_str(&format!("    @State {name}: string = \"{value}\"\n"));
+        }
+        source.push_str(body);
+        source.push_str("\n}\n");
+        let bytes = crate::compile_source(&source, "fuzz").expect("compile");
+        crate::load_package(&bytes).expect("load")
+    }
+
+    #[test]
+    fn integer_overflow_is_a_typed_error_not_a_panic() {
+        let mut vm = handler_vm_with(
+            &[
+                ("a", "9223372036854775807"),
+                ("b", "2"),
+                ("c", "-9223372036854775808"),
+            ],
+            "    on add {\n        a = a + b\n    }\n    on mul {\n        a = a * b\n    }\n    on div {\n        a = c / -1\n    }\n    on rem {\n        a = c % -1\n    }\n",
+        );
+
+        for event in ["add", "mul", "div", "rem"] {
+            assert!(!vm.dispatch_event(event, "tap"), "{event} must fail");
+            let reason = vm.last_error.clone().expect("typed error");
+            assert!(reason.contains("Overflow"), "{event}: {reason}");
+        }
+        // The grammar does not spell unary minus before a name, so exercise
+        // `-i64::MIN` through the same evaluator directly.
+        let stmts = vec![Stmt::Assign {
+            target: "a".into(),
+            value: Expr::Unary {
+                op: UnOp::Neg,
+                expr: Box::new(Expr::Var("c".into())),
+            },
+        }];
+        vm.steps_left = MAX_HANDLER_STEPS;
+        let err = match vm.exec_block(&stmts) {
+            Err(error) => error,
+            Ok(_) => panic!("negating i64::MIN must fail"),
+        };
+        assert!(err.contains("Overflow"), "{err}");
+        // The failed statements did not change state.
+        assert_eq!(vm.get_state("a"), Some("9223372036854775807"));
+    }
+
+    #[test]
+    fn a_runaway_string_concatenation_is_a_typed_error() {
+        let mut vm = handler_vm_with(
+            &[("s", "x")],
+            "    on grow {\n        s = s + s\n        s = s + s\n        s = s + s\n    }\n",
+        );
+        // Force the value over the ceiling directly: the point is that the
+        // check exists, not how many loop iterations it takes to get there.
+        vm.update_state("s", &"x".repeat(MAX_VALUE_BYTES));
+        assert!(!vm.dispatch_event("grow", "tap"));
+        let reason = vm.last_error.clone().expect("typed error");
+        assert!(reason.contains("ValueTooLarge"), "{reason}");
+        // `upper` is bounded the same way.
+        vm.update_state("s", &"ß".repeat(MAX_VALUE_BYTES / 2 + 1));
+        let stmts = vec![Stmt::Assign {
+            target: "s".into(),
+            value: Expr::Call {
+                name: "upper".into(),
+                args: vec![Expr::Var("s".into())],
+            },
+        }];
+        vm.steps_left = MAX_HANDLER_STEPS;
+        let err = match vm.exec_block(&stmts) {
+            Err(error) => error,
+            Ok(_) => panic!("upper() must be bounded"),
+        };
+        assert!(err.contains("ValueTooLarge"), "{err}");
+    }
+}

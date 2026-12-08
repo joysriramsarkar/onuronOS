@@ -5,21 +5,21 @@
 // paired-peer registry at /data/nilos/softbus_peers.json.
 
 use std::fs::{self, File};
+use std::io::Write;
 #[cfg(unix)]
 use std::io::{BufRead, BufReader};
-use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
+use nilprotocol::{Frame, MessageType};
 pub use nilprotocol::{
     SoftBusCapability, SoftBusDeviceKind, SoftBusHandoffAck, SoftBusHandoffEnvelope,
     SoftBusPeerProfile, SoftBusPeersPayload,
 };
-#[cfg(unix)]
-use nilprotocol::{Frame, MessageType};
 use serde::{Deserialize, Serialize};
 
 pub const BUS_SOCK: &str = "/run/nilos/bus.sock";

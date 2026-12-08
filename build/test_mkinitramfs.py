@@ -1,10 +1,19 @@
-"""Regression tests for initramfs archive layout and unsafe input handling."""
+"""Regression tests for initramfs archive layout and the shipped-binary gate.
+
+The gate is the point: `build/mkinitramfs.py` is what CI runs, so a missing
+required binary must fail that path loudly instead of printing `[OK]` over an
+image that lacks a daemon nilinit starts. Optional demos may be absent, but only
+if the manifest says so.
+"""
+import contextlib
 import gzip
 import importlib.util
 import io
+import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = os.path.join(os.path.dirname(__file__), "mkinitramfs.py")
 SPEC = importlib.util.spec_from_file_location("mkinitramfs", SCRIPT)
@@ -125,22 +134,47 @@ class PackagingConsistencyTests(unittest.TestCase):
     """A supervised daemon that is not shipped is a silent boot failure."""
 
     def test_every_supervised_service_binary_is_shipped(self):
-        import re
-
-        services = os.path.join(
-            os.path.dirname(SCRIPT), "..", "etc", "nilos", "services.toml"
-        )
-        with open(services, encoding="utf-8") as f:
-            text = f.read()
-        execs = re.findall(r'exec = "([^"]+)"', text)
+        execs = mkinitramfs.load_supervised_bins()
         self.assertTrue(execs, "services.toml has no exec entries")
-        missing = sorted({os.path.basename(e) for e in execs} - set(mkinitramfs.SHIPPED_BINS))
+        missing = sorted(set(execs) - set(mkinitramfs.SHIPPED_BINS))
         self.assertEqual(
             missing,
             [],
             "supervised services missing from SHIPPED_BINS (nilinit only logs "
             f"'not available'): {missing}",
         )
+
+    def test_shipped_set_is_supervised_services_plus_required_tools(self):
+        supervised = set(mkinitramfs.load_supervised_bins())
+        tools = set(mkinitramfs.REQUIRED_NON_SERVICE_BINS)
+        self.assertEqual(
+            set(mkinitramfs.SHIPPED_BINS),
+            supervised | tools,
+            "SHIPPED_BINS must equal the services.toml set plus the shipped "
+            "non-service binaries (tools, recovery, launcher/UI apps)",
+        )
+        self.assertEqual(
+            supervised & tools,
+            set(),
+            "a supervised service must not be listed as a non-service binary",
+        )
+        self.assertEqual(
+            len(mkinitramfs.SHIPPED_BINS),
+            len(set(mkinitramfs.SHIPPED_BINS)),
+            "SHIPPED_BINS has duplicate entries",
+        )
+
+    def test_required_and_optional_sets_are_disjoint_and_services_are_never_optional(self):
+        self.assertEqual(
+            set(mkinitramfs.SHIPPED_BINS) & set(mkinitramfs.OPTIONAL_BINS),
+            set(),
+            "SHIPPED_BINS ∩ OPTIONAL_BINS must be empty",
+        )
+        self.assertFalse(
+            set(mkinitramfs.OPTIONAL_BINS) & set(mkinitramfs.load_supervised_bins()),
+            "a supervised service binary must never be optional",
+        )
+        self.assertTrue(mkinitramfs.OPTIONAL_BINS, "optional list should be explicit")
 
     def test_clean_rootfs_drops_binaries_removed_from_shipped_bins(self):
         # A reused rootfs must not keep a binary that is no longer shipped.
@@ -153,6 +187,151 @@ class PackagingConsistencyTests(unittest.TestCase):
             mkinitramfs.clean_rootfs(root)
             self.assertFalse(os.path.exists(stale))
             self.assertTrue(os.path.isdir(root))
+
+
+class ShippedBinaryGateTests(unittest.TestCase):
+    """End-to-end gate: main() must fail, not package an incomplete image."""
+
+    def _run_main(self, tmp, present_names):
+        release = os.path.join(tmp, "release")
+        os.makedirs(release, exist_ok=True)
+        for name in present_names:
+            with open(os.path.join(release, name), "wb") as handle:
+                handle.write(b"#!/bin/sh\nexit 0\n")
+        out = os.path.join(tmp, "out")
+        os.makedirs(out, exist_ok=True)
+        kernel_name = mkinitramfs.ARCH_CONFIGS["x86_64"]["kernel_name"]
+        kernel = os.path.join(out, kernel_name)
+        with open(kernel, "wb") as handle:
+            handle.write(b"kernel")
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(
+                    mkinitramfs,
+                    "release_dirs",
+                    return_value=(release, os.path.join(tmp, "host-release"), False),
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    mkinitramfs.target_registry,
+                    "get_target_output_dir",
+                    return_value=out,
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(mkinitramfs, "ensure_kernel", return_value=kernel)
+            )
+            stack.enter_context(
+                mock.patch.object(mkinitramfs, "provision_storage_modules", lambda *a, **k: None)
+            )
+            stack.enter_context(contextlib.redirect_stdout(stdout))
+            stack.enter_context(contextlib.redirect_stderr(stderr))
+            code = mkinitramfs.main(["--target", "qemu-x86_64"])
+        return code, stdout.getvalue(), stderr.getvalue(), out
+
+    def test_missing_required_binary_fails_and_writes_no_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            present = [name for name in mkinitramfs.SHIPPED_BINS if name != "nild"]
+            code, stdout, stderr, out = self._run_main(tmp, present)
+
+            self.assertEqual(code, 1, stdout + stderr)
+            self.assertIn("[FAIL]", stderr)
+            self.assertIn("nild", stderr, "the failure must name the missing binary")
+            self.assertIn(
+                os.path.join(tmp, "release", "nild"),
+                stderr,
+                "the failure must name the expected path",
+            )
+            self.assertFalse(
+                os.path.exists(os.path.join(out, "nilos-initramfs.cpio.gz")),
+                "a failed gate must not write a fresh initramfs",
+            )
+            self.assertFalse(os.path.exists(os.path.join(out, "manifest.json")))
+            self.assertFalse(
+                os.path.exists(os.path.join(out, "rootfs")),
+                "the gate must fail before the previous rootfs is wiped",
+            )
+            self.assertNotIn("[OK] Initramfs created", stdout)
+
+    def test_failed_packaging_discards_the_previous_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out")
+            stale = os.path.join(out, "nilos-initramfs.cpio.gz")
+            os.makedirs(out)
+            with open(stale, "wb") as handle:
+                handle.write(b"stale image from an earlier build")
+            with open(os.path.join(out, "manifest.json"), "w", encoding="utf-8") as handle:
+                handle.write("{}")
+
+            present = [name for name in mkinitramfs.SHIPPED_BINS if name != "nilinit"]
+            code, _, stderr, out = self._run_main(tmp, present)
+
+            self.assertEqual(code, 1, stderr)
+            self.assertFalse(
+                os.path.exists(stale),
+                "a stale image must not survive a failed rebuild as if it were new",
+            )
+            self.assertFalse(os.path.exists(os.path.join(out, "manifest.json")))
+
+    def test_missing_optional_binary_succeeds_and_is_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            present = list(mkinitramfs.SHIPPED_BINS) + ["bootsplash"]
+            code, stdout, stderr, out = self._run_main(tmp, present)
+
+            self.assertEqual(code, 0, stdout + stderr)
+            self.assertIn("[WARN] optional binary not built", stdout)
+            self.assertIn("animdemo", stdout)
+
+            with open(os.path.join(out, "manifest.json"), encoding="utf-8") as handle:
+                manifest = json.load(handle)
+            self.assertTrue(manifest["verified"])
+            self.assertIn("bootsplash", manifest["binaries"])
+            self.assertEqual(
+                manifest["binary_manifest"]["required"],
+                list(mkinitramfs.SHIPPED_BINS),
+            )
+            self.assertEqual(manifest["binary_manifest"]["required_missing"], [])
+            self.assertEqual(
+                set(manifest["binary_manifest"]["optional_not_installed"]),
+                set(mkinitramfs.OPTIONAL_BINS) - {"bootsplash"},
+            )
+            for name in mkinitramfs.SHIPPED_BINS:
+                self.assertEqual(
+                    len(manifest["binaries"][name]["sha256"]),
+                    64,
+                    f"{name} should carry a real sha256",
+                )
+            self.assertFalse(manifest["non_release"])
+            self.assertIn("not booted", manifest["verified_scope"])
+
+    def test_manifest_marks_verified_false_when_a_required_binary_is_absent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kernel = os.path.join(tmp, "vmlinuz-virt")
+            initrd = os.path.join(tmp, "nilos-initramfs.cpio.gz")
+            for path in (kernel, initrd):
+                with open(path, "wb") as handle:
+                    handle.write(b"bytes")
+            installed = {
+                "nilinit": {
+                    "path": "usr/bin/nilinit",
+                    "sha256": "a" * 64,
+                    "elf_machine": "x86_64",
+                    "source": "musl",
+                }
+            }
+            with contextlib.redirect_stdout(io.StringIO()):
+                mkinitramfs.write_manifest_and_checksums(
+                    tmp, "x86_64", kernel, initrd, installed
+                )
+            with open(os.path.join(tmp, "manifest.json"), encoding="utf-8") as handle:
+                manifest = json.load(handle)
+
+            self.assertFalse(manifest["verified"])
+            self.assertIn("nild", manifest["binary_manifest"]["required_missing"])
+            self.assertIn("nilinit", manifest["binary_manifest"]["required_installed"])
 
 
 if __name__ == "__main__":

@@ -1980,13 +1980,21 @@ pub fn render_touch_keyboard(p: &mut FramePainter, state: &SimState) {
 
     let (sym_x, sym_w, ime_x, ime_w, sp_x, sp_w, ent_x, ent_w, hide_x, hide_w) =
         if state.sim_ime_lang == 1 {
-            (10i16, 44u16, 106i16, 52u16, 162i16, 114u16, 280i16, 54u16, 338i16, 42u16)
+            (
+                10i16, 44u16, 106i16, 52u16, 162i16, 114u16, 280i16, 54u16, 338i16, 42u16,
+            )
         } else {
-            (11i16, 52u16, 69i16, 54u16, 129i16, 136u16, 271i16, 60u16, 337i16, 42u16)
+            (
+                11i16, 52u16, 69i16, 54u16, 129i16, 136u16, 271i16, 60u16, 337i16, 42u16,
+            )
         };
 
     let sym_label = if state.sim_ime_lang == 1 {
-        if state.kbd_symbols { "বর্ণ" } else { "১২৩" }
+        if state.kbd_symbols {
+            "বর্ণ"
+        } else {
+            "১২৩"
+        }
     } else if state.kbd_symbols {
         "ABC"
     } else {
@@ -2051,7 +2059,11 @@ pub fn render_touch_keyboard(p: &mut FramePainter, state: &SimState) {
 
     rr(p, sp_x, row3_y, sp_w, row_h, 10, th.tile);
     rrb(p, sp_x, row3_y, sp_w, row_h, 10, th.border);
-    let sp_label = if ime_active { "ফাঁকা" } else { "Space" };
+    let sp_label = if ime_active {
+        "ফাঁকা"
+    } else {
+        "Space"
+    };
     text_center(
         p,
         sp_x + sp_w as i16 / 2,

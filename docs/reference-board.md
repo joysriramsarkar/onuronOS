@@ -28,8 +28,15 @@ Onuron shell UI and JNI bridge. It is explicitly a hosted evaluation track, not 
 
 **Physical native bring-up candidate (planned, not validated): OnePlus 6T (`fajita`, Snapdragon 845).**
 Selected under ADR-0007 as the primary physical bring-up candidate due to unlockable bootloader,
-EDL disaster recovery, and established community mainline Linux baseline. No physical device is
-flashed yet; status remains **PLANNED / NOT RUN**.
+EDL disaster recovery, and established community mainline Linux baseline. The target spec,
+kernel pin, config fragment, firmware manifest and boot-image pipeline now exist under
+`targets/oneplus-fajita/` and `build/fajita/` (ADR-0029), and the packer/pipeline are verified in
+software. **No physical device is flashed or booted yet; status remains PLANNED / NOT RUN.**
+
+> **One device, one image.** This project has exactly one physical bring-up target: the OnePlus 6T
+> (`fajita`). `out/oneplus-fajita/boot.img` is for that phone only. It does not boot the OnePlus 6
+> (`enchilada`), carrier/regional variants, or any other SDM845 phone — the DTB, partition table,
+> bootloader and firmware differ. There is no "generic ARM64 phone image".
 
 
 > Invariant: QEMU is the CI reference target. A physical device is only claimed
@@ -47,10 +54,11 @@ used by the checked-in scripts.
 
 | Artifact / step | Script | What it actually does |
 |---|---|---|
-| Workspace build | `build/build.py` (default arg `aarch64-generic`) | Runs `cargo build --release --workspace`, creates a rootfs skeleton under `out/<target>/`, writes a 1 MiB `system_a.img` and a text `vbmeta_a.img`. It does **not** cross-compile to aarch64 and does not boot anything. |
-| Full image build (legacy) | `build/build.sh` (default `x86_64-generic`) | Manual experiment only; **not** used by CI. Builds the workspace and installs binaries into `out/<device>/usr/bin`, calls `build/mkimage-x86.sh` (GPT A/B + userdata disk `nilos-disk.raw`), and signs `vbmeta_a.img` via `build/mkvbmeta.sh`. The canonical, tested image is the initramfs below. |
+| Workspace build + image | `build/build.py` (default target `qemu-x86_64`) | Runs `cargo build --release --workspace` for the target triple, **fails** if any `build/mkinitramfs.py` `SHIPPED_BINS` entry is missing from the cargo output, packages the canonical `out/<target>/rootfs` via `build/mkinitramfs.py`, installs the required + optional binaries from the same imported lists, repackages the initramfs, and writes a truthful `build_manifest.json` (QEMU boot, AVB and hardware validation are `not_run`). A target whose `image_format` is not `initramfs` (fajita, android-host) is refused. |
+| Bash entry point | `build/build.sh` (default target `qemu-x86_64`) | Thin wrapper: `exec python3 build/build.py "$@"`. No separate build logic. |
+| Manual disk/AVB tools | `build/mkimage-x86.sh`, `build/mkvbmeta.sh` | Not called by `build.py`. `mkimage-x86.sh` creates an empty GPT A/B disk (`nilos-disk.raw`); `mkvbmeta.sh` signs an existing `system_a.img`. Neither is required for a bootable QEMU initramfs. |
 | Kernel | `build/mkinitramfs.py` | Downloads the pinned Alpine kernel (`vmlinuz-virt`) into `out/<target>/` and verifies its SHA-256 from `targets/*/target.toml`. Both `qemu-x86_64` and `qemu-aarch64` targets are pinned; a mismatch is refused. |
-| Initramfs | `build/mkinitramfs.py` | Rebuilds `out/<target>/rootfs` from a clean tree (stale binaries are removed) and packages it into `nilos-initramfs.cpio.gz` (SVR4 cpio, gzip). `SHIPPED_BINS` is the single source of truth; `build/test_mkinitramfs.py` fails if a supervised service binary is missing. |
+| Initramfs | `build/mkinitramfs.py` | Rebuilds `out/<target>/rootfs` from a clean tree (stale binaries are removed) and packages it into `nilos-initramfs.cpio.gz` (SVR4 cpio, gzip). `SHIPPED_BINS` is the single source of truth and every entry is mandatory: a missing binary is `[FAIL]` with its name and expected path, and no image is written. `OPTIONAL_BINS` (demos/tools) may be absent only with a `[WARN]` and a manifest record. `build/test_mkinitramfs.py` enforces `SHIPPED_BINS` = supervised services + required tools, and that no service is optional. |
 | Data disk | `build/mkdisk.py` | Creates a 256 MB sparse ext2 image `out/x86_64-generic/nilos.img` (mounted at `/dev/vda` → `/data` on first boot).
 
 ### 2.2 QEMU invocations present in the repo
@@ -77,7 +85,7 @@ used by the checked-in scripts.
 - **`build/qemu-run.sh`** — a development helper (not CI). It boots
   `out/x86_64-generic/nilos-disk.raw` with `-enable-kvm`, virtio-vga-gl, a
   virtio tablet/keyboard, and hostfwd `tcp::2222-:22`. It depends on KVM and on
-  a disk image produced by `build/mkimage-x86.sh`.
+  a disk image produced manually by `build/mkimage-x86.sh`.
 
 ### 2.3 CI
 
@@ -116,24 +124,70 @@ Legend:
 
 ---
 
-## 4. What remains before the physical target can be claimed supported
+## 4. Bring-up ladder (OnePlus 6T / fajita)
+
+Legend: `[x]` means **software-verified in this repository**; `[ ]` means not
+done. A ticked rung never means "the phone did it". The evidence column gives a
+file, test or command that a reader can run.
+
+| # | Rung | Done? | Evidence |
+|---|---|---|---|
+| 1 | Machine-checked fajita target spec (arm64, boot.img, partition map) | [x] | `targets/oneplus-fajita/target.toml`; `build/fajita/build_fajita.py --check` |
+| 2 | Kernel source pinned (repo, tag, commit, DTS path) | [x] | `targets/oneplus-fajita/kernel/source.lock` (sdm845-6.11, commit `2fa43795…`); `--check` validates the pin format |
+| 3 | SDM845 config fragment that merges on `defconfig` | [x] | `targets/oneplus-fajita/kernel/config.fragment`; symbols match the cited upstream sdm845 config |
+| 4 | Android boot header v2 packer with exact AOSP offsets | [x] | `build/fajita/mkbootimg.py`; `build/test_fajita_bootimg.py` |
+| 5 | Packer round-trip, ID hash, page alignment, determinism, truncation rejection | [x] | `build/test_fajita_bootimg.py` |
+| 6 | Pipeline produces a `boot.img` + manifest from **synthetic** kernel/rootfs/firmware inputs | [x] | `build/test_fajita_pipeline.py::SuccessPathTests` |
+| 7 | Missing toolchain or firmware, and unknown `boot_a` size, leave no `boot.img` | [x] | `build/test_fajita_pipeline.py::FailurePathTests`, `SuccessPathTests` |
+| 8 | Fastboot dry-run plan verifies SHA-256/product/slot and never flashes by default | [x] | `build/fajita/flash-fajita.sh`; `test_fajita_pipeline.py::FlashScriptTests` |
+| 9 | A real arm64 kernel built from the pinned tree | [x] | `docs/evidence/oneplus-fajita/kernel-build.md`: Linux 6.11.0 `Image.gz`, `24318393…0611688`, clang 19.1.7 + LLD 19.1.7, DTS sha256 matched the lock |
+| 10 | The fajita DTB built from the pinned DTS | [x] | same evidence file: `sdm845-oneplus-fajita.dtb`, `e90732b3…0fabf377` |
+| 11 | An arm64 userspace initramfs packaged | [x] | `build/mkinitramfs.py --target qemu-aarch64` (41,931,395 B, `2ccce2b5…747f2`); this is the generic arm64 flavour, not a fajita rootfs |
+| 12 | `boot.img` assembled from real kernel + DTB + arm64 initramfs | [x] | `out/oneplus-fajita/boot-parts-only.img` (55,967,744 B) verifies with `mkbootimg.py verify`; it is parts-only and not flashable |
+| 13 | Firmware blobs with recorded checksums | [ ] | `firmware/manifest.toml` lists 19 files with `verified = false` |
+| 14 | A fajita-specific rootfs (`/data` on UFS, device services, firmware in the image) | [ ] | the generic arm64 initramfs has no UFS/`/data` layout |
+| 15 | A flashable image (firmware + `vbmeta`/AVB decision) | [ ] | blocked on 13–14; no `vbmeta.img` is produced |
+| 16 | Bootloader unlock on the device | [ ] | not run; carrier variants may refuse; unlock wipes userdata |
+| 17 | Flash `boot.img` to the inactive slot | [ ] | not run; `FLASHING.md` describes the sequence, no device |
+| 18 | Kernel boots and prints on `ttyMSM0` | [ ] | not run |
+| 19 | fajita bootloader honours the v2 `dtb` field | [ ] | unknown; postmarketOS appends the DTB instead (ADR-0029) |
+| 20 | initramfs reaches `nilinit` | [ ] | not run |
+| 21 | Display panel lights via msm DPU/DSI | [ ] | not run; no `/dev/dri` panel has been driven (AGENTS.md §13) |
+| 22 | Synaptics RMI4 touch events reach `inputd` | [ ] | not run; DTS uses `rmi4_f12` |
+| 23 | Battery gauge read through `powerd` | [ ] | not run |
+| 24 | Wi-Fi / Bluetooth / modem | [ ] | not run; firmware loading unproven |
+| 25 | Suspend/resume, persistent `/data` | [ ] | not run |
+| 26 | Recovery / EDL restore path exercised | [ ] | not run; EDL needs an authenticated firehose (do not promise it) |
+
+Rungs 1–12 are software claims: the spec, packer, real kernel/DTB build, arm64
+initramfs and the assembled (parts-only) image. Nothing above rung 12 has run on
+a phone, and `docs/adr/0029-fajita-boot-image.md` lists what is still missing.
+
+## 5. What remains before the physical target can be claimed supported
 
 At minimum, before "OnePlus 6T (SDM845) is supported" can be written anywhere:
 
-1. A bootable aarch64 kernel + device tree (DTB) for SDM845 and a bootloader
-   path, none of which exist in this repo yet.
-2. The aarch64 QEMU `-M virt` build + boot path now runs in CI (`aarch64-qemu`);
-   the physical DTB/bootloader path is still missing.
-3. Display: DRM/KMS bring-up on the actual panel, not a stub
+1. Build a **fajita-specific** userspace rootfs: the arm64 initramfs now exists,
+   but it has no UFS/`/data` layout, device services or firmware, so the image is
+   parts-only. Rungs 14–15.
+2. Obtain the firmware package and record real checksums for every blob in
+   `targets/oneplus-fajita/firmware/manifest.toml` (`verified = false` today).
+3. Fill the missing partition sizes from the device GPT
+   (`fastboot getvar partition-size:<name>`) instead of the Android build-time
+   bounds currently used for `boot`/`dtbo`/`system`/`vendor`.
+4. Flash the image to the inactive slot and capture a boot log. Determine
+   whether the bootloader honours the v2 `dtb` field or needs the appended-DTB
+   fallback.
+5. Display: DRM/KMS bring-up on the actual panel, not a stub
    (`docs/drm-kms-compositor.md` describes intent, not a verified driver).
-4. Input: evdev touch controller enumerated and delivering events to
-   `inputd` from real hardware.
-5. Power: a real battery gauge (`/sys/class/power_supply/*`) and a
+6. Input: the Synaptics RMI4 touch controller enumerated and delivering events
+   to `inputd` from real hardware.
+7. Power: a real battery gauge (`/sys/class/power_supply/*`) and a
    suspend/resume path that actually writes `/sys/power/state`.
-6. Storage: persistent `/data` verified across a real reboot.
-7. Networking: Wi-Fi/cellular, not just a virtio link.
-8. Every row in the matrix above executed on the device and marked VALIDATED
-   with recorded evidence (boot log, kernel version, dmesg excerpt).
+8. Storage: persistent `/data` verified across a real reboot.
+9. Networking: Wi-Fi/cellular, not just a virtio link.
+10. Every physical row in the matrix above executed on the device and marked
+    VALIDATED with recorded evidence (boot log, kernel version, dmesg excerpt).
 
 Until then, physical phone targets remain **candidate / planned, not validated**, and
 QEMU is the validated automated reference target in CI.

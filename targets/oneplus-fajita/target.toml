@@ -1,28 +1,292 @@
+# targets/oneplus-fajita/target.toml — OnePlus 6T (fajita, SDM845)
+#
+# ONE DEVICE, ONE IMAGE. Everything here is specific to the OnePlus 6T
+# (codename `fajita`). The produced boot.img does not boot the OnePlus 6
+# (`enchilada`), a regional/carrier variant with a different bootloader, or any
+# other SDM845 phone: the DTB, partition table, bootloader and firmware differ.
+#
+# This target is a bring-up candidate. `flashing_allowed = false` is deliberate:
+# no physical device has been flashed or booted by this project (see AGENTS.md
+# §4 and docs/adr/0029-fajita-boot-image.md).
+#
+# Every device fact below is either fetched from the cited upstream source or
+# explicitly marked `size_bytes = "unknown"` / `needs_verification`. TOML has no
+# null, so the string "unknown" is the sentinel; the build pipeline normalises
+# it to `null` in build_manifest.json and refuses to package when a partition
+# the boot image needs has no known size.
+
 [target]
 id = "oneplus-fajita"
-display_name = "OnePlus 6T (fajita) Native Reference Phone"
-architecture = "aarch64"
+display_name = "OnePlus 6T (fajita) native bring-up candidate"
+architecture = "arm64"
 target_triple = "aarch64-unknown-linux-musl"
 image_format = "boot.img"
 output_dir = "out/oneplus-fajita"
 flashing_allowed = false
+boot_header_version = 2
+pipeline = "build/fajita/build-fajita.sh"
 
 [device]
 codename = "fajita"
+manufacturer = "OnePlus"
+model = "OnePlus 6T"
 soc = "Qualcomm Snapdragon 845 (SDM845)"
 fastboot_product = "fajita"
-base_kernel = "linux-6.x-mainline-sdm845"
-dtb = "sdm845-oneplus-fajita.dtb"
+dtb = "qcom/sdm845-oneplus-fajita.dtb"
+dtb_source_path = "arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dts"
+dtb_compatible = "oneplus,fajita"
+# Names come from LineageOS' fstab.qcom and AB_OTA_PARTITIONS, not from memory.
 boot_partitions = ["boot_a", "boot_b"]
+dtbo_partitions = ["dtbo_a", "dtbo_b"]
+vbmeta_partitions = ["vbmeta_a", "vbmeta_b"]
 system_partitions = ["system_a", "system_b"]
 vendor_partitions = ["vendor_a", "vendor_b"]
 userdata_partition = "userdata"
+persist_partition = "persist"
 
+# Boot header v2 field values. Kernel/ramdisk/second/tags/page_size, base and
+# the cmdline are from postmarketOS device-oneplus-fajita's deviceinfo
+# (deviceinfo_flash_offset_* and deviceinfo_kernel_cmdline). `dtb_offset` is the
+# AOSP mkbootimg default (0x01f00000) because the deviceinfo does not name a
+# DTB load address; it is labelled unverified, not presented as a device fact.
 [bootimg]
-header_version = 0
+header_version = 2
+page_size = 4096
 base = "0x00000000"
 kernel_offset = "0x00008000"
 ramdisk_offset = "0x01000000"
+second_offset = "0x00f00000"
 tags_offset = "0x00000100"
-page_size = 4096
-cmdline = "console=ttyMSM0,115200 earlycon=msm_geni_serial,0xa84000 androidboot.hardware=qcom"
+dtb_offset = "0x01f00000"
+name = "fajita"
+# Sourced verbatim from deviceinfo_kernel_cmdline. Do not add guessed
+# `androidboot.*` or `earlycon=` values here.
+cmdline = "console=ttyMSM0,115200"
+os_version = 0
+
+[kernel]
+# The lock file is the authority for the upstream pin; this section only points
+# at it and names the package it corresponds to.
+source_lock = "kernel/source.lock"
+package = "linux-postmarketos-qcom-sdm845"
+package_version = "6.11.0"
+# Make target, not a path: `make ARCH=arm64 O=<obj> defconfig`.
+defconfig = "defconfig"
+defconfig_file = "arch/arm64/configs/defconfig"
+config_fragment = "kernel/config.fragment"
+dtb_make_target = "qcom/sdm845-oneplus-fajita.dtb"
+
+[firmware]
+manifest = "firmware/manifest.toml"
+source_package = "firmware-oneplus-sdm845"
+source_repository = "https://gitlab.com/sdm845-mainline/firmware-oneplus-sdm845"
+
+[sources]
+# Recorded so a reader can re-check every number rather than trusting this file.
+deviceinfo = "https://gitlab.com/postmarketOS/pmaports/-/blob/817ed870e92a64963d926354fb74c75090811fcc/device/community/device-oneplus-fajita/deviceinfo"
+device_package = "https://gitlab.com/postmarketOS/pmaports/-/blob/817ed870e92a64963d926354fb74c75090811fcc/device/community/device-oneplus-fajita/APKBUILD"
+lineage_boardconfig = "https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/2783dfbe9280d98666e6adb2d2b08c60accf6af3/BoardConfigCommon.mk"
+lineage_fstab = "https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/99f2faa5da42902290882391a431e08fbad81898/init/fstab.qcom"
+mainline_dts = "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dts"
+aosp_bootimg_h = "https://android.googlesource.com/platform/system/tools/mkbootimg/+/d2bb0af5ba6d3198a3e99529c97eda1be0b5a093/include/bootimg/bootimg.h"
+
+# Partition map. Sizes marked "unknown" must be read from the device before a
+# flash plan can be trusted; the exact command is in needs_verification.
+# BOARD_*IMAGE_PARTITION_SIZE values are Android *build-time image size bounds*,
+# not a GPT read. They are conservative upper bounds and are labelled as such.
+[[partitions]]
+name = "boot_a"
+slot = "a"
+role = "boot image (kernel + initramfs + DTB)"
+size_bytes = 67108864
+size_source = "LineageOS BOARD_BOOTIMAGE_PARTITION_SIZE (Android build-time image size bound, not a GPT read)"
+source_url = "https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/2783dfbe9280d98666e6adb2d2b08c60accf6af3/BoardConfigCommon.mk"
+verified_on_device = false
+needs_verification = "fastboot getvar partition-size:boot_a"
+
+[[partitions]]
+name = "boot_b"
+slot = "b"
+role = "boot image (inactive slot)"
+size_bytes = 67108864
+size_source = "LineageOS BOARD_BOOTIMAGE_PARTITION_SIZE (Android build-time image size bound, not a GPT read)"
+source_url = "https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/2783dfbe9280d98666e6adb2d2b08c60accf6af3/BoardConfigCommon.mk"
+verified_on_device = false
+needs_verification = "fastboot getvar partition-size:boot_b"
+
+[[partitions]]
+name = "dtbo_a"
+slot = "a"
+role = "device tree overlay (Android stock; this pipeline does not produce one)"
+size_bytes = 8388608
+size_source = "LineageOS BOARD_DTBOIMG_PARTITION_SIZE (Android build-time image size bound, not a GPT read)"
+source_url = "https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/2783dfbe9280d98666e6adb2d2b08c60accf6af3/BoardConfigCommon.mk"
+verified_on_device = false
+needs_verification = "fastboot getvar partition-size:dtbo_a"
+
+[[partitions]]
+name = "dtbo_b"
+slot = "b"
+role = "device tree overlay (inactive slot)"
+size_bytes = 8388608
+size_source = "LineageOS BOARD_DTBOIMG_PARTITION_SIZE (Android build-time image size bound, not a GPT read)"
+source_url = "https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/2783dfbe9280d98666e6adb2d2b08c60accf6af3/BoardConfigCommon.mk"
+verified_on_device = false
+needs_verification = "fastboot getvar partition-size:dtbo_b"
+
+[[partitions]]
+name = "vbmeta_a"
+slot = "a"
+role = "Android verified boot metadata"
+size_bytes = "unknown"
+size_source = "no upstream size fetched; Android AVB does not publish a fixed partition size"
+verified_on_device = false
+needs_verification = "fastboot getvar partition-size:vbmeta_a"
+
+[[partitions]]
+name = "vbmeta_b"
+slot = "b"
+role = "Android verified boot metadata (inactive slot)"
+size_bytes = "unknown"
+size_source = "no upstream size fetched; Android AVB does not publish a fixed partition size"
+verified_on_device = false
+needs_verification = "fastboot getvar partition-size:vbmeta_b"
+
+[[partitions]]
+name = "system_a"
+slot = "a"
+role = "Android system image (not produced by this project yet)"
+size_bytes = 2998927360
+size_source = "LineageOS BOARD_SYSTEMIMAGE_PARTITION_SIZE (Android build-time image size bound, not a GPT read)"
+source_url = "https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/2783dfbe9280d98666e6adb2d2b08c60accf6af3/BoardConfigCommon.mk"
+verified_on_device = false
+needs_verification = "fastboot getvar partition-size:system_a"
+
+[[partitions]]
+name = "system_b"
+slot = "b"
+role = "Android system image (inactive slot)"
+size_bytes = 2998927360
+size_source = "LineageOS BOARD_SYSTEMIMAGE_PARTITION_SIZE (Android build-time image size bound, not a GPT read)"
+source_url = "https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/2783dfbe9280d98666e6adb2d2b08c60accf6af3/BoardConfigCommon.mk"
+verified_on_device = false
+needs_verification = "fastboot getvar partition-size:system_b"
+
+[[partitions]]
+name = "vendor_a"
+slot = "a"
+role = "vendor image (firmware blobs, not produced by this project yet)"
+size_bytes = 1073741824
+size_source = "LineageOS BOARD_VENDORIMAGE_PARTITION_SIZE (Android build-time image size bound, not a GPT read)"
+source_url = "https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/2783dfbe9280d98666e6adb2d2b08c60accf6af3/BoardConfigCommon.mk"
+verified_on_device = false
+needs_verification = "fastboot getvar partition-size:vendor_a"
+
+[[partitions]]
+name = "vendor_b"
+slot = "b"
+role = "vendor image (inactive slot)"
+size_bytes = 1073741824
+size_source = "LineageOS BOARD_VENDORIMAGE_PARTITION_SIZE (Android build-time image size bound, not a GPT read)"
+source_url = "https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/2783dfbe9280d98666e6adb2d2b08c60accf6af3/BoardConfigCommon.mk"
+verified_on_device = false
+needs_verification = "fastboot getvar partition-size:vendor_b"
+
+[[partitions]]
+name = "userdata"
+slot = ""
+role = "user data (/data); capacity varies by 128 GB / 256 GB SKU"
+size_bytes = "unknown"
+size_source = "BOARD_USERDATAIMAGE_PARTITION_SIZE is an Android image size, not the device GPT size; fajita ships in multiple storage capacities"
+verified_on_device = false
+needs_verification = "fastboot getvar partition-size:userdata"
+
+[[partitions]]
+name = "persist"
+slot = ""
+role = "persistent modem/sensor calibration (shared, not A/B)"
+size_bytes = "unknown"
+size_source = "present in LineageOS fstab.qcom; no size in any fetched source"
+source_url = "https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/99f2faa5da42902290882391a431e08fbad81898/init/fstab.qcom"
+verified_on_device = false
+needs_verification = "fastboot getvar partition-size:persist"
+
+[[partitions]]
+name = "modem_a"
+slot = "a"
+role = "modem firmware (shared mount can be slot-selected in Android)"
+size_bytes = "unknown"
+size_source = "present in LineageOS fstab.qcom; no size in any fetched source"
+source_url = "https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/99f2faa5da42902290882391a431e08fbad81898/init/fstab.qcom"
+verified_on_device = false
+needs_verification = "fastboot getvar partition-size:modem_a"
+
+[[partitions]]
+name = "modem_b"
+slot = "b"
+role = "modem firmware (inactive slot)"
+size_bytes = "unknown"
+size_source = "present in LineageOS fstab.qcom; no size in any fetched source"
+source_url = "https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/99f2faa5da42902290882391a431e08fbad81898/init/fstab.qcom"
+verified_on_device = false
+needs_verification = "fastboot getvar partition-size:modem_b"
+
+[[partitions]]
+name = "dsp_a"
+slot = "a"
+role = "DSP firmware partition"
+size_bytes = "unknown"
+size_source = "present in LineageOS fstab.qcom; no size in any fetched source"
+source_url = "https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/99f2faa5da42902290882391a431e08fbad81898/init/fstab.qcom"
+verified_on_device = false
+needs_verification = "fastboot getvar partition-size:dsp_a"
+
+[[partitions]]
+name = "dsp_b"
+slot = "b"
+role = "DSP firmware partition (inactive slot)"
+size_bytes = "unknown"
+size_source = "present in LineageOS fstab.qcom; no size in any fetched source"
+source_url = "https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/99f2faa5da42902290882391a431e08fbad81898/init/fstab.qcom"
+verified_on_device = false
+needs_verification = "fastboot getvar partition-size:dsp_b"
+
+[[partitions]]
+name = "bluetooth_a"
+slot = "a"
+role = "Bluetooth firmware partition"
+size_bytes = "unknown"
+size_source = "present in LineageOS fstab.qcom; no size in any fetched source"
+source_url = "https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/99f2faa5da42902290882391a431e08fbad81898/init/fstab.qcom"
+verified_on_device = false
+needs_verification = "fastboot getvar partition-size:bluetooth_a"
+
+[[partitions]]
+name = "bluetooth_b"
+slot = "b"
+role = "Bluetooth firmware partition (inactive slot)"
+size_bytes = "unknown"
+size_source = "present in LineageOS fstab.qcom; no size in any fetched source"
+source_url = "https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/99f2faa5da42902290882391a431e08fbad81898/init/fstab.qcom"
+verified_on_device = false
+needs_verification = "fastboot getvar partition-size:bluetooth_b"
+
+[[partitions]]
+name = "op2"
+slot = ""
+role = "OnePlus vendor data partition mounted at /mnt/vendor/op2"
+size_bytes = "unknown"
+size_source = "present in LineageOS fstab.qcom; no size in any fetched source"
+source_url = "https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/99f2faa5da42902290882391a431e08fbad81898/init/fstab.qcom"
+verified_on_device = false
+needs_verification = "fastboot getvar partition-size:op2"
+
+[[partitions]]
+name = "misc"
+slot = ""
+role = "bootloader misc / command partition"
+size_bytes = "unknown"
+size_source = "present in LineageOS fstab.qcom; no size in any fetched source"
+source_url = "https://raw.githubusercontent.com/LineageOS/android_device_oneplus_sdm845-common/99f2faa5da42902290882391a431e08fbad81898/init/fstab.qcom"
+verified_on_device = false
+needs_verification = "fastboot getvar partition-size:misc"

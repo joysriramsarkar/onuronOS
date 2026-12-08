@@ -17,15 +17,18 @@
 // For an event containing `n`, the *server* picks it. Every `new_id` below is
 // therefore taken from the request arguments, never generated locally.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
+use std::net::Shutdown;
 use std::os::fd::RawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::input::{Device, InputState, KeyInput, PointerInput};
 use super::protocol::*;
+use super::region::{Rect, Region};
 use super::shm::{BufferLayout, ShmPool};
 use super::wire::{self, Arg, EncodedMessage};
 
@@ -50,6 +53,11 @@ pub struct SurfaceFrame {
     pub offset: (i32, i32),
     /// Monotonic commit counter, so a presenter can tell frames apart.
     pub serial: u64,
+    /// Regions of the buffer that changed since the previous frame, in buffer
+    /// pixels (`damage` is converted from surface-local by `buffer_scale`, and
+    /// `damage_buffer` is already in this space). Empty means the client
+    /// declared no change.
+    pub damage: Vec<Rect>,
 }
 
 impl SurfaceFrame {
@@ -95,12 +103,20 @@ pub struct CompositorState {
     generation: u64,
     /// Surfaces that have been destroyed, so the presenter can drop them.
     destroyed: Vec<SurfaceKey>,
+    /// Damage committed since the last `take_damage`, unioned per surface.
+    damage: Vec<(SurfaceKey, Vec<Rect>)>,
 }
 
 impl CompositorState {
     /// Record a commit and queue it for the presenter.
     pub(crate) fn commit(&mut self, frame: SurfaceFrame) {
         self.generation += 1;
+        if !frame.damage.is_empty() {
+            match self.damage.iter_mut().find(|(key, _)| *key == frame.key) {
+                Some((_, rects)) => rects.extend_from_slice(&frame.damage),
+                None => self.damage.push((frame.key, frame.damage.clone())),
+            }
+        }
         if let Some(slot) = self.frames.iter_mut().find(|f| f.key == frame.key) {
             *slot = frame.clone();
         } else {
@@ -109,9 +125,10 @@ impl CompositorState {
         self.pending.push(frame);
     }
 
-    fn destroy(&mut self, key: SurfaceKey) {
+    pub(crate) fn destroy(&mut self, key: SurfaceKey) {
         self.frames.retain(|f| f.key != key);
         self.pending.retain(|f| f.key != key);
+        self.damage.retain(|(k, _)| *k != key);
         self.destroyed.push(key);
     }
 
@@ -137,6 +154,17 @@ impl CompositorState {
     /// Drain the surfaces destroyed since the last call.
     pub fn take_destroyed(&mut self) -> Vec<SurfaceKey> {
         std::mem::take(&mut self.destroyed)
+    }
+
+    /// Drain the damage committed since the last call, one entry per surface.
+    ///
+    /// A presenter calls this once per frame, after reading [`frames`]. The
+    /// rectangles are in buffer pixels and may overlap each other; the damage
+    /// path coalesces them before touching the output.
+    ///
+    /// [`frames`]: Self::frames
+    pub fn take_damage(&mut self) -> Vec<(SurfaceKey, Vec<Rect>)> {
+        std::mem::take(&mut self.damage)
     }
 }
 
@@ -233,6 +261,8 @@ struct Client {
     objects: HashMap<u32, ObjectKind>,
     /// Surfaces this client created: object id -> pending state.
     surfaces: HashMap<u32, SurfaceState>,
+    /// `wl_region` objects this client created, keyed by object id.
+    regions: HashMap<u32, Region>,
     /// shm pools, keyed by object id.
     pools: HashMap<u32, Arc<ShmPool>>,
     /// Buffers: object id -> (pool id, layout, format).
@@ -250,10 +280,20 @@ struct Client {
     /// a client that creates one can destroy it again, even though `get_popup`
     /// is not implemented.
     xdg_positioners: HashMap<u32, PositionerState>,
+    /// `xdg_popup` role objects, keyed by object id.
+    xdg_popups: HashMap<u32, PopupState>,
     /// The serial from the most recent `xdg_wm_base.pong`, for diagnostics and
     /// tests. Pongs are accepted whether or not we are tracking a ping.
     last_pong: Option<u32>,
     serial: u32,
+    /// Seat state shared with the injection API and every other client. Held
+    /// here so `get_pointer`/`get_keyboard` and surface teardown can register
+    /// and unregister this client's objects.
+    input: Arc<Mutex<InputState>>,
+    /// Live popup ids, shared with `WaylandServer::dismiss_popup` on the
+    /// compositor thread. Without it a dismissal could name an id the client
+    /// already destroyed and someone else has since reused.
+    popups: Arc<Mutex<HashSet<(u64, u32)>>>,
 }
 
 /// State that accumulates between `attach` and `commit`.
@@ -265,6 +305,20 @@ struct SurfaceState {
     buffer_scale: i32,
     transform: u32,
     offset: (i32, i32),
+    /// `wl_surface.damage` rectangles awaiting commit, in surface-local pixels.
+    damage: Region,
+    /// `wl_surface.damage_buffer` rectangles awaiting commit, in buffer pixels.
+    damage_buffer: Region,
+    /// `wl_surface.set_opaque_region` content, copied from the `wl_region`.
+    /// Stored (and therefore validated) even though this CPU compositor does
+    /// not yet use it to skip blending.
+    opaque_region: Option<Vec<Rect>>,
+    /// `wl_surface.set_input_region` content. Input hit-testing lives in
+    /// `input.rs`, which does not consult it yet.
+    input_region: Option<Vec<Rect>>,
+    /// The size of the buffer at the previous commit, so a size change can be
+    /// treated as damaging the whole new buffer.
+    committed_size: Option<(u32, u32)>,
 }
 
 /// The `xdg_surface` half of a window: the role base shared by all xdg roles.
@@ -311,6 +365,16 @@ struct PositionerState {
     offset: (i32, i32),
 }
 
+/// An `xdg_popup` role: which xdg_surface it sits on, which xdg_surface is its
+/// parent, and the geometry the positioner resolved to.
+#[derive(Default, Clone)]
+struct PopupState {
+    xdg_surface: u32,
+    parent: Option<u32>,
+    /// Position in the parent surface's coordinate space, plus the size.
+    geometry: (i32, i32, i32, i32),
+}
+
 /// The listening server.
 pub struct WaylandServer {
     listener: UnixListener,
@@ -330,6 +394,20 @@ pub struct WaylandServer {
     /// of polling. Polling loses frames: a client that commits and then
     /// destroys its surface inside one poll interval would never be drawn.
     wake: Arc<WakeHandle>,
+    /// Seat state: capabilities, focus, pressed buttons/keys, and the client
+    /// object ids an injected event must be addressed to.
+    input: Arc<Mutex<InputState>>,
+    /// Popups that are still alive, keyed by (client, popup object). Used by
+    /// `dismiss_popup` to refuse an id that was already destroyed.
+    popups: Arc<Mutex<HashSet<(u64, u32)>>>,
+    /// Serialises whole injection calls.
+    ///
+    /// The seat serial counter already orders events, but messages are written
+    /// after the seat lock is dropped so a stalled client cannot freeze the
+    /// seat. This guard makes that safe: one call builds its events and writes
+    /// them before the next call allocates a serial, so wire order matches the
+    /// counter even if two threads inject at once.
+    inject: Mutex<()>,
 }
 
 /// An eventfd used to wake a blocked presenter.
@@ -488,7 +566,18 @@ impl WaylandServer {
             output,
             running: Arc::new(AtomicBool::new(true)),
             wake: Arc::new(WakeHandle::new()?),
+            input: Arc::new(Mutex::new(InputState::default())),
+            popups: Arc::new(Mutex::new(HashSet::new())),
+            inject: Mutex::new(()),
         })
+    }
+
+    /// The seat's current capability mask (`wl_seat.capability` bits).
+    pub fn input_capabilities(&self) -> u32 {
+        self.input
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capabilities()
     }
 
     /// The socket path clients connect to.
@@ -540,6 +629,8 @@ impl WaylandServer {
         let running = Arc::clone(&self.running);
         let wake = Arc::clone(&self.wake);
         let writers = Arc::clone(&self.writers);
+        let input = Arc::clone(&self.input);
+        let popups = Arc::clone(&self.popups);
         std::thread::spawn(move || {
             let mut client = Client {
                 id,
@@ -547,6 +638,7 @@ impl WaylandServer {
                 write,
                 objects: HashMap::new(),
                 surfaces: HashMap::new(),
+                regions: HashMap::new(),
                 pools: HashMap::new(),
                 buffers: HashMap::new(),
                 callbacks: Vec::new(),
@@ -554,8 +646,11 @@ impl WaylandServer {
                 xdg_surfaces: HashMap::new(),
                 xdg_toplevels: HashMap::new(),
                 xdg_positioners: HashMap::new(),
+                xdg_popups: HashMap::new(),
                 last_pong: None,
                 serial: 0,
+                input: Arc::clone(&input),
+                popups: Arc::clone(&popups),
             };
             client.objects.insert(1, ObjectKind::Display);
             // A protocol error or a dropped connection ends the client; either
@@ -565,6 +660,17 @@ impl WaylandServer {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&id);
+            // The pointer/keyboard objects this client owned are gone with the
+            // connection; focus must not keep pointing at it.
+            input
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove_client(id);
+            // So are its popups: a dismissal must not find a stale id.
+            popups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(owner, _)| *owner != id);
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             let keys: Vec<SurfaceKey> = st
                 .frames()
@@ -633,6 +739,463 @@ impl WaylandServer {
         }
         Ok(())
     }
+
+    /// Feed one pointer event into the seat.
+    ///
+    /// This is the single entry point the compositor's input loop uses; there
+    /// is no second path for tests. `Enter` moves focus (sending `leave` for the
+    /// old surface first), `Motion`/`Button`/`Axis` go to the focused surface,
+    /// and `Leave` clears it. An `Enter` naming a surface with no committed
+    /// frame is ignored: an unmapped surface is not under the pointer.
+    ///
+    /// Events are only addressed to a live `wl_pointer`; a client that never
+    /// created one still has its focus recorded, and receives `enter` when it
+    /// does. A write failure shuts down that one client and is returned, so the
+    /// caller can log it without taking the compositor down.
+    pub fn inject_pointer(&self, event: PointerInput) -> io::Result<()> {
+        // Hold the call-level guard across both building and delivery, so a
+        // concurrent injection cannot put a later serial on the wire first.
+        let _inject = self.inject.lock().unwrap_or_else(|e| e.into_inner());
+        // The compositor state lock is taken and released before the seat lock,
+        // never nested inside it: surface teardown takes them in the opposite
+        // order, and holding both ways would deadlock.
+        if let PointerInput::Enter { target, .. } = event {
+            let mapped = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .frame(target)
+                .is_some();
+            if !mapped {
+                return Ok(());
+            }
+        }
+
+        let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+        // A device that has been reported absent must not produce events.
+        if !input.has_device(Device::Pointer) {
+            return Ok(());
+        }
+        let mut pending: Vec<(u64, wire::Encoder)> = Vec::new();
+        match event {
+            PointerInput::Enter { target, x, y } => {
+                input.pointer_pos = (x, y);
+                if input.pointer_focus == Some(target) {
+                    // Re-entering the focused surface is a motion, not a second
+                    // enter: duplicate enters are not meaningful to a client.
+                    if let Some(pointer) = input.client(target.client).pointer {
+                        let time = now_ms();
+                        pending.push((target.client, pointer_motion_event(pointer, time, x, y)));
+                        pending.push((target.client, pointer_frame_event(pointer)));
+                    }
+                } else {
+                    if let Some(old) = input.pointer_focus {
+                        if let Some(pointer) = input.client(old.client).pointer {
+                            let serial = input.next_serial();
+                            pending.push((
+                                old.client,
+                                pointer_leave_event(pointer, serial, old.object),
+                            ));
+                            pending.push((old.client, pointer_frame_event(pointer)));
+                        }
+                    }
+                    if let Some(old) = input.keyboard_focus {
+                        if let Some(keyboard) = input.client(old.client).keyboard {
+                            let serial = input.next_serial();
+                            pending.push((
+                                old.client,
+                                keyboard_leave_event(keyboard, serial, old.object),
+                            ));
+                        }
+                    }
+                    input.pointer_focus = Some(target);
+                    // Focus follows the pointer until a shell exists that can
+                    // move keyboard focus independently.
+                    input.keyboard_focus = Some(target);
+                    if let Some(pointer) = input.client(target.client).pointer {
+                        let serial = input.next_serial();
+                        pending.push((
+                            target.client,
+                            pointer_enter_event(pointer, serial, target.object, x, y),
+                        ));
+                        pending.push((target.client, pointer_frame_event(pointer)));
+                    }
+                    if let Some(keyboard) = input.client(target.client).keyboard {
+                        let keys = input.pressed_keycodes_on_wire();
+                        let serial = input.next_serial();
+                        let modifiers = input.modifiers;
+                        let modifiers_serial = input.next_serial();
+                        pending.push((
+                            target.client,
+                            keyboard_enter_event(keyboard, serial, target.object, &keys),
+                        ));
+                        pending.push((
+                            target.client,
+                            keyboard_modifiers_event(
+                                keyboard,
+                                modifiers_serial,
+                                modifiers.depressed,
+                                modifiers.latched,
+                                modifiers.locked,
+                                modifiers.group,
+                            ),
+                        ));
+                    }
+                }
+            }
+            PointerInput::Motion { x, y } => {
+                input.pointer_pos = (x, y);
+                if let Some(focus) = input.pointer_focus {
+                    if let Some(pointer) = input.client(focus.client).pointer {
+                        let time = now_ms();
+                        pending.push((focus.client, pointer_motion_event(pointer, time, x, y)));
+                        pending.push((focus.client, pointer_frame_event(pointer)));
+                    }
+                }
+            }
+            PointerInput::Leave => {
+                if let Some(old) = input.pointer_focus.take() {
+                    if let Some(pointer) = input.client(old.client).pointer {
+                        let serial = input.next_serial();
+                        pending
+                            .push((old.client, pointer_leave_event(pointer, serial, old.object)));
+                        pending.push((old.client, pointer_frame_event(pointer)));
+                    }
+                }
+                if let Some(old) = input.keyboard_focus.take() {
+                    if let Some(keyboard) = input.client(old.client).keyboard {
+                        let serial = input.next_serial();
+                        pending.push((
+                            old.client,
+                            keyboard_leave_event(keyboard, serial, old.object),
+                        ));
+                    }
+                }
+            }
+            PointerInput::Button { button, pressed } => {
+                // The state changes even with no focus, so the next enter can
+                // report the button that is still held.
+                if input.set_button(button, pressed) {
+                    if let Some(focus) = input.pointer_focus {
+                        if let Some(pointer) = input.client(focus.client).pointer {
+                            let serial = input.next_serial();
+                            let state = if pressed {
+                                pointer_button_state::PRESSED
+                            } else {
+                                pointer_button_state::RELEASED
+                            };
+                            pending.push((
+                                focus.client,
+                                pointer_button_event(pointer, serial, now_ms(), button, state),
+                            ));
+                            pending.push((focus.client, pointer_frame_event(pointer)));
+                        }
+                    }
+                }
+            }
+            PointerInput::Axis {
+                axis,
+                value,
+                discrete,
+            } => {
+                if let Some(focus) = input.pointer_focus {
+                    if let Some(pointer) = input.client(focus.client).pointer {
+                        let time = now_ms();
+                        pending.push((
+                            focus.client,
+                            pointer_axis_source_event(pointer, pointer_axis_source::WHEEL),
+                        ));
+                        if discrete != 0 {
+                            pending.push((
+                                focus.client,
+                                pointer_axis_discrete_event(pointer, axis, discrete),
+                            ));
+                        }
+                        pending
+                            .push((focus.client, pointer_axis_event(pointer, time, axis, value)));
+                        pending.push((focus.client, pointer_frame_event(pointer)));
+                    }
+                }
+            }
+        }
+        drop(input);
+        self.deliver(pending)
+    }
+
+    /// Feed one keyboard event into the seat.
+    ///
+    /// A key transition is only sent to the focused client's `wl_keyboard`; a
+    /// modifier change is seat-wide and goes to every keyboard object, which is
+    /// what lets an unfocused client keep its indicator state right. The
+    /// keycode is the Linux input code (`KEY_A` = 30); the wire value is that
+    /// code minus 8.
+    pub fn inject_key(&self, event: KeyInput) -> io::Result<()> {
+        let _inject = self.inject.lock().unwrap_or_else(|e| e.into_inner());
+        let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+        if !input.has_device(Device::Keyboard) {
+            return Ok(());
+        }
+        let mut pending: Vec<(u64, wire::Encoder)> = Vec::new();
+        match event {
+            KeyInput::Key { keycode, pressed } => {
+                if input.set_key(keycode, pressed) {
+                    if let Some(focus) = input.keyboard_focus {
+                        if let Some(keyboard) = input.client(focus.client).keyboard {
+                            let serial = input.next_serial();
+                            let wire_key = keycode.saturating_sub(8);
+                            let state = if pressed {
+                                keyboard_key_state::PRESSED
+                            } else {
+                                keyboard_key_state::RELEASED
+                            };
+                            pending.push((
+                                focus.client,
+                                keyboard_key_event(keyboard, serial, now_ms(), wire_key, state),
+                            ));
+                        }
+                    }
+                }
+            }
+            KeyInput::Modifiers(modifiers) => {
+                if input.modifiers != modifiers {
+                    input.modifiers = modifiers;
+                    let targets = input.keyboards();
+                    for (client, keyboard) in targets {
+                        let serial = input.next_serial();
+                        pending.push((
+                            client,
+                            keyboard_modifiers_event(
+                                keyboard,
+                                serial,
+                                modifiers.depressed,
+                                modifiers.latched,
+                                modifiers.locked,
+                                modifiers.group,
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        drop(input);
+        self.deliver(pending)
+    }
+
+    /// Add or remove a seat device and re-broadcast `wl_seat.capabilities`.
+    ///
+    /// Removing a device sends `leave` to the focused surface *before* the
+    /// capability event: a client may destroy the pointer/keyboard object as
+    /// soon as it sees the capability disappear, and no event may follow that.
+    pub fn set_device_present(&self, device: Device, present: bool) -> io::Result<()> {
+        let _inject = self.inject.lock().unwrap_or_else(|e| e.into_inner());
+        let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+        if !input.set_present(device, present) {
+            return Ok(());
+        }
+        let capabilities = input.capabilities();
+        let mut pending: Vec<(u64, wire::Encoder)> = Vec::new();
+
+        if !present {
+            if device == Device::Pointer {
+                if let Some(old) = input.pointer_focus.take() {
+                    if let Some(pointer) = input.client(old.client).pointer {
+                        let serial = input.next_serial();
+                        pending
+                            .push((old.client, pointer_leave_event(pointer, serial, old.object)));
+                        pending.push((old.client, pointer_frame_event(pointer)));
+                    }
+                }
+            }
+            if device == Device::Keyboard {
+                if let Some(old) = input.keyboard_focus.take() {
+                    if let Some(keyboard) = input.client(old.client).keyboard {
+                        let serial = input.next_serial();
+                        pending.push((
+                            old.client,
+                            keyboard_leave_event(keyboard, serial, old.object),
+                        ));
+                    }
+                }
+            }
+            // Events must stop even if the client has not released yet, and a
+            // later get_pointer/get_keyboard must be able to arm a new object.
+            input.retire(device);
+        }
+
+        for (client, seat) in input.seats() {
+            pending.push((client, seat_capabilities_event(seat, capabilities)));
+        }
+        drop(input);
+        self.deliver(pending)
+    }
+
+    /// Dismiss a popup by sending `xdg_popup.popup_done`.
+    ///
+    /// `client_id` and `popup` are the pair returned by the compositor's own
+    /// registry view; the call is refused if that popup is no longer alive, so a
+    /// dismissal racing a client destroy cannot name a reused object id. The
+    /// popup object and its surface stay alive until the client destroys them,
+    /// as the protocol requires.
+    pub fn dismiss_popup(&self, client_id: u64, popup: u32) -> io::Result<()> {
+        let _inject = self.inject.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = self
+            .popups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(client_id, popup));
+        if !removed {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("client {client_id} has no live popup {popup}"),
+            ));
+        }
+        let mut encoder = xdg_popup_popup_done_event(popup);
+        let message = encoder.finish().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("could not serialise popup_done: {e}"),
+            )
+        })?;
+        self.write_batch(client_id, &[message])
+    }
+
+    /// Group messages by client and write each group, in order.
+    ///
+    /// A failure closes only the client whose socket failed: the compositor
+    /// keeps serving everyone else. The failing client's reader is shut down, so
+    /// its session thread exits instead of staying blocked on a broken socket.
+    fn deliver(&self, pending: Vec<(u64, wire::Encoder)>) -> io::Result<()> {
+        let mut batches: Vec<(u64, Vec<EncodedMessage>)> = Vec::new();
+        for (client, mut encoder) in pending {
+            let message = encoder.finish().map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("could not serialise an input event: {e}"),
+                )
+            })?;
+            match batches.iter_mut().find(|(id, _)| *id == client) {
+                Some((_, messages)) => messages.push(message),
+                None => batches.push((client, vec![message])),
+            }
+        }
+
+        let mut first_error = None;
+        for (client, messages) in batches {
+            if let Err(e) = self.write_batch(client, &messages) {
+                self.drop_client(client);
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Write one client's messages under its writer lock, so they cannot
+    /// interleave with an event the client thread is writing.
+    fn write_batch(&self, client: u64, messages: &[EncodedMessage]) -> io::Result<()> {
+        let writer = self
+            .writers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&client)
+            .cloned();
+        // A client that disconnected between focus and delivery is not an
+        // error: there is simply nobody to tell.
+        let Some(writer) = writer else {
+            return Ok(());
+        };
+        let mut stream = writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut result = Ok(());
+        for message in messages {
+            if let Err(e) = stream.write_all(&message.bytes) {
+                result = Err(e);
+                break;
+            }
+        }
+        if result.is_ok() {
+            if let Err(e) = stream.flush() {
+                result = Err(e);
+            }
+        }
+        if result.is_err() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        result
+    }
+
+    fn drop_client(&self, client: u64) {
+        let writer = self
+            .writers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&client)
+            .cloned();
+        if let Some(writer) = writer {
+            let stream = writer.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// Milliseconds on a clock that never goes backwards, for the `time` argument
+/// of `wl_pointer`/`wl_keyboard` events.
+fn now_ms() -> u32 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let epoch = EPOCH.get_or_init(std::time::Instant::now);
+    epoch.elapsed().as_millis() as u32
+}
+
+/// Resolve an `xdg_positioner` to a popup rectangle in the parent's
+/// surface-local coordinates.
+///
+/// This is the protocol's simple anchoring rule, without
+/// `constraint_adjustment`: the anchor picks a point on the anchor rectangle
+/// (or its centre), gravity picks which edge of the popup sits on that point
+/// (or centres it), and the offset is added last. A popup near the screen edge
+/// is therefore not flipped back on screen yet; that is the one part of
+/// positioner semantics this server does not implement (ADR-0030).
+fn place_popup(p: &PositionerState) -> (i32, i32, i32, i32) {
+    // `xdg_positioner.anchor` bits: top 1, bottom 2, left 4, right 8.
+    let (ax, ay, aw, ah) = p.anchor_rect;
+    let anchor_x = if p.anchor & 4 != 0 {
+        ax
+    } else if p.anchor & 8 != 0 {
+        ax.saturating_add(aw)
+    } else {
+        ax.saturating_add(aw / 2)
+    };
+    let anchor_y = if p.anchor & 1 != 0 {
+        ay
+    } else if p.anchor & 2 != 0 {
+        ay.saturating_add(ah)
+    } else {
+        ay.saturating_add(ah / 2)
+    };
+    let (width, height) = p.size;
+    let x = if p.gravity & 4 != 0 {
+        anchor_x
+    } else if p.gravity & 8 != 0 {
+        anchor_x.saturating_sub(width)
+    } else {
+        anchor_x.saturating_sub(width / 2)
+    };
+    let y = if p.gravity & 1 != 0 {
+        anchor_y
+    } else if p.gravity & 2 != 0 {
+        anchor_y.saturating_sub(height)
+    } else {
+        anchor_y.saturating_sub(height / 2)
+    };
+    (
+        x.saturating_add(p.offset.0),
+        y.saturating_add(p.offset.1),
+        width,
+        height,
+    )
 }
 
 impl Drop for WaylandServer {
@@ -676,12 +1239,15 @@ impl Client {
         // An fd can only travel with at least one byte of payload. Every
         // Wayland message has an 8-byte header, so that is satisfied already.
         let fds = std::mem::take(&mut msg.fds);
-        send_with_fds(&stream, &msg.bytes, &fds).map_err(|e| self.transport_err(e))?;
+        let result = send_with_fds(&stream, &msg.bytes, &fds);
+        // Close our copies whether or not the transfer succeeded. On failure
+        // the peer never received them, so skipping this would leak one fd per
+        // failed send — the FdGuard discipline applies to every fd we hand over,
+        // not only to fds we receive.
         for fd in fds {
-            // The kernel duplicated each descriptor into the peer's table; ours
-            // must be closed or it leaks.
             unsafe { libc::close(fd) };
         }
+        result.map_err(|e| self.transport_err(e))?;
         Ok(())
     }
 
@@ -915,7 +1481,15 @@ impl Client {
             }
             (ObjectKind::Compositor, compositor_req::CREATE_REGION) => {
                 let id = req.args[0].as_u32().unwrap();
+                if id == 0 || self.objects.contains_key(&id) {
+                    return Err(self.err(
+                        req.object,
+                        display_error::INVALID_OBJECT,
+                        &format!("create_region: invalid or already-used new_id {id}"),
+                    ));
+                }
                 self.objects.insert(id, ObjectKind::Region);
+                self.regions.insert(id, Region::new());
                 Ok(())
             }
             (ObjectKind::Surface, surface_req::DESTROY) => {
@@ -924,6 +1498,10 @@ impl Client {
                     object: req.object,
                 };
                 state.lock().unwrap_or_else(|e| e.into_inner()).destroy(key);
+                // A destroyed surface cannot be focused. Nothing is sent: the
+                // object no longer exists, and a `leave` naming it would be a
+                // protocol violation.
+                self.clear_focus_for_surface(req.object);
                 // An xdg surface belongs to exactly one wl_surface. Leaving it
                 // behind would keep ids alive that name a destroyed surface, so
                 // the whole role chain goes with it.
@@ -943,9 +1521,17 @@ impl Client {
                 Ok(())
             }
             (ObjectKind::Surface, surface_req::DAMAGE) => {
-                // Damage is accepted and validated but this software compositor
-                // recomposites the whole surface, so it is not yet used to limit
-                // the blit. Recorded rather than silently dropped.
+                // `wl_surface.damage` is surface-local. A non-positive width or
+                // height is ignored, as the protocol specifies; negative
+                // coordinates are legal and are clipped by the compositor.
+                let (x, y, w, h) = rect_args(&req);
+                if w > 0 && h > 0 {
+                    self.surfaces
+                        .entry(req.object)
+                        .or_default()
+                        .damage
+                        .add(Rect::new(x, y, w as u32, h as u32));
+                }
                 Ok(())
             }
             (ObjectKind::Surface, surface_req::FRAME) => {
@@ -956,8 +1542,33 @@ impl Client {
             }
             (ObjectKind::Surface, surface_req::SET_OPAQUE_REGION)
             | (ObjectKind::Surface, surface_req::SET_INPUT_REGION) => {
-                // Region clipping is not implemented; the request is accepted so
-                // clients that always send it still work.
+                // A region argument is a `wl_region` object id, or 0 to clear
+                // it. The region is copied: destroying the wl_region afterwards
+                // must not change a surface that already used it.
+                let region_id = req.args[0].as_u32().unwrap();
+                let rects = if region_id == 0 {
+                    None
+                } else {
+                    match self.regions.get(&region_id) {
+                        Some(r) => Some(r.rects().to_vec()),
+                        None => {
+                            return Err(self.err(
+                                req.object,
+                                display_error::INVALID_OBJECT,
+                                &format!(
+                                    "set_opaque_region/set_input_region: object {region_id} \
+                                     is not a live wl_region"
+                                ),
+                            ))
+                        }
+                    }
+                };
+                let state = self.surfaces.entry(req.object).or_default();
+                if req.opcode == surface_req::SET_OPAQUE_REGION {
+                    state.opaque_region = rects;
+                } else {
+                    state.input_region = rects;
+                }
                 Ok(())
             }
             (ObjectKind::Surface, surface_req::COMMIT) => {
@@ -987,7 +1598,18 @@ impl Client {
                 self.surfaces.entry(req.object).or_default().buffer_scale = s;
                 Ok(())
             }
-            (ObjectKind::Surface, surface_req::DAMAGE_BUFFER) => Ok(()),
+            (ObjectKind::Surface, surface_req::DAMAGE_BUFFER) => {
+                // `wl_surface.damage_buffer` (v4) is already in buffer pixels.
+                let (x, y, w, h) = rect_args(&req);
+                if w > 0 && h > 0 {
+                    self.surfaces
+                        .entry(req.object)
+                        .or_default()
+                        .damage_buffer
+                        .add(Rect::new(x, y, w as u32, h as u32));
+                }
+                Ok(())
+            }
             (ObjectKind::Shm, shm_req::CREATE_POOL) => {
                 let id = req.args[0].as_u32().unwrap();
                 let size = req.args[2].as_i32().unwrap();
@@ -1090,26 +1712,222 @@ impl Client {
                 self.objects.remove(&req.object);
                 Ok(())
             }
-            (ObjectKind::Region, _) => Ok(()),
-            (ObjectKind::Seat, seat_req::GET_TOUCH) => {
-                let id = req.args[0].as_u32().unwrap();
-                self.objects.insert(id, ObjectKind::Touch);
+            (ObjectKind::Region, region_req::DESTROY) => {
+                self.regions.remove(&req.object);
+                self.objects.remove(&req.object);
                 Ok(())
             }
-            (ObjectKind::Seat, seat_req::GET_POINTER)
-            | (ObjectKind::Seat, seat_req::GET_KEYBOARD) => {
-                // Accepted so clients that always request a pointer or keyboard
-                // do not fail; the object is tracked with no events sent.
+            (ObjectKind::Region, region_req::ADD) => {
+                let (x, y, w, h) = rect_args(&req);
+                if w > 0 && h > 0 {
+                    if let Some(region) = self.regions.get_mut(&req.object) {
+                        region.add(Rect::new(x, y, w as u32, h as u32));
+                    }
+                }
+                Ok(())
+            }
+            (ObjectKind::Region, region_req::SUBTRACT) => {
+                let (x, y, w, h) = rect_args(&req);
+                if w > 0 && h > 0 {
+                    if let Some(region) = self.regions.get_mut(&req.object) {
+                        region.subtract(Rect::new(x, y, w as u32, h as u32));
+                    }
+                }
+                Ok(())
+            }
+            (ObjectKind::Seat, seat_req::GET_POINTER) => {
                 let id = req.args[0].as_u32().unwrap();
-                self.objects.insert(id, ObjectKind::Region);
+                {
+                    let input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+                    if !input.has_device(Device::Pointer) {
+                        return Err(self.err(
+                            req.object,
+                            seat_error::MISSING_CAPABILITY,
+                            "the seat has no pointer capability",
+                        ));
+                    }
+                    // A second pointer object on the same seat is refused, as
+                    // upstream libwayland-server does: there is one pointer, and
+                    // two objects would need a rule for which one gets events.
+                    if input.client(self.id).pointer.is_some() {
+                        return Err(self.err(
+                            req.object,
+                            seat_error::MISSING_CAPABILITY,
+                            "get_pointer called twice for this seat",
+                        ));
+                    }
+                }
+                if id == 0 || self.objects.contains_key(&id) {
+                    return Err(self.err(
+                        req.object,
+                        display_error::INVALID_OBJECT,
+                        &format!("get_pointer: invalid or already-used new_id {id}"),
+                    ));
+                }
+                self.objects.insert(id, ObjectKind::Pointer);
+                // If the pointer is already over one of this client's
+                // surfaces, the new object owes an enter: it became usable
+                // inside the surface, and a client that waits for enter would
+                // otherwise see no pointer at all.
+                let enter = {
+                    let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+                    input.client_mut(self.id).pointer = Some(id);
+                    match input.pointer_focus {
+                        Some(focus) if focus.client == self.id => {
+                            let serial = input.next_serial();
+                            Some((serial, focus.object, input.pointer_pos))
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some((serial, surface, (x, y))) = enter {
+                    self.emit(pointer_enter_event(id, serial, surface, x, y))?;
+                    self.emit(pointer_frame_event(id))?;
+                }
+                Ok(())
+            }
+            (ObjectKind::Seat, seat_req::GET_KEYBOARD) => {
+                let id = req.args[0].as_u32().unwrap();
+                {
+                    let input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+                    if !input.has_device(Device::Keyboard) {
+                        return Err(self.err(
+                            req.object,
+                            seat_error::MISSING_CAPABILITY,
+                            "the seat has no keyboard capability",
+                        ));
+                    }
+                    if input.client(self.id).keyboard.is_some() {
+                        return Err(self.err(
+                            req.object,
+                            seat_error::MISSING_CAPABILITY,
+                            "get_keyboard called twice for this seat",
+                        ));
+                    }
+                }
+                if id == 0 || self.objects.contains_key(&id) {
+                    return Err(self.err(
+                        req.object,
+                        display_error::INVALID_OBJECT,
+                        &format!("get_keyboard: invalid or already-used new_id {id}"),
+                    ));
+                }
+                let fd = super::input::create_keymap_memfd().map_err(|e| {
+                    self.err(
+                        req.object,
+                        display_error::NO_MEMORY,
+                        &format!("could not create the keymap memfd: {e}"),
+                    )
+                })?;
+                let size = super::input::KEYMAP_XKB_V1.len() as u32 + 1;
+                self.objects.insert(id, ObjectKind::Keyboard);
+                // The keymap must precede any `key` event: a client that has
+                // not received it cannot translate a keycode.
+                self.emit(keyboard_keymap_event(
+                    id,
+                    keyboard_keymap_format::XKB_V1,
+                    fd,
+                    size,
+                ))?;
+                // Repeat is the client's job on Wayland; these are the rate and
+                // delay it should use.
+                self.emit(keyboard_repeat_info_event(id, 25, 600))?;
+                let enter = {
+                    let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+                    input.client_mut(self.id).keyboard = Some(id);
+                    match input.keyboard_focus {
+                        Some(focus) if focus.client == self.id => {
+                            let keys = input.pressed_keycodes_on_wire();
+                            let serial = input.next_serial();
+                            let modifiers = input.modifiers;
+                            let modifiers_serial = input.next_serial();
+                            Some((serial, focus.object, keys, modifiers, modifiers_serial))
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some((serial, surface, keys, m, modifiers_serial)) = enter {
+                    self.emit(keyboard_enter_event(id, serial, surface, &keys))?;
+                    self.emit(keyboard_modifiers_event(
+                        id,
+                        modifiers_serial,
+                        m.depressed,
+                        m.latched,
+                        m.locked,
+                        m.group,
+                    ))?;
+                }
+                Ok(())
+            }
+            (ObjectKind::Seat, seat_req::GET_TOUCH) => {
+                let id = req.args[0].as_u32().unwrap();
+                {
+                    let input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+                    if !input.has_device(Device::Touch) {
+                        return Err(self.err(
+                            req.object,
+                            seat_error::MISSING_CAPABILITY,
+                            "the seat has no touch capability",
+                        ));
+                    }
+                    if input.client(self.id).touch.is_some() {
+                        return Err(self.err(
+                            req.object,
+                            seat_error::MISSING_CAPABILITY,
+                            "get_touch called twice for this seat",
+                        ));
+                    }
+                }
+                if id == 0 || self.objects.contains_key(&id) {
+                    return Err(self.err(
+                        req.object,
+                        display_error::INVALID_OBJECT,
+                        &format!("get_touch: invalid or already-used new_id {id}"),
+                    ));
+                }
+                self.objects.insert(id, ObjectKind::Touch);
+                self.input
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .client_mut(self.id)
+                    .touch = Some(id);
                 Ok(())
             }
             (ObjectKind::Seat, seat_req::RELEASE) => {
+                self.release_seat(req.object);
+                Ok(())
+            }
+            (ObjectKind::Pointer, pointer_req::SET_CURSOR) => {
+                // Cursor surfaces are accepted (the arguments are validated by
+                // the codec) but not drawn: this compositor has no cursor
+                // sprite path yet. Refusing would kill every toolkit on enter.
+                Ok(())
+            }
+            (ObjectKind::Pointer, pointer_req::RELEASE) => {
                 self.objects.remove(&req.object);
+                let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+                let c = input.client_mut(self.id);
+                if c.pointer == Some(req.object) {
+                    c.pointer = None;
+                }
                 Ok(())
             }
             (ObjectKind::Touch, touch_req::RELEASE) => {
                 self.objects.remove(&req.object);
+                let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+                let c = input.client_mut(self.id);
+                if c.touch == Some(req.object) {
+                    c.touch = None;
+                }
+                Ok(())
+            }
+            (ObjectKind::Keyboard, keyboard_req::RELEASE) => {
+                self.objects.remove(&req.object);
+                let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+                let c = input.client_mut(self.id);
+                if c.keyboard == Some(req.object) {
+                    c.keyboard = None;
+                }
                 Ok(())
             }
             // ── xdg_wm_base ─────────────────────────────────────────────────
@@ -1211,11 +2029,11 @@ impl Client {
             (ObjectKind::XdgPositioner, xdg_positioner_req::SET_ANCHOR)
             | (ObjectKind::XdgPositioner, xdg_positioner_req::SET_GRAVITY) => {
                 let value = req.args[0].as_u32().unwrap();
-                if value > xdg_positioner_anchor::BOTTOM_RIGHT {
+                if !xdg_positioner_anchor::valid(value) {
                     return Err(self.err(
                         req.object,
                         xdg_positioner_error::INVALID_INPUT,
-                        "anchor/gravity out of range",
+                        "anchor/gravity is not a legal side combination",
                     ));
                 }
                 if let Some(p) = self.xdg_positioners.get_mut(&req.object) {
@@ -1248,8 +2066,24 @@ impl Client {
                 // INVALID_OBJECT, never a use-after-free.
                 let role = self.xdg_surfaces.get(&req.object).and_then(|s| s.role);
                 if let Some(role) = role {
-                    self.xdg_toplevels.remove(&role);
-                    self.objects.remove(&role);
+                    match self.objects.get(&role) {
+                        Some(ObjectKind::XdgPopup) => self.destroy_popup_tree(role),
+                        _ => {
+                            self.xdg_toplevels.remove(&role);
+                            self.objects.remove(&role);
+                        }
+                    }
+                }
+                // Popups whose parent is this xdg_surface lose their coordinate
+                // space even when this surface's own role was a toplevel.
+                let children: Vec<u32> = self
+                    .xdg_popups
+                    .iter()
+                    .filter(|(_, p)| p.parent == Some(req.object))
+                    .map(|(id, _)| *id)
+                    .collect();
+                for child in children {
+                    self.destroy_popup_tree(child);
                 }
                 self.xdg_surfaces.remove(&req.object);
                 self.objects.remove(&req.object);
@@ -1278,11 +2112,76 @@ impl Client {
                 }
                 Ok(())
             }
-            (ObjectKind::XdgSurface, xdg_surface_req::GET_POPUP) => Err(self.err(
-                req.object,
-                display_error::INVALID_METHOD,
-                "xdg_popup is not implemented; see ADR-0026",
-            )),
+            (ObjectKind::XdgSurface, xdg_surface_req::GET_POPUP) => {
+                let id = req.args[0].as_u32().unwrap();
+                let parent = req.args[1].as_u32().unwrap();
+                let positioner = req.args[2].as_u32().unwrap();
+                if self
+                    .xdg_surfaces
+                    .get(&req.object)
+                    .and_then(|s| s.role)
+                    .is_some()
+                {
+                    return Err(self.err(
+                        req.object,
+                        xdg_surface_error::ALREADY_CONSTRUCTED,
+                        "xdg_surface already has a role object",
+                    ));
+                }
+                if id == 0 || self.objects.contains_key(&id) {
+                    return Err(self.err(
+                        req.object,
+                        display_error::INVALID_OBJECT,
+                        &format!("get_popup: invalid or already-used new_id {id}"),
+                    ));
+                }
+                // The parent is an xdg_surface, and it must be a live one: a
+                // popup placed against a dead surface has no coordinate space.
+                // A null parent is a version 3 feature and this server
+                // advertises xdg-shell version 1.
+                if !matches!(self.objects.get(&parent), Some(ObjectKind::XdgSurface)) {
+                    return Err(self.err(
+                        req.object,
+                        display_error::INVALID_OBJECT,
+                        "get_popup parent is not a live xdg_surface",
+                    ));
+                }
+                let positioner_state = match self.xdg_positioners.get(&positioner) {
+                    Some(p) => p.clone(),
+                    None => {
+                        return Err(self.err(
+                            req.object,
+                            display_error::INVALID_OBJECT,
+                            "get_popup positioner is not a live xdg_positioner",
+                        ))
+                    }
+                };
+                if positioner_state.size.0 <= 0 || positioner_state.size.1 <= 0 {
+                    return Err(self.err(
+                        positioner,
+                        xdg_positioner_error::INVALID_INPUT,
+                        "get_popup positioner has no size; call set_size first",
+                    ));
+                }
+                let geometry = place_popup(&positioner_state);
+                self.xdg_popups.insert(
+                    id,
+                    PopupState {
+                        xdg_surface: req.object,
+                        parent: Some(parent),
+                        geometry,
+                    },
+                );
+                self.objects.insert(id, ObjectKind::XdgPopup);
+                if let Some(s) = self.xdg_surfaces.get_mut(&req.object) {
+                    s.role = Some(id);
+                }
+                self.popups
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((self.id, id));
+                Ok(())
+            }
             (ObjectKind::XdgSurface, xdg_surface_req::SET_WINDOW_GEOMETRY) => {
                 let x = req.args[0].as_i32().unwrap();
                 let y = req.args[1].as_i32().unwrap();
@@ -1454,6 +2353,13 @@ impl Client {
                 // accepted so a toolkit that sends them is not disconnected.
                 Ok(())
             }
+            // ── xdg_popup ───────────────────────────────────────────────────
+            (ObjectKind::XdgPopup, xdg_popup_req::DESTROY) => {
+                // Destroying a popup also destroys menus parented to it, so no
+                // child is left pointing at a dead coordinate space.
+                self.destroy_popup_tree(req.object);
+                Ok(())
+            }
             _ => Err(self.err(
                 req.object,
                 display_error::INVALID_METHOD,
@@ -1477,6 +2383,55 @@ impl Client {
             .find(|(_, iface)| iface == WL_OUTPUT)
             .map(|(id, _)| *id)
             .unwrap_or(0)
+    }
+
+    /// Forget the seat and every child object created from it.
+    ///
+    /// `wl_seat.release` asks the client to destroy its children first, but a
+    /// client that does not would otherwise leave pointer/keyboard ids in the
+    /// object table that nothing can ever release. Cascading is what the xdg
+    /// role teardown already does for the same reason. Each id is removed only
+    /// if it still names the expected kind, so a client that reused an id for
+    /// another object cannot lose that object here.
+    fn release_seat(&mut self, seat: u32) {
+        let (pointer, keyboard, touch) = {
+            let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+            let c = input.client_mut(self.id);
+            if c.seat == Some(seat) {
+                c.seat = None;
+            }
+            (c.pointer.take(), c.keyboard.take(), c.touch.take())
+        };
+        for (id, kind) in [
+            (pointer, ObjectKind::Pointer),
+            (keyboard, ObjectKind::Keyboard),
+            (touch, ObjectKind::Touch),
+        ] {
+            if let Some(id) = id {
+                if self.objects.get(&id) == Some(&kind) {
+                    self.objects.remove(&id);
+                }
+            }
+        }
+        self.objects.remove(&seat);
+    }
+
+    /// Clear pointer/keyboard focus that named `surface` on this client.
+    ///
+    /// No event is sent: the surface is being destroyed by the client that owns
+    /// it, and a `leave` naming a destroyed object is invalid.
+    fn clear_focus_for_surface(&mut self, surface: u32) {
+        let key = SurfaceKey {
+            client: self.id,
+            object: surface,
+        };
+        let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+        if input.pointer_focus == Some(key) {
+            input.pointer_focus = None;
+        }
+        if input.keyboard_focus == Some(key) {
+            input.keyboard_focus = None;
+        }
     }
 
     fn bind_global(
@@ -1526,8 +2481,18 @@ impl Client {
                 self.emit(shm_format_event(new_id, shm_format::XRGB8888))?;
             }
             ObjectKind::Seat => {
-                self.emit(seat_capabilities_event(new_id, seat_capability::TOUCH))?;
+                let caps = self
+                    .input
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .capabilities();
+                self.emit(seat_capabilities_event(new_id, caps))?;
                 self.emit(seat_name_event(new_id, "onuron-seat0"))?;
+                self.input
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .client_mut(self.id)
+                    .seat = Some(new_id);
             }
             ObjectKind::Output => {
                 self.emit(output_geometry_event(
@@ -1584,11 +2549,70 @@ impl Client {
             .collect();
         for id in xdgs {
             if let Some(role) = self.xdg_surfaces.get(&id).and_then(|s| s.role) {
-                self.xdg_toplevels.remove(&role);
-                self.objects.remove(&role);
+                match self.objects.get(&role) {
+                    Some(ObjectKind::XdgPopup) => self.destroy_popup_tree(role),
+                    _ => {
+                        self.xdg_toplevels.remove(&role);
+                        self.objects.remove(&role);
+                    }
+                }
+            }
+            let children: Vec<u32> = self
+                .xdg_popups
+                .iter()
+                .filter(|(_, p)| p.parent == Some(id))
+                .map(|(popup, _)| *popup)
+                .collect();
+            for child in children {
+                self.destroy_popup_tree(child);
             }
             self.xdg_surfaces.remove(&id);
             self.objects.remove(&id);
+        }
+    }
+
+    /// Destroy a popup and every popup parented to its surface.
+    ///
+    /// Iterative rather than recursive: the nesting depth is client-controlled,
+    /// and a menu chain must not be able to grow the stack on the way out.
+    fn destroy_popup_tree(&mut self, root: u32) {
+        let mut doomed = vec![root];
+        let mut index = 0;
+        while index < doomed.len() {
+            let popup = doomed[index];
+            index += 1;
+            let Some(xdg_surface) = self.xdg_popups.get(&popup).map(|p| p.xdg_surface) else {
+                continue;
+            };
+            let children: Vec<u32> = self
+                .xdg_popups
+                .iter()
+                .filter(|(id, p)| p.parent == Some(xdg_surface) && !doomed.contains(id))
+                .map(|(id, _)| *id)
+                .collect();
+            doomed.extend(children);
+        }
+        for popup in doomed {
+            self.destroy_popup_object(popup);
+        }
+    }
+
+    fn destroy_popup_object(&mut self, popup: u32) {
+        let Some(state) = self.xdg_popups.remove(&popup) else {
+            return;
+        };
+        self.objects.remove(&popup);
+        self.popups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(self.id, popup));
+        if let Some(s) = self.xdg_surfaces.get_mut(&state.xdg_surface) {
+            if s.role == Some(popup) {
+                s.role = None;
+                // A destroyed role starts a fresh configure cycle when it is
+                // recreated, exactly as a destroyed toplevel does.
+                s.awaiting_ack = None;
+            }
         }
     }
 
@@ -1654,15 +2678,70 @@ impl Client {
         }
         let serial = self.serial;
         self.serial = self.serial.wrapping_add(1);
-        // xdg_toplevel.configure must precede xdg_surface.configure: the latter
-        // is the event that closes the sequence.
-        let (w, h) = self.configure_size(surface, output);
-        self.emit(xdg_toplevel_configure_event(role, w, h, &[]))?;
+        // xdg_toplevel.configure / xdg_popup.configure must precede
+        // xdg_surface.configure: the latter is the event that closes the
+        // sequence.
+        match self.objects.get(&role) {
+            Some(ObjectKind::XdgPopup) => {
+                let (x, y, w, h) = self
+                    .xdg_popups
+                    .get(&role)
+                    .map(|p| p.geometry)
+                    .unwrap_or((0, 0, 0, 0));
+                self.emit(xdg_popup_configure_event(role, x, y, w, h))?;
+            }
+            _ => {
+                let (w, h) = self.configure_size(surface, output);
+                self.emit(xdg_toplevel_configure_event(role, w, h, &[]))?;
+            }
+        }
         self.emit(xdg_surface_configure_event(xdg, serial))?;
         if let Some(s) = self.xdg_surfaces.get_mut(&xdg) {
             s.awaiting_ack = Some(serial);
         }
         Ok(())
+    }
+
+    /// Convert pending damage to buffer pixels and clear it.
+    ///
+    /// `damage` is surface-local and is scaled by `buffer_scale`; `damage_buffer`
+    /// is already in buffer pixels. A buffer-size change damages the whole new
+    /// buffer, which is both what the protocol requires and what makes resizing
+    /// safe: the previous frame's pixels no longer describe this area.
+    fn take_pending_damage(
+        &mut self,
+        surface: u32,
+        buffer_w: u32,
+        buffer_h: u32,
+        size_changed: bool,
+    ) -> Vec<Rect> {
+        let mut out = Vec::new();
+        if let Some(s) = self.surfaces.get(&surface) {
+            if size_changed {
+                out.push(Rect::new(0, 0, buffer_w, buffer_h));
+            } else {
+                out.extend_from_slice(s.damage_buffer.rects());
+                let scale = s.buffer_scale.max(1) as i64;
+                for r in s.damage.rects() {
+                    let x0 = (r.x as i64 * scale).max(0);
+                    let y0 = (r.y as i64 * scale).max(0);
+                    let x1 = ((r.x as i64 + r.width as i64) * scale).min(buffer_w as i64);
+                    let y1 = ((r.y as i64 + r.height as i64) * scale).min(buffer_h as i64);
+                    if let Some(clipped) = Rect::from_edges(x0, y0, x1, y1) {
+                        out.push(clipped);
+                    }
+                }
+            }
+        }
+        self.clear_pending_damage(surface);
+        out
+    }
+
+    fn clear_pending_damage(&mut self, surface: u32) {
+        if let Some(s) = self.surfaces.get_mut(&surface) {
+            s.damage.clear();
+            s.damage_buffer.clear();
+        }
     }
 
     /// Apply a `wl_surface.commit`.
@@ -1709,6 +2788,9 @@ impl Client {
             }
 
             let surface_state = self.surfaces.get(&surface).cloned().unwrap_or_default();
+            let size_changed = surface_state.committed_size != Some((layout.width, layout.height));
+            let damage =
+                self.take_pending_damage(surface, layout.width, layout.height, size_changed);
             let frame = SurfaceFrame {
                 key: SurfaceKey {
                     client: self.id,
@@ -1721,14 +2803,22 @@ impl Client {
                 transform: surface_state.transform,
                 offset: surface_state.offset,
                 serial: self.serial as u64,
+                damage,
             };
             state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .commit(frame);
+            self.surfaces.entry(surface).or_default().committed_size =
+                Some((layout.width, layout.height));
 
             // We have copied everything we need, so the client may reuse it.
             self.emit(buffer_release_event(buffer_id))?;
+        } else {
+            // A commit with no buffer carries no frame, but its pending damage
+            // must still be consumed: leaving it would apply a stale rectangle
+            // to a later buffer.
+            self.clear_pending_damage(surface);
         }
 
         // An xdg surface commits its role state and asks to be configured
@@ -1880,6 +2970,17 @@ pub fn default_socket_path() -> PathBuf {
     Path::new(&dir).join("wayland-0")
 }
 
+/// The four integer arguments shared by `wl_region.add`/`subtract` and
+/// `wl_surface.damage`/`damage_buffer`: x, y, width, height.
+fn rect_args(req: &Request) -> (i32, i32, i32, i32) {
+    (
+        req.args[0].as_i32().unwrap(),
+        req.args[1].as_i32().unwrap(),
+        req.args[2].as_i32().unwrap(),
+        req.args[3].as_i32().unwrap(),
+    )
+}
+
 /// The argument signature for a request, exposed so tests can build valid
 /// messages without duplicating the table.
 pub fn request_signature(kind: &ObjectKind, opcode: u16) -> Option<&'static str> {
@@ -1910,10 +3011,14 @@ pub fn request_signature(kind: &ObjectKind, opcode: u16) -> Option<&'static str>
         (ObjectKind::Seat, seat_req::GET_KEYBOARD) => "n",
         (ObjectKind::Seat, seat_req::GET_TOUCH) => "n",
         (ObjectKind::Seat, seat_req::RELEASE) => "",
+        (ObjectKind::Pointer, pointer_req::SET_CURSOR) => "uoii",
+        (ObjectKind::Pointer, pointer_req::RELEASE) => "",
+        (ObjectKind::Keyboard, keyboard_req::RELEASE) => "",
         (ObjectKind::Touch, touch_req::RELEASE) => "",
-        // `wl_region` requests are accepted and ignored: the object is tracked
-        // but clipping is not implemented.
-        (ObjectKind::Region, _) => "",
+        // wl_region
+        (ObjectKind::Region, region_req::DESTROY) => "",
+        (ObjectKind::Region, region_req::ADD) => "iiii",
+        (ObjectKind::Region, region_req::SUBTRACT) => "iiii",
         // xdg_wm_base
         (ObjectKind::XdgWmBase, xdg_wm_base_req::DESTROY) => "",
         (ObjectKind::XdgWmBase, xdg_wm_base_req::CREATE_POSITIONER) => "n",
@@ -1948,6 +3053,10 @@ pub fn request_signature(kind: &ObjectKind, opcode: u16) -> Option<&'static str>
         (ObjectKind::XdgToplevel, xdg_toplevel_req::SET_FULLSCREEN) => "o",
         (ObjectKind::XdgToplevel, xdg_toplevel_req::UNSET_FULLSCREEN) => "",
         (ObjectKind::XdgToplevel, xdg_toplevel_req::SET_MINIMIZED) => "",
+        // xdg_popup version 1: only destroy. grab/reposition are version 3 and
+        // are deliberately absent, so a client that uses them is told the
+        // method is unknown rather than silently ungrab.
+        (ObjectKind::XdgPopup, xdg_popup_req::DESTROY) => "",
         _ => return None,
     })
 }
@@ -1955,6 +3064,7 @@ pub fn request_signature(kind: &ObjectKind, opcode: u16) -> Option<&'static str>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wayland::input::Modifiers;
     use std::io::{Read, Write};
     use std::os::fd::{FromRawFd, IntoRawFd};
 
@@ -2035,8 +3145,37 @@ mod tests {
             request_signature(&ObjectKind::ShmPool, shm_pool_req::CREATE_BUFFER),
             Some("niiiiu")
         );
+        // The seat's child objects: set_cursor is u+o+i+i, releases are empty,
+        // and a keymap's fd is an `h` (zero body bytes).
+        assert_eq!(
+            request_signature(&ObjectKind::Pointer, pointer_req::SET_CURSOR),
+            Some("uoii")
+        );
+        assert_eq!(
+            request_signature(&ObjectKind::Pointer, pointer_req::RELEASE),
+            Some("")
+        );
+        assert_eq!(
+            request_signature(&ObjectKind::Keyboard, keyboard_req::RELEASE),
+            Some("")
+        );
+        // wl_region add/subtract carry x,y,width,height; destroy is empty.
+        assert_eq!(
+            request_signature(&ObjectKind::Region, region_req::ADD),
+            Some("iiii")
+        );
+        assert_eq!(
+            request_signature(&ObjectKind::Region, region_req::SUBTRACT),
+            Some("iiii")
+        );
+        assert_eq!(
+            request_signature(&ObjectKind::Region, region_req::DESTROY),
+            Some("")
+        );
+        assert_eq!(request_signature(&ObjectKind::Region, 99), None);
         // An opcode nobody implements must be reported, not guessed at.
         assert_eq!(request_signature(&ObjectKind::Display, 99), None);
+        assert_eq!(request_signature(&ObjectKind::Pointer, 99), None);
     }
 
     #[test]
@@ -2054,6 +3193,7 @@ mod tests {
             transform: 0,
             offset: (0, 0),
             serial: 0,
+            damage: Vec::new(),
         };
         let scaled = frame.scaled_to(4, 4);
         assert_eq!(scaled.len(), 16);
@@ -2080,6 +3220,7 @@ mod tests {
             transform: 0,
             offset: (0, 0),
             serial: 0,
+            damage: Vec::new(),
         };
         assert!(frame.scaled_to(0, 0).is_empty());
         assert!(frame.scaled_to(0, 10).is_empty());
@@ -2101,12 +3242,14 @@ mod tests {
             transform: 0,
             offset: (0, 0),
             serial: 1,
+            damage: vec![Rect::new(0, 0, 1, 1)],
         };
         st.commit(frame.clone());
         assert_eq!(st.generation(), 1);
         assert_eq!(st.frames().len(), 1);
         assert_eq!(st.frame(key).unwrap().pixels[0], 0xFF112233);
         assert_eq!(st.take_frames().len(), 1);
+        assert_eq!(st.take_damage(), vec![(key, vec![Rect::new(0, 0, 1, 1)])]);
         // Draining twice yields nothing the second time.
         assert!(st.take_frames().is_empty());
 
@@ -2136,6 +3279,10 @@ mod tests {
     struct TestClient {
         stream: UnixStream,
         buf: Vec<u8>,
+        /// Descriptors received over SCM_RIGHTS and not yet claimed by a
+        /// message. Only a `wl_keyboard.keymap` carries one here, so a test
+        /// that expects the keymap takes whatever has arrived.
+        pending_fds: Vec<RawFd>,
     }
 
     impl TestClient {
@@ -2147,6 +3294,7 @@ mod tests {
             Self {
                 stream,
                 buf: Vec::new(),
+                pending_fds: Vec::new(),
             }
         }
 
@@ -2160,37 +3308,52 @@ mod tests {
 
         /// Read one message, decoding it with `signature`.
         fn recv(&mut self, signature: &str) -> Vec<Arg> {
-            loop {
-                if self.buf.len() >= wire::HEADER_SIZE {
-                    let size = wire::declared_size(&self.buf).expect("framing");
-                    if self.buf.len() >= size {
-                        let msg: Vec<u8> = self.buf.drain(..size).collect();
-                        let (_, _, body) = wire::decode_message(&msg).unwrap();
-                        return wire::decode_body(signature, body, &[]).expect("decode");
-                    }
-                }
-                let mut chunk = [0u8; 8192];
-                let n = self.stream.read(&mut chunk).expect("read");
-                assert!(n > 0, "server closed the connection");
-                self.buf.extend_from_slice(&chunk[..n]);
-            }
+            let (obj, op, body, fds) = self.recv_raw_with_fds();
+            let _ = (obj, op);
+            wire::decode_body(signature, &body, &fds).expect("decode")
         }
 
         /// Read one message without decoding, returning (object, opcode, body).
         fn recv_raw(&mut self) -> (u32, u16, Vec<u8>) {
+            let (obj, opcode, body, _fds) = self.recv_raw_with_fds();
+            (obj, opcode, body)
+        }
+
+        /// Read one message, also returning the descriptors that arrived with
+        /// it. Reading through `UnixStream::read` would make the kernel close
+        /// any SCM_RIGHTS descriptor, so a test that wants the keymap must use
+        /// this path.
+        fn recv_raw_with_fds(&mut self) -> (u32, u16, Vec<u8>, Vec<RawFd>) {
             loop {
                 if self.buf.len() >= wire::HEADER_SIZE {
                     let size = wire::declared_size(&self.buf).expect("framing");
                     if self.buf.len() >= size {
                         let msg: Vec<u8> = self.buf.drain(..size).collect();
                         let (obj, op, body) = wire::decode_message(&msg).unwrap();
-                        return (obj, op, body.to_vec());
+                        return (
+                            obj,
+                            op,
+                            body.to_vec(),
+                            std::mem::take(&mut self.pending_fds),
+                        );
                     }
                 }
                 let mut chunk = [0u8; 8192];
-                let n = self.stream.read(&mut chunk).expect("read");
+                let mut fds = Vec::new();
+                let n = recv_with_fds(&self.stream, &mut chunk, &mut fds).expect("read");
                 assert!(n > 0, "server closed the connection");
                 self.buf.extend_from_slice(&chunk[..n]);
+                self.pending_fds.extend(fds);
+            }
+        }
+    }
+
+    impl Drop for TestClient {
+        fn drop(&mut self) {
+            for fd in self.pending_fds.drain(..) {
+                // SAFETY: each descriptor arrived over SCM_RIGHTS and is owned
+                // by this process until closed.
+                unsafe { libc::close(fd) };
             }
         }
     }
@@ -2901,6 +4064,7 @@ mod tests {
             write,
             objects: HashMap::new(),
             surfaces: HashMap::new(),
+            regions: HashMap::new(),
             pools: HashMap::new(),
             buffers: HashMap::new(),
             callbacks: Vec::new(),
@@ -2908,8 +4072,11 @@ mod tests {
             xdg_surfaces: HashMap::new(),
             xdg_toplevels: HashMap::new(),
             xdg_positioners: HashMap::new(),
+            xdg_popups: HashMap::new(),
             last_pong: None,
             serial: 0,
+            input: Arc::new(Mutex::new(InputState::default())),
+            popups: Arc::new(Mutex::new(HashSet::new())),
         };
         c.objects.insert(1, ObjectKind::Display);
         (c, client_side)
@@ -3013,7 +4180,8 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, xdg_surface_error::ALREADY_CONSTRUCTED);
 
-        // Popups are refused loudly rather than silently half-implemented.
+        // A second role on the same xdg_surface is refused before anything
+        // else: popup creation goes through the same role check.
         let err = dispatch_request(
             &mut c,
             6,
@@ -3021,7 +4189,7 @@ mod tests {
             vec![Arg::NewId(9), Arg::Object(0), Arg::Object(0)],
         )
         .unwrap_err();
-        assert_eq!(err.code, display_error::INVALID_METHOD);
+        assert_eq!(err.code, xdg_surface_error::ALREADY_CONSTRUCTED);
 
         // A same-surface xdg_surface is the wm_base `role` error.
         let err = dispatch_request(
@@ -3058,7 +4226,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, xdg_positioner_error::INVALID_INPUT);
         dispatch_request(&mut c, 11, xdg_positioner_req::DESTROY, vec![]).unwrap();
-        assert!(c.objects.get(&11).is_none());
+        assert!(!c.objects.contains_key(&11));
 
         // Destroying the wm_base while an xdg_surface it created is alive is
         // defunct_surfaces.
@@ -3068,8 +4236,8 @@ mod tests {
         // Destroying the toplevel removes the role and its id; using the old
         // id is an unknown-object error, never a stale lookup.
         dispatch_request(&mut c, 7, xdg_toplevel_req::DESTROY, vec![]).unwrap();
-        assert!(c.objects.get(&7).is_none());
-        assert!(c.xdg_toplevels.get(&7).is_none());
+        assert!(!c.objects.contains_key(&7));
+        assert!(!c.xdg_toplevels.contains_key(&7));
         assert_eq!(c.xdg_surfaces[&6].role, None);
         let err = dispatch_request(
             &mut c,
@@ -3087,7 +4255,7 @@ mod tests {
 
         // With no children left, the wm_base can be destroyed.
         dispatch_request(&mut c, 4, xdg_wm_base_req::DESTROY, vec![]).unwrap();
-        assert!(c.objects.get(&4).is_none());
+        assert!(!c.objects.contains_key(&4));
     }
 
     /// Destroying an xdg_toplevel must not leave the xdg_surface configured
@@ -3120,5 +4288,1221 @@ mod tests {
         assert_ne!(second, first);
 
         server.shutdown();
+    }
+
+    // ─── pointer and keyboard input ──────────────────────────────────────────
+
+    /// The object ids these tests use for the seat and its children. They are
+    /// deliberately distinct from the compositor/shm/xdg ids the other helpers
+    /// pick, so one client can bind everything.
+    const SEAT_ID: u32 = 8;
+    const POINTER_ID: u32 = 9;
+    const KEYBOARD_ID: u32 = 10;
+    const SURFACE_ID: u32 = 5;
+
+    /// Bind `wl_compositor`, `wl_shm` and `wl_seat` in one go.
+    ///
+    /// Returns `(compositor, shm, seat, capabilities)`. The capabilities are
+    /// the ones the server sent on bind, so a test asserting them is reading
+    /// the wire, not the server's internal state.
+    fn bind_core(c: &mut TestClient) -> (u32, u32, u32, u32) {
+        let globals = drain_globals(c, 2);
+        let name = |iface: &str| {
+            globals
+                .iter()
+                .find(|g| g.interface == iface)
+                .unwrap_or_else(|| panic!("missing global {iface}"))
+                .name
+        };
+        send_bind(
+            c,
+            2,
+            name(WL_COMPOSITOR),
+            WL_COMPOSITOR,
+            VERSION_COMPOSITOR,
+            3,
+        );
+        send_bind(c, 2, name(WL_SHM), WL_SHM, VERSION_SHM, 4);
+        send_bind(c, 2, name(WL_SEAT), WL_SEAT, VERSION_SEAT, SEAT_ID);
+
+        let mut formats = 0;
+        let mut capabilities = None;
+        let mut named = false;
+        while formats < 2 || capabilities.is_none() || !named {
+            let (obj, op, body) = c.recv_raw();
+            match (obj, op) {
+                (4, shm_ev::FORMAT) => formats += 1,
+                (SEAT_ID, seat_ev::CAPABILITIES) => {
+                    capabilities = Some(
+                        wire::decode_body("u", &body, &[]).unwrap()[0]
+                            .as_u32()
+                            .unwrap(),
+                    );
+                }
+                (SEAT_ID, seat_ev::NAME) => named = true,
+                _ => {}
+            }
+        }
+        (3, 4, SEAT_ID, capabilities.unwrap())
+    }
+
+    fn get_pointer(c: &mut TestClient, seat: u32, id: u32) {
+        let mut e = wire::Encoder::begin(seat, seat_req::GET_POINTER);
+        e.put_new_id(id);
+        c.send(e);
+    }
+
+    fn get_keyboard(c: &mut TestClient, seat: u32, id: u32) {
+        let mut e = wire::Encoder::begin(seat, seat_req::GET_KEYBOARD);
+        e.put_new_id(id);
+        c.send(e);
+    }
+
+    /// Read the keymap event that `get_keyboard` sends first, returning the
+    /// descriptor and the size argument. The descriptor is owned by the caller.
+    fn read_keymap(c: &mut TestClient, keyboard: u32) -> (RawFd, u32) {
+        let (obj, op, body, fds) = c.recv_raw_with_fds();
+        assert_eq!((obj, op), (keyboard, keyboard_ev::KEYMAP));
+        let args = wire::decode_body("uhu", &body, &fds).unwrap();
+        assert_eq!(
+            args[0].as_u32(),
+            Some(keyboard_keymap_format::XKB_V1),
+            "the server must send an XKB v1 keymap, not an empty one"
+        );
+        (
+            args[1].as_fd().expect("keymap descriptor"),
+            args[2].as_u32().unwrap(),
+        )
+    }
+
+    /// Create a surface and commit a 1x1 opaque frame, waiting until the
+    /// compositor has the pixels. Injection refuses to focus an unmapped
+    /// surface, so a focus test needs a real commit.
+    fn commit_surface_and_wait(
+        c: &mut TestClient,
+        state: &Arc<Mutex<CompositorState>>,
+        surface: u32,
+        shm: u32,
+        key: SurfaceKey,
+    ) {
+        const POOL: u32 = 0x300;
+        const BUFFER: u32 = 0x301;
+        let fd = super::super::shm::create_pool_fd(4).unwrap();
+        let mut e = wire::Encoder::begin(shm, shm_req::CREATE_POOL);
+        e.put_new_id(POOL).put_fd(fd).put_int(4);
+        c.send(e);
+
+        let mut e = wire::Encoder::begin(POOL, shm_pool_req::CREATE_BUFFER);
+        e.put_new_id(BUFFER)
+            .put_int(0)
+            .put_int(1)
+            .put_int(1)
+            .put_int(4)
+            .put_uint(shm_format::ARGB8888);
+        c.send(e);
+
+        let mut e = wire::Encoder::begin(surface, surface_req::ATTACH);
+        e.put_object(BUFFER).put_int(0).put_int(0);
+        c.send(e);
+        commit(c, surface);
+
+        wait_for_frame(state, key, std::time::Duration::from_secs(5))
+            .expect("the compositor should have committed the 1x1 frame");
+    }
+
+    /// Send a sync and return only after its `delete_id`. Everything the server
+    /// did before the sync has arrived by then, so the messages skipped on the
+    /// way are the complete set in that window.
+    fn collect_until_sync(c: &mut TestClient) -> Vec<(u32, u16)> {
+        const SYNC_ID: u32 = 0x4000_0000;
+        let mut e = wire::Encoder::begin(1, display_req::SYNC);
+        e.put_new_id(SYNC_ID);
+        c.send(e);
+
+        let mut seen = Vec::new();
+        loop {
+            let (obj, op, _) = c.recv_raw();
+            if obj == 1 && op == display_ev::DELETE_ID {
+                return seen;
+            }
+            seen.push((obj, op));
+        }
+    }
+
+    /// Install a real shm pool + buffer holding `pixels` and return its id.
+    fn install_buffer(
+        c: &mut TestClient,
+        shm: u32,
+        pool: u32,
+        buffer: u32,
+        w: u32,
+        h: u32,
+        pixels: &[u32],
+    ) {
+        assert_eq!(pixels.len(), (w * h) as usize);
+        let size = w * h * 4;
+        let fd = super::super::shm::create_pool_fd(size).unwrap();
+        // SAFETY: `fd` is a live descriptor we own.
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut data = Vec::with_capacity(size as usize);
+        for px in pixels {
+            data.extend_from_slice(&px.to_le_bytes());
+        }
+        file.write_all(&data).unwrap();
+        file.flush().unwrap();
+
+        let mut e = wire::Encoder::begin(shm, shm_req::CREATE_POOL);
+        e.put_new_id(pool)
+            .put_fd(file.into_raw_fd())
+            .put_int(size as i32);
+        c.send(e);
+
+        let mut e = wire::Encoder::begin(pool, shm_pool_req::CREATE_BUFFER);
+        e.put_new_id(buffer)
+            .put_int(0)
+            .put_int(w as i32)
+            .put_int(h as i32)
+            .put_int((w * 4) as i32)
+            .put_uint(shm_format::ARGB8888);
+        c.send(e);
+    }
+
+    /// Send one of the four-int rectangle requests.
+    fn send_rect(c: &mut TestClient, object: u32, opcode: u16, x: i32, y: i32, w: i32, h: i32) {
+        let mut e = wire::Encoder::begin(object, opcode);
+        e.put_int(x).put_int(y).put_int(w).put_int(h);
+        c.send(e);
+    }
+
+    fn wait_for_serial(
+        state: &Arc<Mutex<CompositorState>>,
+        key: SurfaceKey,
+        serial: u64,
+    ) -> SurfaceFrame {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut last = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(f) = state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .frame(key)
+                .cloned()
+            {
+                last = Some(f.serial);
+                if f.serial == serial {
+                    return f;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the compositor never committed serial {serial} for {key:?}; last was {last:?}");
+    }
+
+    #[test]
+    fn damage_accumulates_until_commit_and_a_size_change_damages_everything() {
+        let path = temp_socket("damage-state");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let state = server.state();
+        let mut c = TestClient::connect(&path);
+        let (compositor, shm, _seat, _caps) = bind_core(&mut c);
+        create_surface(&mut c, compositor, SURFACE_ID);
+
+        const POOL_A: u32 = 0x310;
+        const BUF_A: u32 = 0x311;
+        const POOL_B: u32 = 0x312;
+        const BUF_B: u32 = 0x313;
+        let key = SurfaceKey {
+            client: 1,
+            object: SURFACE_ID,
+        };
+        let pixels: Vec<u32> = (0..16).map(|i| 0xFF00_0000 | i).collect();
+        install_buffer(&mut c, shm, POOL_A, BUF_A, 4, 4, &pixels);
+
+        // 1. The first commit of a buffer damages the whole buffer, whatever
+        // the client says: there is no previous frame to compare against.
+        let mut e = wire::Encoder::begin(SURFACE_ID, surface_req::ATTACH);
+        e.put_object(BUF_A).put_int(0).put_int(0);
+        c.send(e);
+        send_rect(&mut c, SURFACE_ID, surface_req::DAMAGE, 1, 1, 2, 2);
+        commit(&mut c, SURFACE_ID);
+        let first = wait_for_frame(&state, key, std::time::Duration::from_secs(5))
+            .expect("the first buffer commit should produce a frame");
+        // The handshake's `sync` already advanced the server serial, so the
+        // rest of this test is relative to whatever the first commit used.
+        let base = first.serial;
+        assert_eq!(first.damage, vec![Rect::new(0, 0, 4, 4)]);
+
+        // 2. Same-size commit: only the declared rectangle.
+        send_rect(&mut c, SURFACE_ID, surface_req::DAMAGE, 1, 1, 2, 2);
+        commit(&mut c, SURFACE_ID);
+        let second = wait_for_serial(&state, key, base + 1);
+        assert_eq!(second.damage, vec![Rect::new(1, 1, 2, 2)]);
+
+        // 3. Surface-local damage and buffer-local damage accumulate.
+        send_rect(&mut c, SURFACE_ID, surface_req::DAMAGE, 0, 0, 1, 1);
+        send_rect(&mut c, SURFACE_ID, surface_req::DAMAGE_BUFFER, 2, 2, 1, 1);
+        commit(&mut c, SURFACE_ID);
+        let third = wait_for_serial(&state, key, base + 2);
+        assert_eq!(
+            third.damage,
+            vec![Rect::new(2, 2, 1, 1), Rect::new(0, 0, 1, 1)]
+        );
+
+        // 4. A commit with no damage declares nothing changed.
+        commit(&mut c, SURFACE_ID);
+        let fourth = wait_for_serial(&state, key, base + 3);
+        assert!(fourth.damage.is_empty());
+
+        // 5. Attaching a buffer with a new size damages the new area, even
+        // though the client only declared one pixel.
+        install_buffer(&mut c, shm, POOL_B, BUF_B, 2, 2, &[0xFFAA0000; 4]);
+        let mut e = wire::Encoder::begin(SURFACE_ID, surface_req::ATTACH);
+        e.put_object(BUF_B).put_int(0).put_int(0);
+        c.send(e);
+        send_rect(&mut c, SURFACE_ID, surface_req::DAMAGE, 0, 0, 1, 1);
+        commit(&mut c, SURFACE_ID);
+        let fifth = wait_for_serial(&state, key, base + 4);
+        assert_eq!(fifth.damage, vec![Rect::new(0, 0, 2, 2)]);
+        assert_eq!((fifth.width, fifth.height), (2, 2));
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn region_requests_are_applied_and_a_non_region_argument_is_refused() {
+        let path = temp_socket("region");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let mut c = TestClient::connect(&path);
+        let (compositor, _shm, _seat, _caps) = bind_core(&mut c);
+        create_surface(&mut c, compositor, SURFACE_ID);
+
+        const REGION: u32 = 0x220;
+        let mut e = wire::Encoder::begin(compositor, compositor_req::CREATE_REGION);
+        e.put_new_id(REGION);
+        c.send(e);
+        // Negative coordinates are legal; a non-positive size is ignored.
+        send_rect(&mut c, REGION, region_req::ADD, -4, 30, 200, 120);
+        send_rect(&mut c, REGION, region_req::ADD, 0, 0, 0, 10);
+        send_rect(&mut c, REGION, region_req::SUBTRACT, 0, 0, 10, 10);
+
+        let mut e = wire::Encoder::begin(SURFACE_ID, surface_req::SET_OPAQUE_REGION);
+        e.put_object(REGION);
+        c.send(e);
+        // A null region clears it.
+        let mut e = wire::Encoder::begin(SURFACE_ID, surface_req::SET_INPUT_REGION);
+        e.put_object(0);
+        c.send(e);
+
+        let e = wire::Encoder::begin(REGION, region_req::DESTROY);
+        c.send(e);
+        commit(&mut c, SURFACE_ID);
+
+        // No error was owed for any of that.
+        let seen = collect_until_sync(&mut c);
+        assert!(
+            !seen
+                .iter()
+                .any(|(obj, op)| *obj == 1 && *op == display_ev::ERROR),
+            "region requests produced a protocol error: {seen:?}"
+        );
+
+        // A wl_surface is not a wl_region. The surfaceless object id must be
+        // refused with a protocol error rather than silently stored.
+        let mut e = wire::Encoder::begin(SURFACE_ID, surface_req::SET_OPAQUE_REGION);
+        e.put_object(SURFACE_ID);
+        c.send(e);
+        let (obj, op, body) = recv_until(&mut c, |obj, op, _| obj == 1 && op == display_ev::ERROR);
+        assert_eq!((obj, op), (1, display_ev::ERROR));
+        let args = wire::decode_body("ous", &body, &[]).unwrap();
+        assert_eq!(args[0].as_u32(), Some(SURFACE_ID));
+        assert_eq!(args[1].as_u32(), Some(display_error::INVALID_OBJECT));
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn seat_advertises_pointer_keyboard_and_touch_on_bind() {
+        let path = temp_socket("seat-caps");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let mut client = TestClient::connect(&path);
+
+        // bind_core asserts the capability event it decoded from the socket.
+        let (_, _, _, capabilities) = bind_core(&mut client);
+        assert_eq!(
+            capabilities,
+            seat_capability::POINTER | seat_capability::KEYBOARD | seat_capability::TOUCH
+        );
+        assert_eq!(server.input_capabilities(), capabilities);
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn keyboard_capability_delivers_a_keymap_fd_then_key_and_modifiers() {
+        let path = temp_socket("keyboard");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let state = server.state();
+        let mut client = TestClient::connect(&path);
+        let (compositor, shm, seat, _) = bind_core(&mut client);
+
+        get_pointer(&mut client, seat, POINTER_ID);
+        get_keyboard(&mut client, seat, KEYBOARD_ID);
+
+        // 1. The keymap arrives with a real descriptor, and its contents are a
+        // complete XKB v1 map, not an empty buffer.
+        let (fd, size) = read_keymap(&mut client, KEYBOARD_ID);
+        // SAFETY: the descriptor arrived over SCM_RIGHTS and is ours now.
+        let mut keymap = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        let mut text = String::new();
+        keymap.read_to_string(&mut text).expect("read keymap fd");
+        assert_eq!(
+            text,
+            format!("{}\0", super::super::input::KEYMAP_XKB_V1),
+            "the client must receive the exact keymap text plus its NUL"
+        );
+        assert_eq!(size as usize, text.len());
+
+        // repeat_info is version 4+, and the seat is v7, so it must be sent.
+        let (obj, op, body) = client.recv_raw();
+        assert_eq!((obj, op), (KEYBOARD_ID, keyboard_ev::REPEAT_INFO));
+        let args = wire::decode_body("ii", &body, &[]).unwrap();
+        assert!(args[0].as_i32().unwrap() > 0);
+        assert!(args[1].as_i32().unwrap() > 0);
+
+        // 2. Focus the surface. Pointer enter precedes keyboard enter because
+        // focus-follows-pointer; both serials come from the one seat counter.
+        create_surface(&mut client, compositor, SURFACE_ID);
+        commit_surface_and_wait(
+            &mut client,
+            &state,
+            SURFACE_ID,
+            shm,
+            SurfaceKey {
+                client: 1,
+                object: SURFACE_ID,
+            },
+        );
+        server
+            .inject_pointer(PointerInput::Enter {
+                target: SurfaceKey {
+                    client: 1,
+                    object: SURFACE_ID,
+                },
+                x: 4.0,
+                y: 5.0,
+            })
+            .unwrap();
+
+        let (_, op, body) = recv_until(&mut client, |o, op, _| {
+            o == POINTER_ID && op == pointer_ev::ENTER
+        });
+        assert_eq!(op, pointer_ev::ENTER);
+        let pointer_serial = wire::decode_body("uoff", &body, &[]).unwrap()[0]
+            .as_u32()
+            .unwrap();
+
+        let (_, op, body) = recv_until(&mut client, |o, op, _| {
+            o == KEYBOARD_ID && op == keyboard_ev::ENTER
+        });
+        assert_eq!(op, keyboard_ev::ENTER);
+        let args = wire::decode_body("uoa", &body, &[]).unwrap();
+        let enter_serial = args[0].as_u32().unwrap();
+        assert_eq!(args[1].as_u32(), Some(SURFACE_ID));
+        assert!(
+            args[2].as_array().unwrap().is_empty(),
+            "no key is held yet, so the enter keys array is empty"
+        );
+        assert!(
+            enter_serial > pointer_serial,
+            "keyboard serial {enter_serial} must follow pointer serial {pointer_serial}"
+        );
+
+        let (_, op, body) = recv_until(&mut client, |o, op, _| {
+            o == KEYBOARD_ID && op == keyboard_ev::MODIFIERS
+        });
+        assert_eq!(op, keyboard_ev::MODIFIERS);
+        let modifiers = wire::decode_body("uuuuu", &body, &[]).unwrap();
+        let modifiers_serial = modifiers[0].as_u32().unwrap();
+        assert!(modifiers_serial > enter_serial);
+        assert_eq!(
+            modifiers[1..]
+                .iter()
+                .map(|a| a.as_u32())
+                .collect::<Vec<_>>(),
+            vec![Some(0), Some(0), Some(0), Some(0)]
+        );
+
+        // 3. KEY_A is Linux input code 30; the wire value is 30 - 8.
+        server
+            .inject_key(KeyInput::Key {
+                keycode: 30,
+                pressed: true,
+            })
+            .unwrap();
+        let (_, op, body) = recv_until(&mut client, |o, op, _| {
+            o == KEYBOARD_ID && op == keyboard_ev::KEY
+        });
+        assert_eq!(op, keyboard_ev::KEY);
+        let key = wire::decode_body("uuuu", &body, &[]).unwrap();
+        let key_serial = key[0].as_u32().unwrap();
+        assert!(key_serial > modifiers_serial, "serials only move forward");
+        assert_eq!(key[2].as_u32(), Some(22), "keycode is Linux code - 8");
+        assert_eq!(key[3].as_u32(), Some(keyboard_key_state::PRESSED));
+
+        // 4. A modifier change is seat-wide and carries the XKB mask.
+        server
+            .inject_key(KeyInput::Modifiers(Modifiers {
+                depressed: keyboard_modifier::SHIFT,
+                latched: 0,
+                locked: keyboard_modifier::CAPS,
+                group: 0,
+            }))
+            .unwrap();
+        let (_, op, body) = recv_until(&mut client, |o, op, _| {
+            o == KEYBOARD_ID && op == keyboard_ev::MODIFIERS
+        });
+        assert_eq!(op, keyboard_ev::MODIFIERS);
+        let args = wire::decode_body("uuuuu", &body, &[]).unwrap();
+        assert!(args[0].as_u32().unwrap() > key_serial);
+        assert_eq!(args[1].as_u32(), Some(keyboard_modifier::SHIFT));
+        assert_eq!(args[3].as_u32(), Some(keyboard_modifier::CAPS));
+
+        // 5. Release. The event is still serialled, and the key is no longer in
+        // the pressed set: a later enter must not claim it is held.
+        server
+            .inject_key(KeyInput::Key {
+                keycode: 30,
+                pressed: false,
+            })
+            .unwrap();
+        let (_, op, body) = recv_until(&mut client, |o, op, _| {
+            o == KEYBOARD_ID && op == keyboard_ev::KEY
+        });
+        assert_eq!(op, keyboard_ev::KEY);
+        assert_eq!(
+            wire::decode_body("uuuu", &body, &[]).unwrap()[3].as_u32(),
+            Some(keyboard_key_state::RELEASED)
+        );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn pointer_focus_moves_between_two_clients_with_leave_before_enter() {
+        let path = temp_socket("pointer-focus");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let state = server.state();
+
+        // Two independent connections. The first accepted client is id 1.
+        let mut a = TestClient::connect(&path);
+        let (comp_a, shm_a, seat_a, _) = bind_core(&mut a);
+        get_pointer(&mut a, seat_a, POINTER_ID);
+        create_surface(&mut a, comp_a, SURFACE_ID);
+        let key_a = SurfaceKey {
+            client: 1,
+            object: SURFACE_ID,
+        };
+        commit_surface_and_wait(&mut a, &state, SURFACE_ID, shm_a, key_a);
+
+        let mut b = TestClient::connect(&path);
+        let (comp_b, shm_b, seat_b, _) = bind_core(&mut b);
+        get_pointer(&mut b, seat_b, POINTER_ID);
+        create_surface(&mut b, comp_b, SURFACE_ID);
+        let key_b = SurfaceKey {
+            client: 2,
+            object: SURFACE_ID,
+        };
+        commit_surface_and_wait(&mut b, &state, SURFACE_ID, shm_b, key_b);
+
+        // 1. The pointer enters client A's surface.
+        server
+            .inject_pointer(PointerInput::Enter {
+                target: key_a,
+                x: 10.5,
+                y: 20.25,
+            })
+            .unwrap();
+        let (obj, op, body) = recv_until(&mut a, |o, op, _| {
+            o == POINTER_ID && op == pointer_ev::ENTER
+        });
+        assert_eq!((obj, op), (POINTER_ID, pointer_ev::ENTER));
+        let args = wire::decode_body("uoff", &body, &[]).unwrap();
+        assert_eq!(args[1].as_u32(), Some(SURFACE_ID));
+        assert_eq!(args[2].as_f64(), Some(10.5));
+        assert_eq!(args[3].as_f64(), Some(20.25));
+        let enter_serial = args[0].as_u32().unwrap();
+        // enter is part of a frame: a v5+ client batches on it.
+        recv_until(&mut a, |o, op, _| {
+            o == POINTER_ID && op == pointer_ev::FRAME
+        });
+
+        // 2. Moving to B must leave A before entering B, and the shared serial
+        // counter makes that visible across the two sockets.
+        server
+            .inject_pointer(PointerInput::Enter {
+                target: key_b,
+                x: 1.0,
+                y: 2.0,
+            })
+            .unwrap();
+        let (obj, op, body) = recv_until(&mut a, |o, op, _| {
+            o == POINTER_ID && op == pointer_ev::LEAVE
+        });
+        assert_eq!((obj, op), (POINTER_ID, pointer_ev::LEAVE));
+        let args = wire::decode_body("uo", &body, &[]).unwrap();
+        let leave_serial = args[0].as_u32().unwrap();
+        assert_eq!(args[1].as_u32(), Some(SURFACE_ID));
+
+        let (obj, op, body) = recv_until(&mut b, |o, op, _| {
+            o == POINTER_ID && op == pointer_ev::ENTER
+        });
+        assert_eq!((obj, op), (POINTER_ID, pointer_ev::ENTER));
+        let args = wire::decode_body("uoff", &body, &[]).unwrap();
+        let b_enter_serial = args[0].as_u32().unwrap();
+        assert_eq!(args[1].as_u32(), Some(SURFACE_ID));
+        assert_eq!(args[2].as_f64(), Some(1.0));
+        assert_eq!(args[3].as_f64(), Some(2.0));
+        assert!(
+            b_enter_serial > leave_serial,
+            "enter serial {b_enter_serial} must follow leave serial {leave_serial}"
+        );
+        assert!(leave_serial > enter_serial);
+
+        // 3. Motion goes to B only; A is no longer focused.
+        server
+            .inject_pointer(PointerInput::Motion { x: 3.5, y: 4.25 })
+            .unwrap();
+        let (obj, op, body) = recv_until(&mut b, |o, op, _| {
+            o == POINTER_ID && op == pointer_ev::MOTION
+        });
+        assert_eq!((obj, op), (POINTER_ID, pointer_ev::MOTION));
+        let args = wire::decode_body("uff", &body, &[]).unwrap();
+        assert_eq!(args[1].as_f64(), Some(3.5));
+        assert_eq!(args[2].as_f64(), Some(4.25));
+
+        let seen = collect_until_sync(&mut a);
+        assert!(
+            !seen
+                .iter()
+                .any(|(o, op)| *o == POINTER_ID && *op == pointer_ev::MOTION),
+            "the unfocused client received a motion: {seen:?}"
+        );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn pointer_button_and_axis_are_serialled_and_framed() {
+        let path = temp_socket("pointer-button");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let state = server.state();
+        let mut client = TestClient::connect(&path);
+        let (compositor, shm, seat, _) = bind_core(&mut client);
+        get_pointer(&mut client, seat, POINTER_ID);
+        create_surface(&mut client, compositor, SURFACE_ID);
+        let key = SurfaceKey {
+            client: 1,
+            object: SURFACE_ID,
+        };
+        commit_surface_and_wait(&mut client, &state, SURFACE_ID, shm, key);
+        server
+            .inject_pointer(PointerInput::Enter {
+                target: key,
+                x: 8.0,
+                y: 9.0,
+            })
+            .unwrap();
+        let (_, _, body) = recv_until(&mut client, |o, op, _| {
+            o == POINTER_ID && op == pointer_ev::ENTER
+        });
+        let enter_serial = wire::decode_body("uoff", &body, &[]).unwrap()[0]
+            .as_u32()
+            .unwrap();
+
+        // BTN_LEFT is 0x110.
+        server
+            .inject_pointer(PointerInput::Button {
+                button: 0x110,
+                pressed: true,
+            })
+            .unwrap();
+        let (obj, op, body) = recv_until(&mut client, |o, op, _| {
+            o == POINTER_ID && op == pointer_ev::BUTTON
+        });
+        assert_eq!((obj, op), (POINTER_ID, pointer_ev::BUTTON));
+        let args = wire::decode_body("uuuu", &body, &[]).unwrap();
+        let button_serial = args[0].as_u32().unwrap();
+        assert!(button_serial > enter_serial);
+        assert_eq!(args[2].as_u32(), Some(0x110));
+        assert_eq!(args[3].as_u32(), Some(pointer_button_state::PRESSED));
+        recv_until(&mut client, |o, op, _| {
+            o == POINTER_ID && op == pointer_ev::FRAME
+        });
+
+        // A wheel scroll: source + discrete + axis + frame, in that order.
+        server
+            .inject_pointer(PointerInput::Axis {
+                axis: pointer_axis::VERTICAL_SCROLL,
+                value: 15.0,
+                discrete: 1,
+            })
+            .unwrap();
+        let (_, op, body) = recv_until(&mut client, |o, op, _| {
+            o == POINTER_ID && op == pointer_ev::AXIS_SOURCE
+        });
+        assert_eq!(op, pointer_ev::AXIS_SOURCE);
+        assert_eq!(
+            wire::decode_body("u", &body, &[]).unwrap()[0].as_u32(),
+            Some(pointer_axis_source::WHEEL)
+        );
+        let (_, op, body) = recv_until(&mut client, |o, op, _| {
+            o == POINTER_ID && op == pointer_ev::AXIS_DISCRETE
+        });
+        assert_eq!(op, pointer_ev::AXIS_DISCRETE);
+        let args = wire::decode_body("ui", &body, &[]).unwrap();
+        assert_eq!(args[0].as_u32(), Some(pointer_axis::VERTICAL_SCROLL));
+        assert_eq!(args[1].as_i32(), Some(1));
+        let (_, op, body) = recv_until(&mut client, |o, op, _| {
+            o == POINTER_ID && op == pointer_ev::AXIS
+        });
+        assert_eq!(op, pointer_ev::AXIS);
+        let args = wire::decode_body("uuf", &body, &[]).unwrap();
+        assert_eq!(args[1].as_u32(), Some(pointer_axis::VERTICAL_SCROLL));
+        assert_eq!(args[2].as_f64(), Some(15.0));
+        recv_until(&mut client, |o, op, _| {
+            o == POINTER_ID && op == pointer_ev::FRAME
+        });
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn releasing_the_pointer_stops_events_to_that_object() {
+        let path = temp_socket("pointer-release");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let state = server.state();
+        let mut client = TestClient::connect(&path);
+        let (compositor, shm, seat, _) = bind_core(&mut client);
+        get_pointer(&mut client, seat, POINTER_ID);
+        create_surface(&mut client, compositor, SURFACE_ID);
+        let key = SurfaceKey {
+            client: 1,
+            object: SURFACE_ID,
+        };
+        commit_surface_and_wait(&mut client, &state, SURFACE_ID, shm, key);
+
+        server
+            .inject_pointer(PointerInput::Enter {
+                target: key,
+                x: 1.0,
+                y: 1.0,
+            })
+            .unwrap();
+        recv_until(&mut client, |o, op, _| {
+            o == POINTER_ID && op == pointer_ev::ENTER
+        });
+
+        // Destroy the pointer object. A sync after it proves the server has
+        // processed the release before the injection below.
+        client.send(wire::Encoder::begin(POINTER_ID, pointer_req::RELEASE));
+        let _ = collect_until_sync(&mut client);
+
+        server
+            .inject_pointer(PointerInput::Motion { x: 2.0, y: 2.0 })
+            .unwrap();
+
+        // The surface is still focused, but no pointer object exists. Nothing
+        // may be addressed to the destroyed id, and the server must not panic.
+        let seen = collect_until_sync(&mut client);
+        assert!(
+            !seen.iter().any(|(o, _)| *o == POINTER_ID),
+            "an event was sent to the destroyed pointer: {seen:?}"
+        );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn a_second_get_pointer_is_a_protocol_error() {
+        let path = temp_socket("pointer-twice");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let mut client = TestClient::connect(&path);
+        let (_, _, seat, _) = bind_core(&mut client);
+
+        get_pointer(&mut client, seat, POINTER_ID);
+        get_pointer(&mut client, seat, 11);
+
+        let (_, _, body) = recv_until(&mut client, |o, op, _| o == 1 && op == display_ev::ERROR);
+        let args = wire::decode_body("ous", &body, &[]).unwrap();
+        assert_eq!(
+            args[0].as_u32(),
+            Some(seat),
+            "the error names the seat object"
+        );
+        assert_eq!(args[1].as_u32(), Some(seat_error::MISSING_CAPABILITY));
+        assert!(
+            args[2].as_str().unwrap().contains("twice"),
+            "the message should say what went wrong, got {:?}",
+            args[2].as_str()
+        );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn a_second_get_keyboard_is_a_protocol_error() {
+        let path = temp_socket("keyboard-twice");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let mut client = TestClient::connect(&path);
+        let (_, _, seat, _) = bind_core(&mut client);
+
+        get_keyboard(&mut client, seat, KEYBOARD_ID);
+        let _ = read_keymap(&mut client, KEYBOARD_ID);
+        get_keyboard(&mut client, seat, 11);
+
+        let (_, _, body) = recv_until(&mut client, |o, op, _| o == 1 && op == display_ev::ERROR);
+        let args = wire::decode_body("ous", &body, &[]).unwrap();
+        assert_eq!(args[0].as_u32(), Some(seat));
+        assert_eq!(args[1].as_u32(), Some(seat_error::MISSING_CAPABILITY));
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn removing_the_pointer_sends_leave_then_a_reduced_capability_mask() {
+        let path = temp_socket("pointer-remove");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let state = server.state();
+        let mut client = TestClient::connect(&path);
+        let (compositor, shm, seat, _) = bind_core(&mut client);
+        get_pointer(&mut client, seat, POINTER_ID);
+        create_surface(&mut client, compositor, SURFACE_ID);
+        let key = SurfaceKey {
+            client: 1,
+            object: SURFACE_ID,
+        };
+        commit_surface_and_wait(&mut client, &state, SURFACE_ID, shm, key);
+        server
+            .inject_pointer(PointerInput::Enter {
+                target: key,
+                x: 1.0,
+                y: 1.0,
+            })
+            .unwrap();
+        recv_until(&mut client, |o, op, _| {
+            o == POINTER_ID && op == pointer_ev::ENTER
+        });
+
+        server
+            .set_device_present(Device::Pointer, false)
+            .expect("device change");
+
+        // The leave must arrive while the pointer object still exists. The
+        // capability event that tells the client to destroy it comes after.
+        let (obj, op, _) = recv_until(&mut client, |o, op, _| {
+            o == POINTER_ID && op == pointer_ev::LEAVE
+        });
+        assert_eq!((obj, op), (POINTER_ID, pointer_ev::LEAVE));
+        let (obj, op, body) = recv_until(&mut client, |o, op, _| {
+            o == seat && op == seat_ev::CAPABILITIES
+        });
+        assert_eq!((obj, op), (seat, seat_ev::CAPABILITIES));
+        let caps = wire::decode_body("u", &body, &[]).unwrap()[0]
+            .as_u32()
+            .unwrap();
+        assert_eq!(
+            caps,
+            seat_capability::KEYBOARD | seat_capability::TOUCH,
+            "the capability mask must drop the pointer bit"
+        );
+        assert_eq!(server.input_capabilities(), caps);
+
+        // A device reported absent produces no events even if the client has
+        // not destroyed its object yet.
+        server
+            .inject_pointer(PointerInput::Motion { x: 5.0, y: 5.0 })
+            .unwrap();
+        let seen = collect_until_sync(&mut client);
+        assert!(
+            !seen.iter().any(|(o, _)| *o == POINTER_ID),
+            "an absent pointer produced an event: {seen:?}"
+        );
+
+        // Re-adding the device lets the client arm a *new* pointer object. The
+        // old one is retired (v5+ objects created before the capability event
+        // must not start producing events again), so a fresh get_pointer is
+        // accepted and receives events.
+        server
+            .set_device_present(Device::Pointer, true)
+            .expect("re-add the pointer");
+        let (_, _, body) = recv_until(&mut client, |o, op, _| {
+            o == seat && op == seat_ev::CAPABILITIES
+        });
+        assert_eq!(
+            wire::decode_body("u", &body, &[]).unwrap()[0].as_u32(),
+            Some(seat_capability::ALL)
+        );
+        get_pointer(&mut client, seat, 11);
+        server
+            .inject_pointer(PointerInput::Enter {
+                target: key,
+                x: 2.0,
+                y: 3.0,
+            })
+            .expect("focus the surface for the new pointer");
+        let (obj, op, _) = recv_until(&mut client, |o, op, _| o == 11 && op == pointer_ev::ENTER);
+        assert_eq!(
+            (obj, op),
+            (11, pointer_ev::ENTER),
+            "the new pointer must receive enter"
+        );
+
+        // Once the capability is gone again, a new pointer object is refused.
+        server
+            .set_device_present(Device::Pointer, false)
+            .expect("remove the pointer again");
+        get_pointer(&mut client, seat, 12);
+        let (_, _, body) = recv_until(&mut client, |o, op, _| o == 1 && op == display_ev::ERROR);
+        let args = wire::decode_body("ous", &body, &[]).unwrap();
+        assert_eq!(args[1].as_u32(), Some(seat_error::MISSING_CAPABILITY));
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn entering_an_unmapped_surface_does_nothing() {
+        let path = temp_socket("pointer-unmapped");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let mut client = TestClient::connect(&path);
+        let (compositor, _, seat, _) = bind_core(&mut client);
+        get_pointer(&mut client, seat, POINTER_ID);
+        create_surface(&mut client, compositor, SURFACE_ID);
+        // The surface exists but has no committed buffer, so it is not mapped.
+
+        server
+            .inject_pointer(PointerInput::Enter {
+                target: SurfaceKey {
+                    client: 1,
+                    object: SURFACE_ID,
+                },
+                x: 1.0,
+                y: 1.0,
+            })
+            .expect("an unmapped target is ignored, not an error");
+
+        let seen = collect_until_sync(&mut client);
+        assert!(
+            !seen.iter().any(|(o, _)| *o == POINTER_ID),
+            "no pointer event may name an unmapped surface: {seen:?}"
+        );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn surface_destroy_clears_focus_without_sending_to_the_dead_object() {
+        let path = temp_socket("focus-destroy");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let state = server.state();
+        let mut client = TestClient::connect(&path);
+        let (compositor, shm, seat, _) = bind_core(&mut client);
+        get_pointer(&mut client, seat, POINTER_ID);
+        create_surface(&mut client, compositor, SURFACE_ID);
+        let key = SurfaceKey {
+            client: 1,
+            object: SURFACE_ID,
+        };
+        commit_surface_and_wait(&mut client, &state, SURFACE_ID, shm, key);
+        server
+            .inject_pointer(PointerInput::Enter {
+                target: key,
+                x: 1.0,
+                y: 1.0,
+            })
+            .unwrap();
+        recv_until(&mut client, |o, op, _| {
+            o == POINTER_ID && op == pointer_ev::ENTER
+        });
+
+        client.send(wire::Encoder::begin(SURFACE_ID, surface_req::DESTROY));
+        let _ = collect_until_sync(&mut client);
+
+        // Both a motion and a fresh button must be dropped: focus went with the
+        // surface, and neither event carries a surface id of its own.
+        server
+            .inject_pointer(PointerInput::Motion { x: 2.0, y: 2.0 })
+            .unwrap();
+        server
+            .inject_pointer(PointerInput::Button {
+                button: 0x110,
+                pressed: true,
+            })
+            .unwrap();
+        let seen = collect_until_sync(&mut client);
+        assert!(
+            !seen.iter().any(|(o, op)| *o == POINTER_ID
+                && (*op == pointer_ev::MOTION || *op == pointer_ev::BUTTON)),
+            "the destroyed surface did not drop focus: {seen:?}"
+        );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn seat_release_cascades_to_pointer_and_keyboard_objects() {
+        let (mut c, _peer) = bare_client();
+        c.objects.insert(SEAT_ID, ObjectKind::Seat);
+        dispatch_request(&mut c, SEAT_ID, seat_req::GET_POINTER, vec![Arg::NewId(9)]).unwrap();
+        dispatch_request(
+            &mut c,
+            SEAT_ID,
+            seat_req::GET_KEYBOARD,
+            vec![Arg::NewId(10)],
+        )
+        .unwrap();
+        {
+            let input = c.input.lock().unwrap_or_else(|e| e.into_inner());
+            let owned = input.client(1);
+            assert_eq!(owned.seat, None, "the seat was inserted by the test");
+            assert_eq!(owned.pointer, Some(9));
+            assert_eq!(owned.keyboard, Some(10));
+        }
+
+        dispatch_request(&mut c, SEAT_ID, seat_req::RELEASE, vec![]).unwrap();
+        assert!(!c.objects.contains_key(&SEAT_ID));
+        assert!(!c.objects.contains_key(&9));
+        assert!(!c.objects.contains_key(&10));
+        {
+            let input = c.input.lock().unwrap_or_else(|e| e.into_inner());
+            let owned = input.client(1);
+            assert_eq!(owned.pointer, None);
+            assert_eq!(owned.keyboard, None);
+        }
+
+        // A release of a pointer object only clears that object.
+        c.objects.insert(SEAT_ID, ObjectKind::Seat);
+        dispatch_request(&mut c, SEAT_ID, seat_req::GET_POINTER, vec![Arg::NewId(9)]).unwrap();
+        dispatch_request(&mut c, 9, pointer_req::RELEASE, vec![]).unwrap();
+        assert!(!c.objects.contains_key(&9));
+        let pointer_after_release = {
+            let input = c.input.lock().unwrap_or_else(|e| e.into_inner());
+            input.client(1).pointer
+        };
+        assert_eq!(pointer_after_release, None);
+    }
+
+    // ─── xdg_popup ───────────────────────────────────────────────────────────
+
+    /// Create a positioner `id` with a size, anchored at the bottom-right of
+    /// `(10, 20, 30, 40)` with matching gravity and an offset.
+    fn create_positioner(c: &mut TestClient, wm_base: u32, id: u32) {
+        let mut e = wire::Encoder::begin(wm_base, xdg_wm_base_req::CREATE_POSITIONER);
+        e.put_new_id(id);
+        c.send(e);
+
+        let mut e = wire::Encoder::begin(id, xdg_positioner_req::SET_SIZE);
+        e.put_int(100).put_int(50);
+        c.send(e);
+
+        let mut e = wire::Encoder::begin(id, xdg_positioner_req::SET_ANCHOR_RECT);
+        e.put_int(10).put_int(20).put_int(30).put_int(40);
+        c.send(e);
+
+        let mut e = wire::Encoder::begin(id, xdg_positioner_req::SET_ANCHOR);
+        e.put_uint(xdg_positioner_anchor::BOTTOM_RIGHT);
+        c.send(e);
+
+        let mut e = wire::Encoder::begin(id, xdg_positioner_req::SET_GRAVITY);
+        e.put_uint(xdg_positioner_anchor::BOTTOM_RIGHT);
+        c.send(e);
+
+        let mut e = wire::Encoder::begin(id, xdg_positioner_req::SET_OFFSET);
+        e.put_int(2).put_int(3);
+        c.send(e);
+    }
+
+    #[test]
+    fn xdg_popup_is_configured_from_the_positioner_and_can_be_dismissed() {
+        let path = temp_socket("popup");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let mut client = TestClient::connect(&path);
+
+        // Parent toplevel: compositor 3, wm_base 4, surface 5, xdg_surface 6,
+        // toplevel 7. `open_toplevel` returns the configure serial and leaves
+        // all of those ids live.
+        let _parent_configure = open_toplevel(&mut client);
+        let (compositor, wm_base) = (3, 4);
+
+        // Positioner 8 and a popup surface: surface 9, xdg_surface 10, popup 11.
+        create_positioner(&mut client, wm_base, 8);
+        create_surface(&mut client, compositor, 9);
+        let mut e = wire::Encoder::begin(wm_base, xdg_wm_base_req::GET_XDG_SURFACE);
+        e.put_new_id(10).put_object(9);
+        client.send(e);
+        let mut e = wire::Encoder::begin(10, xdg_surface_req::GET_POPUP);
+        e.put_new_id(11).put_object(6).put_object(8);
+        client.send(e);
+        commit(&mut client, 9);
+
+        // The popup configure is the resolved rectangle: anchor bottom-right of
+        // (10,20,30,40) is (40,60); gravity bottom-right puts the 100x50 popup
+        // above-left of it (40-100, 60-50), then the offset (2,3) is added.
+        let mut sequence = Vec::new();
+        while sequence.len() < 2 {
+            let (obj, op, body) = client.recv_raw();
+            if obj == 11 && op == xdg_popup_ev::CONFIGURE {
+                sequence.push(("popup", body));
+            } else if obj == 10 && op == xdg_surface_ev::CONFIGURE {
+                sequence.push(("surface", body));
+            }
+        }
+        assert_eq!(sequence[0].0, "popup", "popup configure sequences first");
+        assert_eq!(sequence[1].0, "surface");
+        let args = wire::decode_body("iiii", &sequence[0].1, &[]).unwrap();
+        let placement: Vec<i32> = args.iter().map(|a| a.as_i32().unwrap()).collect();
+        assert_eq!(placement, vec![-58, 13, 100, 50]);
+
+        // A serial the client can ack closes the sequence.
+        let serial = wire::decode_body("u", &sequence[1].1, &[]).unwrap()[0]
+            .as_u32()
+            .unwrap();
+        let mut e = wire::Encoder::begin(10, xdg_surface_req::ACK_CONFIGURE);
+        e.put_uint(serial);
+        client.send(e);
+
+        // Dismissal carries popup_done, and cannot be repeated: the shared
+        // liveness check refuses a second dismissal of the same popup.
+        server.dismiss_popup(1, 11).expect("dismiss a live popup");
+        let (obj, op, _) = recv_until(&mut client, |o, op, _| {
+            o == 11 && op == xdg_popup_ev::POPUP_DONE
+        });
+        assert_eq!((obj, op), (11, xdg_popup_ev::POPUP_DONE));
+        let second = server.dismiss_popup(1, 11);
+        assert!(second.is_err(), "a popup may only be dismissed once");
+
+        // Destroying the popup object clears the role so the surface can take
+        // a new role later; the old id is an unknown object.
+        let e = wire::Encoder::begin(11, xdg_popup_req::DESTROY);
+        client.send(e);
+        let seen = collect_until_sync(&mut client);
+        assert!(!seen.iter().any(|(o, _)| *o == 11));
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn get_popup_needs_a_sized_positioner_and_a_single_role() {
+        let (mut c, _peer) = bare_client();
+        // Parent xdg_surface 6, popup xdg_surface 10, positioner 8.
+        c.objects.insert(6, ObjectKind::XdgSurface);
+        c.objects.insert(8, ObjectKind::XdgPositioner);
+        c.objects.insert(10, ObjectKind::XdgSurface);
+        c.xdg_positioners.insert(8, PositionerState::default());
+        c.xdg_surfaces.insert(10, XdgSurfaceState::default());
+        c.objects.insert(4, ObjectKind::XdgWmBase);
+
+        // A null parent is refused: popups attach to a live xdg_surface at
+        // version 1.
+        let err = dispatch_request(
+            &mut c,
+            10,
+            xdg_surface_req::GET_POPUP,
+            vec![Arg::NewId(11), Arg::Object(0), Arg::Object(8)],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, display_error::INVALID_OBJECT);
+        assert!(err.message.contains("parent"), "{}", err.message);
+
+        // A positioner without a size cannot place a popup.
+        let err = dispatch_request(
+            &mut c,
+            10,
+            xdg_surface_req::GET_POPUP,
+            vec![Arg::NewId(11), Arg::Object(6), Arg::Object(8)],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, xdg_positioner_error::INVALID_INPUT);
+        assert!(err.message.contains("size"), "{}", err.message);
+
+        dispatch_request(
+            &mut c,
+            8,
+            xdg_positioner_req::SET_SIZE,
+            vec![Arg::Int(80), Arg::Int(40)],
+        )
+        .unwrap();
+        dispatch_request(
+            &mut c,
+            10,
+            xdg_surface_req::GET_POPUP,
+            vec![Arg::NewId(11), Arg::Object(6), Arg::Object(8)],
+        )
+        .unwrap();
+        assert_eq!(c.objects.get(&11), Some(&ObjectKind::XdgPopup));
+        assert_eq!(c.xdg_surfaces[&10].role, Some(11));
+        assert!(c
+            .popups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(1, 11)));
+
+        // A second role on the same xdg_surface is already_constructed.
+        c.objects.insert(12, ObjectKind::XdgPositioner);
+        c.xdg_positioners.insert(12, PositionerState::default());
+        let err = dispatch_request(
+            &mut c,
+            10,
+            xdg_surface_req::GET_POPUP,
+            vec![Arg::NewId(13), Arg::Object(6), Arg::Object(12)],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, xdg_surface_error::ALREADY_CONSTRUCTED);
+    }
+
+    #[test]
+    fn destroying_a_parent_surface_cascades_to_its_popups() {
+        let (mut c, _peer) = bare_client();
+        c.objects.insert(6, ObjectKind::XdgSurface);
+        c.objects.insert(8, ObjectKind::XdgPositioner);
+        c.objects.insert(10, ObjectKind::XdgSurface);
+        c.xdg_positioners.insert(8, PositionerState::default());
+        c.xdg_surfaces.insert(10, XdgSurfaceState::default());
+        c.objects.insert(4, ObjectKind::XdgWmBase);
+        dispatch_request(
+            &mut c,
+            8,
+            xdg_positioner_req::SET_SIZE,
+            vec![Arg::Int(80), Arg::Int(40)],
+        )
+        .unwrap();
+        dispatch_request(
+            &mut c,
+            10,
+            xdg_surface_req::GET_POPUP,
+            vec![Arg::NewId(11), Arg::Object(6), Arg::Object(8)],
+        )
+        .unwrap();
+        assert!(c
+            .popups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(1, 11)));
+
+        // Destroying the parent xdg_surface must take the popup with it: the
+        // popup's coordinate space no longer exists.
+        dispatch_request(&mut c, 6, xdg_surface_req::DESTROY, vec![]).unwrap();
+        assert!(!c.objects.contains_key(&11));
+        assert!(!c.xdg_popups.contains_key(&11));
+        assert_eq!(c.xdg_surfaces[&10].role, None);
+        assert!(
+            !c.popups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&(1, 11)),
+            "the cascade must unregister the popup, or a dismissal could hit a stale id"
+        );
+
+        // And a dismissal of the cascaded popup is refused.
+        // (The client here is not a WaylandServer, so check the registry only.)
     }
 }

@@ -1,5 +1,14 @@
 # 🤖 Onuron OS Android Application Compatibility Layer
 
+> **Status (2026-12-08):** the **kernel contract is proven** — a kernel built by
+> `build/android/build-binderfs-kernel.sh` passes `build/binderfs-probe.py
+> --require-ready` (binderfs/binder control/device, cgroup2, mount and PID
+> namespaces). Nothing above that has run: there is no Android userspace, no
+> container boot under `nilinit`, no Binder service, no SurfaceFlinger and no
+> APK. The diagrams and stages below are the intended architecture, not a
+> description of working software. Evidence:
+> `docs/evidence/android/binderfs-probe.md`.
+
 Rather than maintaining a full reimplementation of the Android runtime, Onuron OS executes Android applications through a hardened, containerized isolation layer inspired by LXC and Waydroid.
 
 Official architectural ecosystem:

@@ -198,6 +198,49 @@ Tasks:
 Acceptance: `gen-maturity --check`, `test_docs_sync`, and the new claim check
 green. Effort: S.
 
+### P0-5. Honest hardware reporting and key derivation
+
+**Why:** an external review found placeholder values presented as telemetry, a
+PIN KDF that is cheap to attack on GPUs, and a build path that could print
+success with an incomplete image. These are code-level defects, not hardware
+blockers, so they were fixed before any bring-up work.
+
+Tasks:
+
+- [x] P0-5.1 Argon2id key derivation (ADR-0027): PIN records
+      `v2$argon2id$m=19456,t=2,p=1$salt$hash`, versioned `nilkeyd` wrapped-key
+      KDF (`kdf`/`kdf_params`), `nilpkg` `enc3$`; v1/PBKDF2/plaintext records
+      verify once and migrate; parameters are bounds-checked before derivation;
+      the RFC 9106 vector is a test. Failed-attempt backoff is capped and wired
+      into the lockscreen.
+- [x] P0-5.2 HAL provenance (ADR-0028): `HalValue`/`Provenance`, panel geometry
+      from `/sys/class/drm`/`fb0` (no hardcoded 1080x2400), brightness
+      `Unavailable` instead of a fabricated 80, a real evdev reader, and
+      `halctl capabilities`. A placeholder is never reported as `Available`.
+- [x] P0-5.3 Truthful build (schema v2 manifest): `build.sh` is a wrapper around
+      `build.py`; per-target `[binaries] required/optional`; a missing or
+      wrong-architecture required binary fails before kernel download or
+      packaging; `build_manifest.json` records `not_run` with a reason instead
+      of `planned_smoke`/`not_implemented`. `build/mkiso-fajita.py` moved to
+      `archive/legacy-builds/` and the fake `build.ps1` is deleted.
+- [x] P0-5.4 Maturity dual axis: `integration` (`real`/`simulated`/`ui-only`/
+      `none`) and `hardware` (`validated`/`not-validated`/`qemu-only`/`none`)
+      fields with safe defaults, rendered in the README table.
+- [ ] P0-5.5 `mkinitramfs.py` still skips a missing `SHIPPED_BINS` entry
+      (except `nilinit`); the CI path calls it directly, so make every shipped
+      binary mandatory there too.
+- [ ] P0-5.6 `nilkeyd` record migration is a plain write; make it atomic
+      (temp file + rename + fsync) so a power cut cannot damage it.
+- [ ] P0-5.7 Failed-attempt backoff is process-local; persist the counter and
+      last-attempt time so a restart does not reset it.
+- [ ] P0-5.8 `nilpkg` `enc2$` keys decrypt but are never rotated; add an
+      explicit rotate command.
+- [ ] P0-5.9 Run `build/fscrypt-probe.py` against the Argon2id KEK path on a
+      kernel with `CONFIG_FS_ENCRYPTION`; the in-crate tests do not replace it.
+
+Acceptance: workspace and build suites green, `gen-maturity --check` and docs
+sync pass, and no behaviour is described as verified without a test. Effort: M.
+
 ---
 
 ## 5. P1 — trust chain, encryption lifecycle and hardware (1–3 months)
@@ -229,21 +272,32 @@ TPM path marked PLANNED until a device exists. ADR required. Effort: L.
 **Why:** `nilinit` refuses to boot with SELinux and no policy (correct), so the
 image currently needs `onuron.selinux=off`. A compiled policy is missing.
 
-**Current state (2026-12-08):** `security/selinux/policy/*.cil` is a *type/domain
-skeleton* — it defines four classes and a few domains but no users/roles/sids,
-no `classorder`, and almost no allow rules. `secilc` therefore rejects it, and
-`security/selinux/build.sh` now says `[FAIL]`/`[SKIP]` instead of the old false
-"syntax verified". `build/test_selinux_build.py` guards that honesty.
+**Current state (2026-12-08):** `security/selinux/policy/*.cil` now **compiles**
+with `secilc` into `policy.33` (6,325 bytes, deterministic hash) — it has a
+`classorder`, `system_u`/`system_r`/`object_r`, `kernel`/`security`/`unlabeled`
+SIDs, `fsuse`/`genfscon` for the filesystems the image mounts, `init_t` plus
+`nild_t`/`inputd_t`/`netd_t`/`powerd_t`/`nilkeyd_t` domains with exec
+transitions, generated `file_contexts` and neverallow guards. It is still
+**not an enforcing boot**: there is no `setfiles` over the rootfs, no AVC data,
+and the image still boots with `onuron.selinux=off`. See ADR-0031 and
+`security/selinux/build.sh --check`.
 
 Tasks:
 
-- [ ] P1-2.0 Supply a base policy (users, roles, sids, classorder) or start from
-      the reference policy; then add the allow rules the boot actually needs.
-- [ ] P1-2.1 Build the policy with `secilc` from `security/selinux` (Debian
-      module resolution must be solved or vendored), label the rootfs, and boot
-      enforcing in QEMU.
-- [ ] P1-2.2 Add per-service domains and the file contexts the daemons need;
-      keep the deny log clean during boot.
+- [x] P1-2.0 Base policy: users/roles/SIDs/classorder, `s0` only (`(mls false)`),
+      capabilities split across `capability`/`capability2`, no unconfined
+      user/role/domain, no blanket allows.
+- [ ] P1-2.1 Label the rootfs (`setfiles`/`restorecon`), load the policy in
+      `nilinit`, read back `enforce=1`, and boot **enforcing** in QEMU with zero
+      service AVCs.
+- [x] P1-2.2a Domains for `init_t`, `nild_t`, `inputd_t`, `netd_t`, `powerd_t`,
+      `nilkeyd_t` with only source-derived grants, exec transitions and
+      `file_contexts` (34 entries); `nilos_app_t` exists with zero grants and
+      neverallow rules forbid app→init, raw device/input and `/data` writes.
+- [ ] P1-2.2b Domains for the remaining supervised daemons (`audiod`, `camerad`,
+      `telephonyd`, `btd`, `nilupd`, `thermald`, `nilwdt`, `notifyd`,
+      `nilimed`, `nilttsd`, `nilandroidd`, `nilshell`, `nilpkg`, `nilbus`,
+      SoftBus, backup/DNS/media) and socket peer-label rules.
 - [ ] P1-2.3 Wire `security/selinux/ci/audit.sh` to the QEMU boot gate and fail
       on AVC denials for supervised services.
 - [ ] P1-2.4 Remove the `onuron.selinux=off` fallback from the release image
@@ -274,16 +328,33 @@ Acceptance: QEMU probe extended for each item; ADR-0019/0023 updated. Effort: M�
 
 Tasks:
 
-- [ ] P1-4.1 Kernel: build an SDM845 kernel with the required drivers
-      (display `msm`, touch Goodix, PMIC, UFS, Wi-Fi) and a device tree; record
-      the exact source/commit.
-- [ ] P1-4.2 Boot image + flashing path: `mkbootimg` output, `vbmeta`, fastboot
-      safety gates, and a recovery/rollback procedure that cannot brick the
-      device (verify against the documented MSM tool path).
+- [x] P1-4.1a Pin the kernel source and carry an SDM845 config fragment:
+      `targets/oneplus-fajita/kernel/source.lock` pins sdm845-mainline
+      `sdm845-6.11` (`2fa4379…`) and the DTS path/sha256; the fragment covers
+      DPU/DSI (`samsung,s6e3fc2x01`), Synaptics RMI4 touch (not Goodix), UFS,
+      DWC3/Type-C, ath10k/WCNSS, PMIC, thermal, RTC and `ttyMSM0`. DTS and
+      `sdm845-oneplus-fajita.dtb` are confirmed real build targets.
+- [x] P1-4.1b Build `Image.gz` + the DTB with a cross toolchain and record the
+      exact compiler versions: Linux 6.11.0 from the pinned commit with clang
+      19.1.7 + LLD 19.1.7, DTS sha256 matched the lock. Artifact hashes and the
+      exact commands are in `docs/evidence/oneplus-fajita/kernel-build.md`.
+- [x] P1-4.2a Boot image + dry-run flash path: `build/fajita/mkbootimg.py`
+      implements Android header v2 (exact AOSP offsets, page alignment, SHA-1
+      `id`, deterministic output, `--verify`), `build/fajita/build_fajita.py`
+      assembles config → kernel → DTB → initramfs → `boot.img` with a truthful
+      manifest, and `flash-fajita.sh` refuses to write without `--confirm`,
+      `--slot`, a matching sha256 and `flashing_allowed=true`.
+- [ ] P1-4.2b `vbmeta`/AVB decision and a real slot flash. No `vbmeta.img` is
+      produced; disabling verity needs a vbmeta the user supplies, and no
+      verified-boot design exists yet.
 - [ ] P1-4.3 Bring-up ladder, each with a recorded log: serial/earlycon →
       `nilinit` → display → touch → storage → battery → Wi-Fi → suspend.
+      (The ladder and its evidence table exist in `docs/reference-board.md`;
+      every rung above "pipeline assembles an image" is still NOT RUN.)
 - [ ] P1-4.4 `docs/evidence/oneplus-fajita/` gets real logs and a hardware
       matrix row per capability; no row is VALIDATED until the log exists.
+      Partition sizes are still not GPT reads — fill them from
+      `fastboot getvar partition-size:<name>` on the device.
 - [ ] P1-4.5 QEMU aarch64 parity: run the same smoke/persistence/recovery
       harnesses on `-M virt` in CI (already wired; extend to recovery).
 
@@ -298,8 +369,10 @@ not.
 
 Tasks:
 
-- [ ] P1-5.1 Boot the binderfs kernel in QEMU and make `binderfs-probe.py` print
-      READY (exit 0), not just 77.
+- [x] P1-5.1 Boot the binderfs kernel in QEMU and make `binderfs-probe.py` print
+      READY (exit 0): built 6.6.110 kernel, all checks OK; the kernel.org
+      tarball is now SHA-256 pinned in the build script. Evidence:
+      `docs/evidence/android/binderfs-probe.md`.
 - [ ] P1-5.2 Real root filesystem + Android userspace (system/vendor images),
       with SELinux policy and user namespaces; remove the
       `ONURON_ANDROID_ALLOW_NO_USERNS` bring-up flag from the default path.
@@ -335,12 +408,20 @@ Effort: M (run time dominates).
 ### P2-1. Wayland compositor completeness and GPU decision
 
 - [x] xdg-shell core: `xdg_wm_base`/`xdg_surface`/`xdg_toplevel`, configure/ack,
-      title/app_id, ping/pong, validated role lifetime (ADR-0026). Still open:
-      popups, wl_pointer/wl_keyboard, wl_region clipping, damage-limited redraw,
-      subsurfaces, xdg-decoration.
+      title/app_id, ping/pong, validated role lifetime (ADR-0026).
+- [x] Seat input: `wl_pointer` (enter/leave/motion/button/axis/frame),
+      `wl_keyboard` (XKB v1 keymap fd, key/modifiers, monotonic serials), seat
+      capabilities, and a minimal `xdg_popup` (ADR-0030). Still open: wl_region
+      clipping, damage-limited redraw, subsurfaces, xdg-decoration, cursor
+      rendering, grabs and key repeat.
+- [x] `wl_region`, surface damage (`damage`/`damage_buffer`) and damage-limited
+      redraw (ADR-0034): coalesced rectangles, full-redraw fallbacks, byte-equal
+      output, `CompositorStats`. Still open: enforced opaque/input regions and
+      non-1 `buffer_scale` rendering.
 - [ ] linux-dmabuf import (or document the wl_shm-only limit) and the GPU
       backend ADR (Vulkan vs GLES vs software).
-- [ ] A stock GTK/Qt client smoke test (blocked by popups + input above).
+- [ ] A stock GTK/Qt client smoke test (no stock toolkit has run yet, even
+      with input in place).
 - [ ] Physical panel validation on the 6T.
 
 Acceptance: a real toolkit window runs; no-copy path measured or explicitly
@@ -348,10 +429,23 @@ deferred. Effort: XL.
 
 ### P2-2. Native platform: NilLang, Alap, NilUI, packages
 
-- [ ] NilLang capability matrix (native ops, permissions) and VM fuzzing.
+- [x] NilLang capability matrix (ADR-0014 amendment): one table in
+      `runtime/nillang/src/capabilities.rs` maps every native op to its
+      permission and allowed caller; the VM consults it (no second prefix list),
+      `nilc capabilities [--json]` prints it, and a test scans every
+      `apps/*/src/main.nil` `@Native` against its `manifest.json`.
+- [x] NilLang fuzz smoke: deterministic parser/program/bytecode generators
+      (no panics, typed errors, budget holds) found two real bugs — i64 overflow
+      and unbounded string growth — both now typed errors.
+- [ ] Coverage-guided fuzzing (`cargo-fuzz`/libFuzzer target, corpus, Miri);
+      the current test is a smoke test, not a proof.
 - [ ] `.nilax` release signing: HSM/offline key, not the dev key; verify on
       install and before launch.
-- [ ] Alap/NilUI input/scene/render boundaries documented with tests.
+- [x] Alap lifecycle, state and layer boundaries documented with tests
+      (ADR-0033): transition table, `HostRuntime` trait (no nilrt dependency),
+      versioned atomic state store, and `alap/tests/boundaries.rs` enforcing the
+      dependency direction. NilUI input/scene/render boundaries are described in
+      `docs/architecture.md`; background execution and notifications remain open.
 - [ ] One native app end-to-end on device (nilsend or notes): build → sign →
       `nilpkg` → `nilrt` sandbox → UI.
 - [ ] Decide the deliberately-undecided items (package compression, audio
@@ -366,8 +460,15 @@ verification is a release gate. Effort: L–XL.
       (`build/gen-sbom.py --check`, checked-in `docs/sbom.cdx.json`, CI gate).
 - [x] Release artifact verification (`build/check-release.py`): checksums,
       sizes, manifest digests, signature step with explicit skip semantics.
-- [ ] Signed release artifacts: real key ceremony/HSM and a `--require-signature`
-      gate against a populated trust store.
+- [x] Release signature gate (`build/check-release.py --require-signature`) with
+      named failure reasons (unsigned / bad signature / untrusted publisher /
+      no trust store / no tooling) and an end-to-end test that signs with a
+      committed **test-only** anchor, then tampers, swaps keys and truncates
+      (ADR-0035). The anchor is public, never provisioned on a device, and is
+      not a release key.
+- [ ] Signed release artifacts: the real key ceremony/HSM, key provenance and
+      revocation records, and trust-store provisioning. This is a human
+      process, not a CI step.
 - [ ] Pin e2fsprogs and the Rust toolchain for cross-machine reproducibility;
       document the remaining variance.
 - [ ] `cargo-deny` sources/licenses gates; remove the pre-existing clippy

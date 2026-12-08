@@ -1,0 +1,43 @@
+# targets/oneplus-fajita/kernel/source.lock
+#
+# Pinned kernel source for the OnePlus 6T (fajita). This is the tree the
+# postmarketOS `linux-postmarketos-qcom-sdm845` package builds (pkgver 6.11.0),
+# i.e. the sdm845-mainline fork of upstream Linux. Every value below was fetched
+# in this session; none is guessed.
+#
+# Fetched 2026-12-08:
+#   https://gitlab.com/postmarketOS/pmaports/-/blob/817ed870e92a64963d926354fb74c75090811fcc/device/community/linux-postmarketos-qcom-sdm845/APKBUILD
+#     -> pkgver=6.11.0, _tag=sdm845-6.11, url=https://gitlab.com/sdm845-mainline/linux
+#   https://gitlab.com/api/v4/projects/sdm845-mainline%2Flinux/repository/tags/sdm845-6.11
+#     -> tag target commit 2fa43795f607c67020ac78662e12ecb89a9d737c
+#   https://gitlab.com/api/v4/projects/sdm845-mainline%2Flinux/repository/files/arch%2Farm64%2Fboot%2Fdts%2Fqcom%2Fsdm845-oneplus-fajita.dts?ref=sdm845-6.11
+#     -> blob 5a81287fa6df879a134edc01fb4d479106c5932b,
+#        content_sha256 9fead969be4a744f1a4eaee59b7afc8a752ad72506e6e298d240e96dfedab096
+#   https://gitlab.com/api/v4/projects/sdm845-mainline%2Flinux/repository/files/arch%2Farm64%2Fboot%2Fdts%2Fqcom%2FMakefile?ref=sdm845-6.11
+#     -> dtb-$(CONFIG_ARCH_QCOM) += sdm845-oneplus-fajita.dtb
+
+[kernel]
+repository = "https://gitlab.com/sdm845-mainline/linux"
+tag = "sdm845-6.11"
+commit = "2fa43795f607c67020ac78662e12ecb89a9d737c"
+package = "linux-postmarketos-qcom-sdm845"
+package_version = "6.11.0"
+pmaports_repository = "https://gitlab.com/postmarketOS/pmaports"
+pmaports_commit = "817ed870e92a64963d926354fb74c75090811fcc"
+defconfig = "arch/arm64/configs/defconfig"
+defconfig_target = "defconfig"
+config_fragment = "kernel/config.fragment"
+dts = "arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dts"
+dtb = "arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dtb"
+dtb_blob = "5a81287fa6df879a134edc01fb4d479106c5932b"
+dts_content_sha256 = "9fead969be4a744f1a4eaee59b7afc8a752ad72506e6e298d240e96dfedab096"
+dtb_make_target = "qcom/sdm845-oneplus-fajita.dtb"
+
+[verification]
+# What a person with network access can run to reproduce this pin.
+checkout = "git clone https://gitlab.com/sdm845-mainline/linux && git -C linux checkout 2fa43795f607c67020ac78662e12ecb89a9d737c"
+dts_check = "git -C linux rev-parse HEAD:arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dts"
+expect_dts_blob = "5a81287fa6df879a134edc01fb4d479106c5932b"
+# build-fajita.py accepts a prebuilt kernel with --kernel-image/--dtb for CI;
+# a real build must run this inside the pinned checkout.
+build = "./build/fajita/build-fajita.sh --kernel-src ../linux --out out/oneplus-fajita"

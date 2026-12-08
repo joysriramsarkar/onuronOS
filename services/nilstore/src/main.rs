@@ -51,7 +51,6 @@ pub struct StoreStats {
     pub cached_chunks: usize,
 }
 
-
 #[derive(Debug, Clone)]
 pub struct ChunkStore {
     base_dir: PathBuf,
@@ -128,9 +127,7 @@ impl ChunkStore {
     /// Answer one framed IPC request. Pure enough to unit-test without a socket.
     pub fn handle_frame(&self, frame: &Frame) -> Frame {
         match frame.message_type {
-            MSG_PING => {
-                Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec())
-            }
+            MSG_PING => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
             STORE_PUT => match frame.parse_json::<StorePutRequest>() {
                 Ok(req) => match decode_hex(&req.data_hex) {
                     Some(data) if data.len() <= MAX_CHUNK_BYTES => {
@@ -243,7 +240,9 @@ fn main() {
     {
         let svc = std::sync::Arc::clone(&store);
         std::thread::spawn(move || {
-            nilsd::ipc::serve("nilstore", STORE_SOCK_PATH, move |frame| svc.handle_frame(frame))
+            nilsd::ipc::serve("nilstore", STORE_SOCK_PATH, move |frame| {
+                svc.handle_frame(frame)
+            })
         });
     }
 
@@ -285,7 +284,9 @@ mod ipc_tests {
         let put = Frame::with_json(
             STORE_PUT,
             1,
-            &StorePutRequest { data_hex: "6869".to_string() },
+            &StorePutRequest {
+                data_hex: "6869".to_string(),
+            },
         )
         .unwrap();
         let resp = store.handle_frame(&put);
@@ -296,19 +297,16 @@ mod ipc_tests {
         let get = Frame::with_json(
             STORE_GET,
             2,
-            &StoreGetRequest { hash: result.hash.clone() },
+            &StoreGetRequest {
+                hash: result.hash.clone(),
+            },
         )
         .unwrap();
         let chunk: StoreChunk = store.handle_frame(&get).parse_json().unwrap();
         assert!(chunk.found);
         assert_eq!(chunk.data_hex.as_deref(), Some("6869"));
 
-        let has = Frame::with_json(
-            STORE_HAS,
-            3,
-            &StoreGetRequest { hash: result.hash },
-        )
-        .unwrap();
+        let has = Frame::with_json(STORE_HAS, 3, &StoreGetRequest { hash: result.hash }).unwrap();
         let present: serde_json::Value = store.handle_frame(&has).parse_json().unwrap();
         assert_eq!(present["present"], true);
 

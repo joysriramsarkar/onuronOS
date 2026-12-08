@@ -1,4 +1,4 @@
-﻿// nilsim/src/nilsend.rs — Terminal bridge to the NilLang Matrix sender.
+// nilsim/src/nilsend.rs — Terminal bridge to the NilLang Matrix sender.
 //
 // Three layers meet here, and each keeps its own job:
 //
@@ -25,6 +25,24 @@ use crate::{COLOR_AMBER, COLOR_CYAN, COLOR_GREEN, COLOR_RED, COLOR_TEXT_MED};
 pub const APP_ID: &str = "org.onuron.nilsend";
 pub const APP_VERSION: &str = "1.0.0";
 pub const APP_TITLE: &str = "NilSend";
+
+/// The app's manifest fragment: the permissions the package declares are the
+/// single source of truth for what the host may grant. A `.nil` file declares
+/// *what* host operation it wants; the manifest decides *whether* the
+/// capability behind it is granted (ADR-0014).
+pub const APP_MANIFEST: &str = include_str!("../../apps/nilsend/manifest.json");
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct AppManifest {
+    pub name: String,
+    pub app_id: String,
+    pub version: String,
+    pub permissions: Vec<String>,
+}
+
+pub fn app_manifest() -> Result<AppManifest, String> {
+    serde_json::from_str(APP_MANIFEST).map_err(|e| format!("app manifest পড়া যায়নি: {e}"))
+}
 
 /// The app source is embedded so `nilsend` works from any working directory;
 /// `ONURON_NILSEND_SRC` can point at a file on disk for development.
@@ -77,8 +95,9 @@ fn display_path(path: &Path) -> String {
 
 fn app_source() -> Result<String, String> {
     match std::env::var(ENV_SOURCE) {
-        Ok(path) if !path.trim().is_empty() => std::fs::read_to_string(path.trim())
-            .map_err(|e| format!("{ENV_SOURCE} পড়া যায়নি ({e})")),
+        Ok(path) if !path.trim().is_empty() => {
+            std::fs::read_to_string(path.trim()).map_err(|e| format!("{ENV_SOURCE} পড়া যায়নি ({e})"))
+        }
         _ => Ok(EMBEDDED_SOURCE.to_string()),
     }
 }
@@ -165,8 +184,7 @@ fn ensure_dev_key(key_dir: &Path) -> Result<nilpkg::Ed25519SigningKey, String> {
         let bytes = hex::decode(text.trim()).map_err(|e| format!("dev key পড়া যায়নি: {e}"))?;
         let key = nilpkg::signing_key_from_bytes(&bytes)?;
         if let Some(parent) = trusted.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("trust ফোল্ডার তৈরি ব্যর্থ: {e}"))?;
+            std::fs::create_dir_all(parent).map_err(|e| format!("trust ফোল্ডার তৈরি ব্যর্থ: {e}"))?;
         }
         std::fs::write(&trusted, hex::encode(nilpkg::verifying_key_bytes(&key)))
             .map_err(|e| format!("trust key লিখতে ব্যর্থ: {e}"))?;
@@ -203,7 +221,7 @@ pub fn build_package(storage_root: &Path) -> Result<(PathBuf, nilpkg::Manifest),
         APP_TITLE,
         APP_VERSION,
         "NilLang Matrix sender",
-        vec!["network".to_string()],
+        app_manifest()?.permissions,
         &nib_path,
         &out_path,
         &key,
@@ -259,15 +277,16 @@ pub fn run_installed(
 ) -> Result<String, String> {
     let manifest = installed_manifest(storage_root)?;
     let _exe = nilrt::lifecycle::resolve_executable(&apps_dir(storage_root), APP_ID)?;
-    let (_manifest, payload) =
-        nilpkg::read_package(&apps_dir(storage_root).join(APP_ID))?;
+    let (_manifest, payload) = nilpkg::read_package(&apps_dir(storage_root).join(APP_ID))?;
     run_package_bytes(&payload, manifest.permissions, room, text, config)
 }
 
 // ─── Session / configuration resolution ─────────────────────────────────────
 
 fn env_value(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|value| !value.trim().is_empty())
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
 }
 
 /// A saved session wins over environment variables; the room can come from the
@@ -289,7 +308,9 @@ fn resolve_config(
     }
 
     let config = nilmsg::MatrixConfig::from_values(
-        env_value(nilmsg::ENV_HOMESERVER).unwrap_or_default().as_str(),
+        env_value(nilmsg::ENV_HOMESERVER)
+            .unwrap_or_default()
+            .as_str(),
         env_value(nilmsg::ENV_TOKEN).unwrap_or_default().as_str(),
         cli_room
             .map(|room| room.to_string())
@@ -325,10 +346,7 @@ fn usage() -> Vec<(String, u32)> {
                 .into(),
             COLOR_TEXT_MED,
         ),
-        (
-            "  nilsend rooms | whoami | logout".into(),
-            COLOR_TEXT_MED,
-        ),
+        ("  nilsend rooms | whoami | logout".into(), COLOR_TEXT_MED),
         (
             "  nilsend use <!room:server>       ডিফল্ট রুম সেট করুন".into(),
             COLOR_TEXT_MED,
@@ -341,13 +359,9 @@ fn usage() -> Vec<(String, u32)> {
             "  nilsend run <বার্তা…>            ইনস্টল করা প্যাকেজ থেকেই পাঠান".into(),
             COLOR_TEXT_MED,
         ),
+        ("  nilsend help".into(), COLOR_TEXT_MED),
         (
-            "  nilsend help".into(),
-            COLOR_TEXT_MED,
-        ),
-        (
-            "লগইন/রুম/পাঠানো নেটওয়ার্কে যায় বলে ব্যাকগ্রাউন্ডে চলে; ফল টার্মিনালে ফিরে আসে।"
-                .into(),
+            "লগইন/রুম/পাঠানো নেটওয়ার্কে যায় বলে ব্যাকগ্রাউন্ডে চলে; ফল টার্মিনালে ফিরে আসে।".into(),
             COLOR_AMBER,
         ),
     ]
@@ -450,9 +464,7 @@ fn login_command(storage_root: &Path, rest: &str) -> Outcome {
         .or_else(|| env_value(ENV_PASSWORD));
     let Some(password) = password else {
         return Outcome::Immediate(vec![(
-            format!(
-                "পাসওয়ার্ড দিন: `nilsend login {user} <password>` অথবা {ENV_PASSWORD} সেট করুন"
-            ),
+            format!("পাসওয়ার্ড দিন: `nilsend login {user} <password>` অথবা {ENV_PASSWORD} সেট করুন"),
             COLOR_RED,
         )]);
     };
@@ -466,19 +478,18 @@ fn login_command(storage_root: &Path, rest: &str) -> Outcome {
         .unwrap_or_default();
     if homeserver.is_empty() {
         return Outcome::Immediate(vec![(
-            format!("{} সেট করা নেই (যেমন https://matrix.org)", nilmsg::ENV_HOMESERVER),
+            format!(
+                "{} সেট করা নেই (যেমন https://matrix.org)",
+                nilmsg::ENV_HOMESERVER
+            ),
             COLOR_RED,
         )]);
     }
 
-    let mut ack = vec![(
-        format!("লগইন হচ্ছে: {user} @ {homeserver}"),
-        COLOR_TEXT_MED,
-    )];
+    let mut ack = vec![(format!("লগইন হচ্ছে: {user} @ {homeserver}"), COLOR_TEXT_MED)];
     if password_from_args.is_some() {
         ack.push((
-            "সতর্কতা: পাসওয়ার্ড আর্গুমেন্ট প্রসেস-কমান্ডলাইনে থাকে; ONURON_MATRIX_PASSWORD বেশি নিরাপদ"
-                .into(),
+            "সতর্কতা: পাসওয়ার্ড আর্গুমেন্ট প্রসেস-কমান্ডলাইনে থাকে; ONURON_MATRIX_PASSWORD বেশি নিরাপদ".into(),
             COLOR_AMBER,
         ));
     }
@@ -490,11 +501,11 @@ fn login_command(storage_root: &Path, rest: &str) -> Outcome {
                     session.room_id = room;
                 }
                 let mut lines = vec![
+                    (format!("[OK] লগইন সম্পন্ন: {}", session.user_id), COLOR_GREEN),
                     (
-                        format!("[OK] লগইন সম্পন্ন: {}", session.user_id),
-                        COLOR_GREEN,
+                        format!("  homeserver: {}", session.homeserver),
+                        COLOR_TEXT_MED,
                     ),
-                    (format!("  homeserver: {}", session.homeserver), COLOR_TEXT_MED),
                 ];
                 if !session.room_id.is_empty() {
                     lines.push((format!("  ডিফল্ট রুম: {}", session.room_id), COLOR_TEXT_MED));
@@ -529,10 +540,7 @@ fn rooms_command(storage_root: &Path) -> Outcome {
                         vec![("কোনো রুমে জয়েন করা নেই".into(), COLOR_AMBER)]
                     }
                     Ok(rooms) => {
-                        let mut lines = vec![(
-                            format!("{}টি রুম:", rooms.len()),
-                            COLOR_CYAN,
-                        )];
+                        let mut lines = vec![(format!("{}টি রুম:", rooms.len()), COLOR_CYAN)];
                         for room in rooms {
                             let marker = if room == current { "*" } else { " " };
                             lines.push((format!(" {marker} {room}"), COLOR_TEXT_MED));
@@ -563,9 +571,7 @@ fn use_command(storage_root: &Path, rest: &str) -> Outcome {
         Ok(mut session) => {
             session.room_id = room.clone();
             match session.save(&path) {
-                Ok(()) => Outcome::Immediate(vec![
-                    (format!("[OK] ডিফল্ট রুম: {room}"), COLOR_GREEN),
-                ]),
+                Ok(()) => Outcome::Immediate(vec![(format!("[OK] ডিফল্ট রুম: {room}"), COLOR_GREEN)]),
                 Err(reason) => Outcome::Immediate(vec![(format!("[FAIL] {reason}"), COLOR_RED)]),
             }
         }
@@ -581,7 +587,10 @@ fn whoami_command(storage_root: &Path) -> Outcome {
         Ok(session) => {
             let mut lines = vec![
                 (format!("user: {}", session.user_id), COLOR_GREEN),
-                (format!("homeserver: {}", session.homeserver), COLOR_TEXT_MED),
+                (
+                    format!("homeserver: {}", session.homeserver),
+                    COLOR_TEXT_MED,
+                ),
             ];
             if !session.device_id.is_empty() {
                 lines.push((format!("device: {}", session.device_id), COLOR_TEXT_MED));
@@ -608,7 +617,10 @@ fn build_command(storage_root: &Path) -> Outcome {
             (
                 format!(
                     "  {} v{} · exec {} · {:?} · {} বাইট",
-                    manifest.app_id, manifest.version, manifest.exec, manifest.permissions,
+                    manifest.app_id,
+                    manifest.version,
+                    manifest.exec,
+                    manifest.permissions,
                     manifest.size_bytes
                 ),
                 COLOR_TEXT_MED,
@@ -804,8 +816,7 @@ mod tests {
             EMBEDDED_SOURCE,
             "!allowed:example.org",
             "hello",
-            Err(nilmsg::MatrixConfig::from_values("http://127.0.0.1:1", "", "!a:b")
-                .unwrap_err()),
+            Err(nilmsg::MatrixConfig::from_values("http://127.0.0.1:1", "", "!a:b").unwrap_err()),
         )
         .expect_err("must fail");
         assert!(err.contains(nilmsg::ENV_TOKEN), "{err}");
@@ -833,6 +844,17 @@ mod tests {
         };
         assert!(lines.iter().any(|(line, _)| line.contains("nilsend help")));
         let _ = std::fs::remove_dir_all(&storage);
+    }
+
+    /// The manifest file, the constants the package is built with and the
+    /// app's `@Native` declarations must not drift apart.
+    #[test]
+    fn the_manifest_matches_the_package_constants() {
+        let manifest = app_manifest().expect("manifest parses");
+        assert_eq!(manifest.app_id, APP_ID);
+        assert_eq!(manifest.name, APP_TITLE);
+        assert_eq!(manifest.version, APP_VERSION);
+        assert_eq!(manifest.permissions, vec!["network".to_string()]);
     }
 
     /// The full package lifecycle: compile → sign → install → verify → run.
@@ -876,12 +898,26 @@ mod tests {
             Outcome::Pending { .. } => panic!("no session must answer immediately"),
         };
         assert!(
-            lines
-                .iter()
-                .any(|(line, _)| line.contains("nilsend login")),
+            lines.iter().any(|(line, _)| line.contains("nilsend login")),
             "{lines:?}"
         );
         let _ = std::fs::remove_dir_all(&storage);
     }
-}
 
+    /// A broken `.nil` source must reach the terminal as a positioned error,
+    /// not as a successful "send".
+    #[test]
+    fn a_syntax_error_is_reported_with_position() {
+        let broken = "app Broken {\n    on tick {\n        break\n    }\n}\n";
+        let error = run_app(
+            broken,
+            "!room:example.org",
+            "hi",
+            Err("unconfigured".into()),
+        )
+        .expect_err("a syntax error cannot run");
+        assert!(error.contains("outside a loop"), "{error}");
+        assert!(error.contains("line 3, column 9"), "{error}");
+        assert!(error.contains("near 'break'"), "{error}");
+    }
+}

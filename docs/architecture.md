@@ -64,7 +64,63 @@ The Onuron OS codebase is organized as a unified Cargo workspace:
 - `services/nilkeyd`: PIN-derived fscrypt v2 key lifecycle daemon (file-backed device secret; no TEE), applies policy at unlock.
 - `softbus`: Distributed device discovery daemon (mDNS + QUIC TLS 1.3).
 - `shell`: Display server and mobile UI compositor (`nilshell`).
+- `alap`: Native application framework (lifecycle, routing, reactive state, component graph, service contracts).
+- `runtime/nillang`: NilLang lexer/parser, compiler (`nilc`) and bytecode VM.
 - `runtime/nilrt`: Process isolation sandbox with Linux namespaces, seccomp BPF filters, and permission broker.
 - `runtime/nilui`: Reactive declarative UI framework with spring physics.
 - `runtime/nilui-gpu`: High-performance Vulkan 2D graphics engine.
 - `pkg/nilpkg`: Atomic package manager with Ed25519 signatures and SHA-256 integrity verification.
+
+---
+
+## 4. Native Platform Boundaries
+
+The native platform is a **directed graph**, not a bag of crates: each layer may
+depend only on the layers below it, and the boundary is enforced by tests, not
+by habit. The rule for each technology:
+
+| Technology | Crate | Owns | May depend on | Must not depend on |
+| --- | --- | --- | --- | --- |
+| **NilLang** | `runtime/nillang` | Language syntax, lexer/parser, bytecode (`.nib`), `nilc`, `NilVM`, app event handlers | `alap` (component types only), `nilui` (element conversion) | `nilshell`, `nilrt` supervision, hardware |
+| **Alap** | `alap` | Framework: lifecycle, routing, reactive state + persistence, component graph, typed service contracts | `serde`, `serde_json` only (leaf crate) | `nilui`, `nilui-gpu`, `nilshell`, `nilrt`, `nilpkg`, `nillang` |
+| **NilUI** | `runtime/nilui` | Widget/state/render model: layout, animation, hit-testing, rendering onto a backend trait | `alap`, `protocol`-free primitives | `nilshell` internals, `nilrt` |
+| **nilui-gpu** | `runtime/nilui-gpu` | Presentation: DRM/KMS ioctls, dumb buffers, page flips, hand-rolled Wayland server | kernel UAPI, `libc`, graphics crates | `alap`, `nillang`, `nilshell`, `nilrt` |
+| **nilrt** | `runtime/nilrt` | Execution and isolation: install→launch, namespaces, seccomp, permission mediation, app lifecycle helpers | `nilpkg` (install path), `nilsd` IPC, kernel APIs | `alap`, `nilui`, `nillang`, `nilshell` |
+| **nilpkg** | `pkg/nilpkg` | Distribution: signed `.nilax` manifests, verification, atomic install/uninstall, keys | crypto/filesystem crates | `alap`, `nilui`, `nilrt`, `nilshell` |
+| **nilshell** | `shell` | Host UI shell: surfaces, input routing, app launch requests, system status | presentation/runtime/service crates | — (nothing depends on it) |
+
+Consequences that are easy to get wrong:
+
+- **`nilshell` depends on presentation and services; `nilui` must not depend on
+  `nilshell` internals.** A widget model that imports the shell's screen types
+  cannot be tested headless and cannot be reused by another host.
+- **`alap` never calls `nilrt`.** Lifecycle transitions are reported through the
+  `HostRuntime` trait (`alap::lifecycle`); the host (shell, simulator or a test)
+  implements foreground/background/exit. This keeps the framework usable in a
+  unit test and prevents an app-facing API from acquiring sandbox privileges.
+- **`nilui-gpu` has no framework types.** It presents buffers; it does not know
+  what a `Button` is. Layout and hit-testing belong to `nilui`.
+- **`nilpkg` and `nilrt` deal in bytes, manifests and processes.** They do not
+  import component or lifecycle types; `.nilax` install is complete before an
+  app is launched.
+
+Allowed direction (arrows read "depends on"):
+
+```text
+nilshell / nilsim (host: surfaces, input, app launch decisions)
+      │
+      ├──▶ runtime/nilui ──▶ alap
+      ├──▶ runtime/nilui-gpu ──▶ DRM/KMS, Wayland wire protocol
+      ├──▶ runtime/nillang ──▶ alap, nilui
+      ├──▶ runtime/nilrt ──▶ pkg/nilpkg (install path)
+      └──▶ pkg/nilpkg ──▶ signed manifests, filesystem
+
+alap  ──▶ serde / serde_json          (leaf; no platform crates)
+nilrt ──▶ kernel / nilsd              (no framework or presentation crates)
+```
+
+Verification: `cargo test -p alap --test boundaries` reads `alap/Cargo.toml`
+and `runtime/nilui/Cargo.toml` and fails if the framework gains a dependency on
+presentation, shell, execution or distribution crates, if `alap` gains a
+`path =` dependency, or if `nilui` depends on `shell`/`nilshell`/`nilui-gpu`.
+The lifecycle and persistence contracts themselves are in ADR-0033.

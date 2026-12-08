@@ -1,0 +1,126 @@
+# targets/oneplus-fajita/kernel/config.fragment
+#
+# OnuronOS SDM845 / OnePlus 6T (fajita) kernel config fragment.
+#
+# Merged on top of arch/arm64/configs/defconfig (the pinned tree is
+# sdm845-mainline/sdm845-6.11, see kernel/source.lock) with
+# scripts/kconfig/merge_config.sh by build/fajita/build-fajita.py.
+#
+# Every symbol below appears in the upstream sdm845-mainline 6.11 config that
+# the postmarketOS package ships. That config is the evidence for the names:
+#   https://gitlab.com/postmarketOS/pmaports/-/raw/817ed870e92a64963d926354fb74c75090811fcc/device/community/linux-postmarketos-qcom-sdm845/config-postmarketos-qcom-sdm845.aarch64
+#
+# Boot-critical drivers are =y (no module loading is needed before /init).
+# WiFi/modem/QRTR stay =m because they are not required to reach init and the
+# firmware they need is in firmware/manifest.toml.
+
+# --- SoC / clock / interconnect / IOMMU -------------------------------------
+CONFIG_ARCH_QCOM=y
+CONFIG_PINCTRL_SDM845=y
+CONFIG_COMMON_CLK_QCOM=y
+CONFIG_SDM_GCC_845=y
+CONFIG_SDM_DISPCC_845=y
+CONFIG_SDM_GPUCC_845=y
+CONFIG_SDM_VIDEOCC_845=y
+CONFIG_QCOM_GDSC=y
+CONFIG_QCOM_RPMH=y
+CONFIG_QCOM_RPMHPD=y
+CONFIG_QCOM_SMD_RPM=y
+CONFIG_QCOM_SMEM=y
+CONFIG_QCOM_SMP2P=y
+CONFIG_QCOM_SMSM=y
+CONFIG_QCOM_SCM=y
+CONFIG_QCOM_COMMAND_DB=y
+CONFIG_QCOM_LLCC=y
+CONFIG_QCOM_APCS_IPC=y
+CONFIG_QCOM_HFPLL=y
+CONFIG_QCOM_AOSS_QMP=y
+CONFIG_QCOM_GENI_SE=y
+CONFIG_INTERCONNECT_QCOM=y
+CONFIG_INTERCONNECT_QCOM_RPMH=y
+CONFIG_ARM_SMMU=y
+CONFIG_ARM_SMMU_QCOM=y
+
+# --- Display: msm DPU + DSI 10nm PHY + the fajita panel ----------------------
+# The panel compatible string in the pinned DTS is
+# "samsung,s6e3fc2x01-ams641rw" / "samsung,s6e3fc2x01".
+CONFIG_DRM=y
+CONFIG_DRM_MSM=y
+CONFIG_DRM_MSM_DPU=y
+CONFIG_DRM_MSM_DSI=y
+CONFIG_DRM_MSM_DSI_10NM_PHY=y
+CONFIG_DRM_PANEL=y
+CONFIG_DRM_PANEL_SAMSUNG_S6E3FC2X01=y
+CONFIG_BACKLIGHT_CLASS_DEVICE=y
+CONFIG_BACKLIGHT_QCOM_WLED=y
+
+# --- Storage: UFS (fajita uses UFS, not eMMC) --------------------------------
+CONFIG_SCSI_UFSHCD=y
+CONFIG_SCSI_UFSHCD_PLATFORM=y
+CONFIG_SCSI_UFS_QCOM=y
+CONFIG_PHY_QCOM_QMP=y
+CONFIG_PHY_QCOM_QMP_UFS=y
+
+# --- USB: dwc3 + QMP/USB PHYs + Type-C role switch ---------------------------
+CONFIG_USB_DWC3=y
+CONFIG_USB_DWC3_QCOM=y
+CONFIG_USB_DWC3_DUAL_ROLE=y
+CONFIG_TYPEC=y
+CONFIG_TYPEC_QCOM_PMIC=m
+CONFIG_USB_ROLE_SWITCH=y
+CONFIG_PHY_QCOM_QMP_USB=y
+CONFIG_PHY_QCOM_QUSB2=y
+CONFIG_PHY_QCOM_USB_HS=y
+CONFIG_PHY_QCOM_USB_SS=y
+
+# --- Touch: Synaptics RMI4 (DTS node rmi4_f12), not Goodix -------------------
+CONFIG_RMI4_CORE=y
+CONFIG_RMI4_I2C=y
+CONFIG_RMI4_F12=y
+CONFIG_I2C_QCOM_GENI=y
+
+# --- WiFi / Bluetooth / modem firmware loading -------------------------------
+CONFIG_ATH10K=m
+CONFIG_ATH10K_SNOC=m
+CONFIG_QCOM_WCNSS_CTRL=y
+CONFIG_QCOM_WCNSS_PIL=m
+CONFIG_QCOM_MDT_LOADER=y
+CONFIG_QCOM_PMIC_GLINK=m
+CONFIG_QRTR=m
+CONFIG_QRTR_SMD=m
+CONFIG_RPMSG_QCOM_GLINK=y
+CONFIG_RPMSG_QCOM_SMD=y
+
+# --- PMIC / regulators / ADC -------------------------------------------------
+CONFIG_MFD_SPMI_PMIC=y
+CONFIG_SPMI_MSM_PMIC_ARB=y
+CONFIG_REGULATOR_QCOM_RPMH=y
+CONFIG_REGULATOR_QCOM_SMD_RPM=y
+CONFIG_REGULATOR_QCOM_SPMI=y
+CONFIG_REGULATOR_QCOM_LABIBB=y
+CONFIG_QCOM_SPMI_ADC5=y
+CONFIG_QCOM_SPMI_TEMP_ALARM=y
+
+# --- Thermal -----------------------------------------------------------------
+CONFIG_THERMAL=y
+CONFIG_CPU_THERMAL=y
+CONFIG_QCOM_TSENS=y
+CONFIG_THERMAL_GOV_STEP_WISE=y
+
+# --- RTC ---------------------------------------------------------------------
+CONFIG_RTC_CLASS=y
+CONFIG_RTC_DRV_PM8XXX=y
+
+# --- Serial console: ttyMSM0 -------------------------------------------------
+CONFIG_SERIAL_MSM=y
+CONFIG_SERIAL_MSM_CONSOLE=y
+CONFIG_SERIAL_QCOM_GENI=y
+CONFIG_SERIAL_QCOM_GENI_CONSOLE=y
+
+# --- Initramfs / filesystems -------------------------------------------------
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_MODULES=y
+CONFIG_EXT4_FS=y
+CONFIG_F2FS_FS=y

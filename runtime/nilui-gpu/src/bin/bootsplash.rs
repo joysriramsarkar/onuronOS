@@ -41,7 +41,8 @@ mod imp {
             let filled_width = (bar_width * progress) / 100;
             buf.fill_rounded_rect(160, 840, bar_width, 16, 8, 0xFF1E293B);
             if filled_width > 0 {
-                buf.fill_rounded_rect(160, 840, filled_width, 16, 8, 0xFF10B981); // Emerald
+                buf.fill_rounded_rect(160, 840, filled_width, 16, 8, 0xFF10B981);
+                // Emerald
             }
 
             buf.draw_text(&format!("{}%", progress), 345, 875, 2, 0xFF94A3B8);

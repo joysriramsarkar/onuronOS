@@ -36,7 +36,6 @@ pub struct PerfFrameRequest {
     pub frame_time_ms: f64,
 }
 
-
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct CpuLoad {
     pub load_1m: f32,
@@ -229,9 +228,10 @@ fn handle_frame(profiler: &Mutex<PerfProfiler>, frame: &Frame) -> Frame {
         PERF_RECORD_FRAME => match frame.parse_json::<PerfFrameRequest>() {
             Ok(req) => {
                 if req.frame_time_ms.is_finite() && req.frame_time_ms >= 0.0 {
-                    profiler.lock().unwrap().record_frame(Duration::from_secs_f64(
-                        req.frame_time_ms / 1000.0,
-                    ));
+                    profiler
+                        .lock()
+                        .unwrap()
+                        .record_frame(Duration::from_secs_f64(req.frame_time_ms / 1000.0));
                 }
                 nilsd::ipc::json_frame(
                     PERF_FRAME_RESULT,

@@ -142,7 +142,11 @@ fn percent_decode(input: &str) -> Result<String, IntentError> {
                 out.push(val);
                 i += 3;
             }
-            b'%' => return Err(IntentError::MalformedTarget("truncated percent-encoding".into())),
+            b'%' => {
+                return Err(IntentError::MalformedTarget(
+                    "truncated percent-encoding".into(),
+                ))
+            }
             b => {
                 out.push(b);
                 i += 1;
@@ -212,8 +216,14 @@ fn validate_upi_amount(raw: &str) -> Result<String, IntentError> {
     if parts.len() > 2 || parts[0].is_empty() || !parts[0].bytes().all(|b| b.is_ascii_digit()) {
         return Err(IntentError::MalformedUpi("invalid amount format".into()));
     }
-    if parts.len() == 2 && (parts[1].is_empty() || parts[1].len() > 2 || !parts[1].bytes().all(|b| b.is_ascii_digit())) {
-        return Err(IntentError::MalformedUpi("amount must have at most 2 decimals".into()));
+    if parts.len() == 2
+        && (parts[1].is_empty()
+            || parts[1].len() > 2
+            || !parts[1].bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(IntentError::MalformedUpi(
+            "amount must have at most 2 decimals".into(),
+        ));
     }
     let parsed: f64 = trimmed
         .parse()
@@ -302,7 +312,9 @@ pub fn parse_intent_uri(raw: &str) -> Result<ParsedIntent, IntentError> {
         let orig_rest = &uri[9..];
         let (path, query) = orig_rest.split_once('?').unwrap_or((orig_rest, ""));
         if path.trim().is_empty() {
-            return Err(IntentError::MalformedTarget("empty onuron:// service path".into()));
+            return Err(IntentError::MalformedTarget(
+                "empty onuron:// service path".into(),
+            ));
         }
         let params = parse_query_map(query)?;
         return Ok(ParsedIntent {
@@ -392,7 +404,9 @@ pub fn parse_intent_uri(raw: &str) -> Result<ParsedIntent, IntentError> {
             .parse()
             .map_err(|_| IntentError::MalformedTarget("invalid longitude".into()))?;
         if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
-            return Err(IntentError::MalformedTarget("coordinates out of range".into()));
+            return Err(IntentError::MalformedTarget(
+                "coordinates out of range".into(),
+            ));
         }
         return Ok(ParsedIntent {
             scheme: IntentScheme::Geo,

@@ -1,3 +1,15 @@
-;; policy/20-app-mcs.cil — Per-App MCS Category Isolation
+;; policy/20-app-mcs.cil — Native application domain and data type.
+;;
+;; MLS/MCS is disabled in this policy (00-base.cil). Per-app category
+;; isolation is therefore NOT implemented: these two types are placeholders
+;; for the future app model, not a working MCS scheme. nilos_app_t has no
+;; allow rules at all and no exec transition, so it is currently unreachable.
+
 (type nilos_app_t)
 (type nilos_app_data_t)
+
+(roletype system_r nilos_app_t)
+(roletype object_r nilos_app_data_t)
+
+(typeattribute app_domain)
+(typeattributeset app_domain (nilos_app_t))

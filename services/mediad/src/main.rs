@@ -274,9 +274,7 @@ impl MediaService {
     /// Answer one framed IPC request. Pure enough to unit-test without a socket.
     pub fn handle_frame(&self, frame: &Frame) -> Frame {
         match frame.message_type {
-            MSG_PING => {
-                Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec())
-            }
+            MSG_PING => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
             MEDIA_QUERY => match frame.parse_json::<MediaQueryRequest>() {
                 Ok(req) => {
                     let items = self.query(req.search.as_deref(), req.media_type);
@@ -311,11 +309,9 @@ impl MediaService {
                     },
                 )
             }
-            MEDIA_STATS | MSG_STATUS_REQUEST => nilsd::ipc::json_frame(
-                MEDIA_STATS_RESULT,
-                frame.request_id,
-                &self.get_stats(),
-            ),
+            MEDIA_STATS | MSG_STATUS_REQUEST => {
+                nilsd::ipc::json_frame(MEDIA_STATS_RESULT, frame.request_id, &self.get_stats())
+            }
             other => nilsd::ipc::error_frame(
                 frame.request_id,
                 format!("unknown mediad message type {other:#06x}"),
@@ -345,7 +341,9 @@ fn main() {
     {
         let svc = Arc::clone(&service);
         std::thread::spawn(move || {
-            nilsd::ipc::serve("mediad", MEDIA_SOCK_PATH, move |frame| svc.handle_frame(frame))
+            nilsd::ipc::serve("mediad", MEDIA_SOCK_PATH, move |frame| {
+                svc.handle_frame(frame)
+            })
         });
     }
 

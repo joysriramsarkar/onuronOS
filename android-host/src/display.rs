@@ -4,12 +4,16 @@
 use crate::bridge::GuestToHostCommand;
 use crate::jni_bridge;
 use nilhal::traits::{DisplayHal, HalError};
+use nilhal::value::HalValue;
 
 pub struct AndroidHostDisplay {
     width: u32,
     height: u32,
     refresh_rate: u32,
     brightness: u8,
+    /// True when `jni_bridge::get_surface_dimensions()` returned a real size
+    /// rather than the 1080x2340 fallback constants.
+    dimensions_from_surface: bool,
     frame_count: u64,
     last_frame: Option<Vec<u32>>,
 }
@@ -17,12 +21,14 @@ pub struct AndroidHostDisplay {
 impl AndroidHostDisplay {
     pub fn new() -> Self {
         let (dyn_w, dyn_h) = jni_bridge::get_surface_dimensions();
+        let dimensions_from_surface = dyn_w > 0 && dyn_h > 0;
         Self {
-            // Galaxy S25 6.2" Dynamic AMOLED 2X resolution & refresh rate
-            width: if dyn_w > 0 { dyn_w } else { 1080 },
-            height: if dyn_h > 0 { dyn_h } else { 2340 },
+            // Galaxy S25 6.2" Dynamic AMOLED 2X fallback resolution.
+            width: if dimensions_from_surface { dyn_w } else { 1080 },
+            height: if dimensions_from_surface { dyn_h } else { 2340 },
             refresh_rate: 120,
             brightness: 90,
+            dimensions_from_surface,
             frame_count: 0,
             last_frame: None,
         }
@@ -91,6 +97,25 @@ impl DisplayHal for AndroidHostDisplay {
 
     fn get_brightness(&self) -> u8 {
         self.brightness
+    }
+
+    fn dimensions_status(&self) -> HalValue<(u32, u32)> {
+        if self.dimensions_from_surface {
+            HalValue::Available((self.width, self.height))
+        } else {
+            // Fallback S25 constants; the Surface has not reported a size.
+            HalValue::Simulated((self.width, self.height))
+        }
+    }
+
+    fn refresh_rate_status(&self) -> HalValue<u32> {
+        // Hardcoded 120 Hz; the host bridge does not report a mode.
+        HalValue::Simulated(self.refresh_rate)
+    }
+
+    fn brightness_status(&self) -> HalValue<u8> {
+        // Tracks the value sent to the host, not a panel read-back.
+        HalValue::Simulated(self.brightness)
     }
 }
 

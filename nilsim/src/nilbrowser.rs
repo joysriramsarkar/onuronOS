@@ -11,8 +11,6 @@ pub mod chromium {
         wait_with_pump, CoreWebView2EnvironmentOptions,
         CreateCoreWebView2ControllerCompletedHandler,
         CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
-        NavigationCompletedEventHandler, NavigationStartingEventHandler,
-        SourceChangedEventHandler, WebResourceRequestedEventHandler,
         Microsoft::Web::WebView2::Win32::{
             CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
             ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
@@ -30,9 +28,11 @@ pub mod chromium {
             COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
             COREWEBVIEW2_WEB_ERROR_STATUS_REDIRECT_FAILED,
             COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE,
-            COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT,
-            COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT, COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
         },
+        NavigationCompletedEventHandler, NavigationStartingEventHandler, SourceChangedEventHandler,
+        WebResourceRequestedEventHandler,
     };
     use windows::{
         core::{Interface, PCWSTR, PWSTR},
@@ -226,7 +226,8 @@ pub mod chromium {
                 } else {
                     MOBILE_USER_AGENT
                 };
-                let ua_wide: Vec<u16> = target_ua.encode_utf16().chain(std::iter::once(0)).collect();
+                let ua_wide: Vec<u16> =
+                    target_ua.encode_utf16().chain(std::iter::once(0)).collect();
                 let _ = unsafe { settings2.SetUserAgent(PCWSTR(ua_wide.as_ptr())) };
             }
         }
@@ -249,8 +250,7 @@ pub mod chromium {
                                     let vw: Vec<u16> =
                                         v.encode_utf16().chain(std::iter::once(0)).collect();
                                     let _ = unsafe {
-                                        headers
-                                            .SetHeader(PCWSTR(kw.as_ptr()), PCWSTR(vw.as_ptr()))
+                                        headers.SetHeader(PCWSTR(kw.as_ptr()), PCWSTR(vw.as_ptr()))
                                     };
                                 };
                                 set_hdr("User-Agent", MOBILE_USER_AGENT);
@@ -706,7 +706,10 @@ pub mod chromium {
     }
 
     pub fn navigate_to(browser: &NilBrowser, url: &str) -> Result<(), String> {
-        let mut s = browser.stub.lock().map_err(|_| "stub poisoned".to_string())?;
+        let mut s = browser
+            .stub
+            .lock()
+            .map_err(|_| "stub poisoned".to_string())?;
         s.history.truncate(s.index + 1);
         s.history.push(url.to_string());
         s.index = s.history.len().saturating_sub(1);
@@ -764,11 +767,7 @@ pub mod chromium {
     }
 
     pub fn can_go_back(browser: &NilBrowser) -> bool {
-        browser
-            .stub
-            .lock()
-            .map(|s| s.nav.can_back)
-            .unwrap_or(false)
+        browser.stub.lock().map(|s| s.nav.can_back).unwrap_or(false)
     }
 
     pub fn can_go_forward(browser: &NilBrowser) -> bool {
@@ -862,4 +861,3 @@ pub mod chromium {
         }
     }
 }
-

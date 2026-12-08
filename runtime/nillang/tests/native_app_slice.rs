@@ -306,6 +306,27 @@ fn test_end_to_end_native_app_pipeline() {
     );
 }
 
+const CONTROL_FLOW_FIXTURE: &str = include_str!("fixtures/control_flow.nil");
+
+#[test]
+fn control_flow_fixture_runs_through_the_real_pipeline() {
+    let bytes = nillang::compile_source(CONTROL_FLOW_FIXTURE, "org.onuron.controlflow")
+        .expect("the fixture must parse and compile");
+    let mut vm = nillang::load_package(&bytes).expect("load the compiled fixture");
+
+    assert!(
+        vm.dispatch_event("sum_odd_below", "tap"),
+        "handler failed: {:?}",
+        vm.last_error
+    );
+    // 1 + 3 + 5 + 7 + 9: continue skipped evens, break stopped at 10.
+    assert_eq!(vm.get_state("total"), Some("25"));
+    assert_eq!(vm.get_state("out"), Some("done"));
+    // Block locals never became app state.
+    assert_eq!(vm.get_state("n"), None);
+    assert_eq!(vm.get_state("sum"), None);
+}
+
 const HELLO_COUNTER_NIL: &str = r#"
 import { Text, Column, Button } from "nil/ui"
 
@@ -424,9 +445,7 @@ fn test_hello_counter_persistent_lifecycle_and_capability_enforcement() {
         "Granted network capability must authorize net.fetch"
     );
     assert!(
-        reopened_vm
-            .authorize_host_op("std.audio.play")
-            .is_err(),
+        reopened_vm.authorize_host_op("std.audio.play").is_err(),
         "Ungranted audio capability must reject std.audio.play"
     );
     assert!(

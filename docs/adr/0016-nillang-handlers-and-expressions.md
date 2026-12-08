@@ -103,3 +103,11 @@ the statement set was extended:
 
 Still absent: `break`/`continue`, local `let`, closures, `Result`/`Option`, and
 user types. Those remain listed in `runtime/nillang/README.md`.
+
+## Addendum: loop control and block locals
+
+ADR-0032 adds `break`, `continue` and block-scoped `let name = <expr>`, with
+lexical loop scoping (a function body starts outside any loop), a per-call
+scope stack, and 1-based line/column in parse and dispatch diagnostics. The
+statement set described above is otherwise unchanged; closure, `Result`/
+`Option` and user types are still absent.

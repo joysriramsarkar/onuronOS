@@ -1,4 +1,5 @@
 // runtime/nilhal/src/traits.rs — Unified Rust Hardware Abstraction Traits
+use crate::value::HalValue;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -40,11 +41,40 @@ impl std::error::Error for HalError {}
 
 // ─── Display HAL ─────────────────────────────────────────────────────────────
 pub trait DisplayHal: Send + Sync {
+    /// Panel size in pixels.
+    ///
+    /// A backend that has not probed a panel returns `(0, 0)`, which means
+    /// "unknown" and is never a panel measurement. [`Self::dimensions_status`]
+    /// is authoritative.
     fn get_dimensions(&self) -> (u32, u32);
-    fn get_refresh_rate(&self) -> u32; // e.g. 60, 120 (S25 AMOLED)
+    /// Panel refresh rate in Hz, or `0` when it is not discoverable. `0` is
+    /// "unknown", never a 60 Hz claim.
+    fn get_refresh_rate(&self) -> u32;
     fn present_frame(&mut self, buffer: &[u32]) -> Result<(), HalError>;
     fn set_brightness(&mut self, percent: u8) -> Result<(), HalError>;
+    /// Backlight percentage, or `0` when unavailable.
+    ///
+    /// `0` is also a legitimate reading (backlight off), so callers that
+    /// present this number must check [`Self::brightness_status`].
     fn get_brightness(&self) -> u8;
+
+    /// Provenance of [`Self::get_dimensions`].
+    ///
+    /// The default is `Unavailable`: an implementation that has not probed a
+    /// panel must not let its fallback constants read as a real panel.
+    fn dimensions_status(&self) -> HalValue<(u32, u32)> {
+        HalValue::Unavailable
+    }
+
+    /// Provenance of [`Self::get_refresh_rate`]. `Unavailable` by default.
+    fn refresh_rate_status(&self) -> HalValue<u32> {
+        HalValue::Unavailable
+    }
+
+    /// Provenance of [`Self::get_brightness`]. `Unavailable` by default.
+    fn brightness_status(&self) -> HalValue<u8> {
+        HalValue::Unavailable
+    }
 }
 
 // ─── Input HAL & Gestures ───────────────────────────────────────────────────
@@ -98,9 +128,45 @@ pub enum HalInputEvent {
     KeyUp { code: u32, name: String },
 }
 
+/// One input device the backend is actually reading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputDeviceInfo {
+    /// Device node path, e.g. `/dev/input/event3`.
+    pub path: String,
+    /// Kernel device name from `EVIOCGNAME`, or `"unknown"`.
+    pub name: String,
+    /// Capability-derived class: `"touchscreen"` or `"keys"`.
+    pub class: String,
+    /// Raw X axis range from `EVIOCGABS`, for touchscreens; `(0, 0)` otherwise.
+    /// Coordinates in `HalInputEvent` are raw evdev units, not pixels.
+    pub x_range: (i32, i32),
+    /// Raw Y axis range from `EVIOCGABS`, for touchscreens; `(0, 0)` otherwise.
+    pub y_range: (i32, i32),
+}
+
+/// Real input sources currently being read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputSource {
+    pub devices: Vec<InputDeviceInfo>,
+}
+
 pub trait InputHal: Send + Sync {
+    /// Pending input events. An empty vector means "nothing pending", never
+    /// "a device was polled"; use [`Self::input_status`] to ask whether any
+    /// device is actually being read.
     fn poll_events(&mut self) -> Vec<HalInputEvent>;
+    /// Synthetic event injection for hosts and tests. These are not device
+    /// readings and must not be described as such.
     fn send_event(&mut self, event: HalInputEvent) -> Result<(), HalError>;
+
+    /// Provenance of the input source.
+    ///
+    /// `Available(source)` means real device nodes were opened; `Simulated`
+    /// means an in-memory queue; `Unavailable` (the default) means this
+    /// implementation does not read a device at all.
+    fn input_status(&self) -> HalValue<InputSource> {
+        HalValue::Unavailable
+    }
 }
 
 // ─── Network HAL ─────────────────────────────────────────────────────────────

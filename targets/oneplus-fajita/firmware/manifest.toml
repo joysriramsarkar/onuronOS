@@ -1,0 +1,145 @@
+# targets/oneplus-fajita/firmware/manifest.toml
+#
+# Firmware the OnePlus 6T (fajita / SDM845) expects at the paths below.
+#
+# Source (fetched 2026-12-08):
+#   https://gitlab.com/postmarketOS/pmaports/-/raw/817ed870e92a64963d926354fb74c75090811fcc/device/community/firmware-oneplus-sdm845/firmware.files
+#   https://gitlab.com/postmarketOS/pmaports/-/raw/817ed870e92a64963d926354fb74c75090811fcc/device/community/firmware-oneplus-sdm845/APKBUILD
+#   https://gitlab.com/api/v4/projects/sdm845-mainline%2Ffirmware-oneplus-sdm845/repository/commits/176ca713448c5237a983fb1f158cf3a5c251d775
+#
+# The package itself is proprietary and is NOT checked into this repository and
+# NOT downloaded by the build. `verified = false` means no checksum has been
+# recorded locally yet; build/fajita/build-fajita.py hashes every file it is
+# given and records the digest in build_manifest.json, but it does not turn an
+# unverified download into a trusted one. Supply the files extracted from your
+# own device's stock firmware / the firmware package and review the hashes.
+#
+# `required = true` means the pipeline refuses to emit boot.img when the file is
+# absent. That is a build-input requirement, not a claim that the file is needed
+# before /init: no firmware-loading path has been validated on hardware.
+
+[package]
+name = "firmware-oneplus-sdm845"
+version = "10-r0"
+repository = "https://gitlab.com/sdm845-mainline/firmware-oneplus-sdm845"
+commit = "176ca713448c5237a983fb1f158cf3a5c251d775"
+pmaports_package = "device/community/firmware-oneplus-sdm845"
+pmaports_commit = "817ed870e92a64963d926354fb74c75090811fcc"
+license = "proprietary"
+depends = ["linux-firmware-qcom", "linux-firmware-ath10k"]
+verified = false
+note = "This manifest lists only the files installed by firmware-oneplus-sdm845. Its dependency packages (linux-firmware-qcom, linux-firmware-ath10k) provide additional blobs; the complete set is the union and is not enumerated here."
+
+[[files]]
+path = "lib/firmware/postmarketos/tfa98xx.cnt"
+purpose = "TFA98xx speaker amplifier tuning (audio)"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/postmarketos/qca/crbtfw21.tlv"
+purpose = "QCA Bluetooth firmware patch"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qca/oneplus6/crnv21.bin"
+purpose = "QCA WCN3990 WiFi NVRAM / board data"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/oneplus6/slpi.mbn"
+purpose = "SLPI (sensor low-power island) firmware"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/oneplus6/slpir.jsn"
+purpose = "SLPI firmware metadata"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/oneplus6/slpius.jsn"
+purpose = "SLPI firmware metadata"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/oneplus6/venus.mbn"
+purpose = "Venus video encode/decode firmware"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/oneplus6/wlanmdsp.mbn"
+purpose = "WLAN MAC DSP firmware"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/oneplus6/a630_zap.mbn"
+purpose = "Adreno A630 zap shader (GPU / display bring-up)"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/oneplus6/adsp.mbn"
+purpose = "Audio DSP firmware"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/oneplus6/adspr.jsn"
+purpose = "Audio DSP firmware metadata"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/oneplus6/adspua.jsn"
+purpose = "Audio DSP firmware metadata"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/oneplus6/cdsp.mbn"
+purpose = "Compute DSP firmware"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/oneplus6/cdspr.jsn"
+purpose = "Compute DSP firmware metadata"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/oneplus6/ipa_fws.mbn"
+purpose = "IPA (network accelerator) firmware"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/oneplus6/mba.mbn"
+purpose = "Modem boot authenticator"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/oneplus6/modem.mbn"
+purpose = "Modem firmware"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/oneplus6/modemr.jsn"
+purpose = "Modem firmware metadata"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/oneplus6/modemuw.jsn"
+purpose = "Modem firmware metadata"
+required = true
+verified = false

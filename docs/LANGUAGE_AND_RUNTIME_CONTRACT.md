@@ -77,3 +77,46 @@ A `.nilax` archive is a POSIX `ustar` tar archive (or deflate zip archive) conta
 - **Explicit Brokered Grants:** Capabilities (`network`, `storage`, `audio`, `camera`, `location`, `notifications`, `bluetooth`, `sensors`) are populated strictly from the verified package manifest and `nilrt::permbroker`.
 - **Host Call Gate:** Every privileged host operation (`net.*`, `db.*`, `storage.*`, `std.audio.*`, `camera.*`, `location.*`) — whether invoked directly or through an alias — must pass `NilVM::invoke_host_call` / `AppPolicy` verification.
 - **Runtime Revocation:** If a capability is revoked while the application is running, subsequent calls requiring that capability must fail immediately with `CapabilityDenied`.
+
+---
+
+## 6. NilLang Statement and Scope Contract
+
+This section records the language subset implemented by `runtime/nillang`; it is
+not a claim about unimplemented syntax. ADR-0016 and ADR-0032 own the decisions.
+
+**Statements** inside a handler or function body:
+
+```text
+assignment | local | native | if | while | break | continue | return
+```
+
+- `state = <expr>` — assigns the nearest visible local, otherwise app state.
+- `let name = <expr>` — declares a block-scoped local.
+- `native <name>` — runs a declared `@Native` operation (ADR-0014).
+- `if <expr> { … } else { … }`.
+- `while <expr> { … }` — bounded by the per-dispatch statement budget.
+- `break` / `continue` — only lexically inside a `while` in the same function.
+- `return <expr>` — leaves the enclosing function.
+
+**Scoping.** Each `{ … }` block is a scope; a call owns its own frame. Name
+resolution is innermost local in the current call frame, then app state. A
+block's locals are popped on every exit path, so after the block the name
+resolves to app state again. A callee cannot read or assign a caller's locals,
+and recursion gets independent locals per call. Locals never enter persisted
+state. `let`, `break` and `continue` are reserved at statement position.
+
+**Bounds.** `MAX_HANDLER_STEPS = 16384` covers the handler and every call it
+makes; `while true { … }` (including `while true { continue }`) ends with
+`StatementBudgetExceeded` rather than hanging. Call depth is capped at
+`MAX_CALL_DEPTH = 32`.
+
+**Diagnostics.** Parse failures carry 1-based line/column and the offending
+token. Dispatch failures (`NilVM::last_error`) append the failing statement's
+position. `nilc` prints both to stderr and exits non-zero; the simulator shows
+the reason instead of a success line.
+
+Still absent by design: `for`, `match`, labeled loops, `break <value>`,
+closures, `Result`/`Option` and error propagation, user types, async, and new
+native operations.
+

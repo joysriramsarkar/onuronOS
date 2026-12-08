@@ -1,140 +1,186 @@
 #!/usr/bin/env python3
-# build/build.py — Cross-Platform Builder for OnuronOS / Onuron OS
+"""build/build.py — canonical OnuronOS image assembler (initramfs targets).
+
+Target resolution, the shipped-binary spec and the build manifest live here;
+``build/build.sh`` is a thin bash entry point so there is exactly one
+implementation. The binary lists themselves are imported from
+``build/mkinitramfs.py`` (``SHIPPED_BINS``/``OPTIONAL_BINS``), which is the
+packager CI invokes directly, so both paths package the same set. A target whose
+``image_format`` is not ``initramfs`` is refused instead of being assembled into
+a mislabelled artifact.
+
+The manifest this build writes records what happened: which binaries were
+actually installed (with paths and hashes), which optional binaries are missing,
+and ``not_run`` for QEMU boot, AVB signing and hardware validation.
+"""
+
+import argparse
 import os
-import sys
+import platform
 import shutil
 import subprocess
-import json
-import hashlib
+import sys
 from datetime import datetime, timezone
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import build_manifest
 import target_registry
 
-RAW_TARGET = sys.argv[1] if len(sys.argv) > 1 else "qemu-x86_64"
-try:
-    CANONICAL_TARGET = target_registry.resolve_target(RAW_TARGET)
-    TARGET_CFG = target_registry.load_target(CANONICAL_TARGET)
-except ValueError as e:
-    print(f"[ERROR] {e}", file=sys.stderr)
-    sys.exit(1)
+TOP = os.path.dirname(HERE)
 
-TARGET_INFO = TARGET_CFG.get("target", {})
-NORM_ARCH = TARGET_INFO.get("architecture", "x86_64")
-TARGET_TRIPLE = TARGET_INFO.get("target_triple", "x86_64-unknown-linux-musl")
-TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT = target_registry.get_target_output_dir(CANONICAL_TARGET)
-SYS = os.path.join(OUT, "rootfs")
 
-print("=========================================================")
-print(f"       Building OnuronOS for {CANONICAL_TARGET} ({NORM_ARCH})")
-print("=========================================================")
+def _fail(message):
+    print(f"[FAIL] {message}", file=sys.stderr)
+    return 1
 
-# 1. Clean output directory
-if os.path.exists(OUT):
-    shutil.rmtree(OUT, ignore_errors=True)
 
-dirs = [
-    "bin", "usr/bin", "usr/lib", "etc/nilos/apps", "data/app", "data/user",
-    "proc", "sys", "dev", "run/nilos", "mnt", "vendor/lib/nilhal"
-]
-for d in dirs:
-    os.makedirs(os.path.join(SYS, d), exist_ok=True)
+def _build_userspace(triple):
+    """Build the workspace and return (release_dir, source_label)."""
+    cargo = shutil.which("cargo")
+    if not cargo:
+        raise RuntimeError(
+            "'cargo' not found in PATH. Rust is required to build OnuronOS "
+            "(install from https://rustup.rs)."
+        )
 
-# 2. Strict Cargo Userspace Compilation
-print("==> [1/4] Compiling Userspace (Rust Crates)...")
-cargo = shutil.which("cargo")
-if not cargo:
-    print("[ERROR] 'cargo' compiler not detected in PATH.")
-    print("        Rust is required to build OnuronOS. Install from https://rustup.rs")
-    sys.exit(1)
+    target_dir = os.path.join(TOP, "target", triple, "release")
+    print(f"==> Compiling workspace for {triple} ...")
+    result = subprocess.run(
+        [cargo, "build", "--release", "--workspace", "--target", triple], cwd=TOP
+    )
+    if result.returncode == 0:
+        return target_dir, "musl"
 
-try:
-    if NORM_ARCH == "aarch64":
-        print("==> Compiling for aarch64-unknown-linux-musl...")
-        subprocess.run([cargo, "build", "--release", "--workspace", "--target", "aarch64-unknown-linux-musl"],
-                       cwd=TOP, check=True)
-        print("[OK] Compiled for aarch64-unknown-linux-musl")
-    else:
-        # For x86_64 target
-        target_triple = "x86_64-unknown-linux-musl"
-        res = subprocess.run([cargo, "build", "--release", "--workspace", "--target", target_triple], cwd=TOP)
-        if res.returncode != 0:
-            print(f"[INFO] Compiling default release workspace for {CANONICAL_TARGET}...")
-            subprocess.run([cargo, "build", "--release", "--workspace"], cwd=TOP, check=True)
-    print("[OK] Rust crates compiled successfully.")
-except subprocess.CalledProcessError as e:
-    print(f"[ERROR] Cargo workspace compilation failed with exit code {e.returncode}")
-    sys.exit(e.returncode)
+    # The historical x86_64 path tolerated a missing musl std by using the host
+    # build. Only keep that when the host really is x86_64; the ELF check in
+    # build_manifest rejects a silent wrong-architecture fallback.
+    host = platform.machine().lower()
+    if triple == "x86_64-unknown-linux-musl" and host in ("x86_64", "amd64"):
+        print("[WARN] x86_64-musl target unavailable; using the host release output.")
+        subprocess.run([cargo, "build", "--release", "--workspace"], cwd=TOP, check=True)
+        return os.path.join(TOP, "target", "release"), "host-fallback"
 
-# 3. Copy System Configuration & Tokens
-print("==> [2/4] Installing System Configurations & Rules...")
-etc_src = os.path.join(TOP, "etc", "nilos")
-if os.path.exists(etc_src):
-    shutil.copytree(etc_src, os.path.join(SYS, "etc", "nilos"), dirs_exist_ok=True)
+    raise RuntimeError(f"cargo build failed for {triple} (exit {result.returncode})")
 
-# 4. Invoke Architecture-Aware Initramfs Packaging
-print(f"==> [3/4] Packaging Initramfs ({NORM_ARCH})...")
-mkinitramfs_script = os.path.join(TOP, "build", "mkinitramfs.py")
-try:
-    subprocess.run([sys.executable, mkinitramfs_script, "--arch", NORM_ARCH], cwd=TOP, check=True)
-except subprocess.CalledProcessError as e:
-    print(f"[ERROR] Initramfs packaging failed with exit code {e.returncode}")
-    sys.exit(e.returncode)
 
-# 5. Generate Build Manifest & Checksums
-print("==> [4/4] Writing Build Manifest and Metadata...")
-git_rev = "unknown"
-try:
-    git_rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=TOP, text=True).strip()
-except Exception:
-    pass
+def _git_revision():
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=TOP, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except Exception:
+        return "unknown"
 
-rustc_ver = "unknown"
-try:
-    rustc_ver = subprocess.check_output(["rustc", "--version"], text=True).strip()
-except Exception:
-    pass
 
-manifest = {
-    "build_target": CANONICAL_TARGET,
-    "raw_target_input": RAW_TARGET,
-    "architecture": NORM_ARCH,
-    "target_triple": TARGET_TRIPLE,
-    "git_revision": git_rev,
-    "build_time_utc": datetime.now(timezone.utc).isoformat(),
-    "toolchain": {
-        "rustc": rustc_ver,
-        "python": sys.version.split()[0],
-    },
-    "verification_status": {
-        "source_integrity": "passed",
-        "elf_architecture": f"validated_{NORM_ARCH}",
-        "qemu_boot": "planned_smoke",
-        "storage_persistence": "enforced_ext4",
-        "avb": "not_implemented",
-        "hardware_validation": "not_run",
-    },
-}
-manifest_path = os.path.join(OUT, "build_manifest.json")
-with open(manifest_path, "w", encoding="utf-8") as f:
-    json.dump(manifest, f, indent=2)
+def run(raw_target):
+    try:
+        canonical = target_registry.resolve_target(raw_target)
+        info = build_manifest.require_initramfs_target(canonical)
+        required, optional = build_manifest.load_binary_spec(canonical)
+    except (ValueError, FileNotFoundError) as exc:
+        return _fail(str(exc))
 
-# Compute SHA-256 checksums for generated image artifacts in OUT
-checksums_file = os.path.join(OUT, "checksums.sha256")
-checksum_lines = []
-for fname in sorted(os.listdir(OUT)):
-    fpath = os.path.join(OUT, fname)
-    if os.path.isfile(fpath) and fname not in ("checksums.sha256", "build_manifest.json"):
-        with open(fpath, "rb") as bf:
-            h = hashlib.sha256(bf.read()).hexdigest()
-            checksum_lines.append(f"{h}  {fname}\n")
-if checksum_lines:
-    with open(checksums_file, "w", encoding="utf-8") as f:
-        f.writelines(checksum_lines)
+    architecture = info.get("architecture", "")
+    triple = info.get("target_triple", "")
+    out_dir = target_registry.get_target_output_dir(canonical)
+    rootfs = os.path.join(out_dir, "rootfs")
 
-print("=========================================================")
-print(f"   OnuronOS build completed successfully: {OUT}         ")
-print(f"   Target: {CANONICAL_TARGET} ({NORM_ARCH}) | Git: {git_rev[:10]}   ")
-print("=========================================================")
+    print("=========================================================")
+    print(f"       Building OnuronOS for {canonical} ({architecture})")
+    print("=========================================================")
 
+    if os.path.exists(out_dir):
+        shutil.rmtree(out_dir)
+
+    try:
+        cargo_dir, source_label = _build_userspace(triple)
+    except (RuntimeError, subprocess.CalledProcessError) as exc:
+        return _fail(str(exc))
+
+    # Fail before downloading a kernel or packaging an incomplete image.
+    try:
+        build_manifest.verify_required(cargo_dir, required, architecture)
+    except build_manifest.MissingRequiredBinaries as exc:
+        return _fail(str(exc))
+
+    print("==> Packaging the canonical rootfs and initramfs ...")
+    mkinitramfs = os.path.join(HERE, "mkinitramfs.py")
+    result = subprocess.run([sys.executable, mkinitramfs, "--target", canonical], cwd=TOP)
+    if result.returncode != 0:
+        return _fail(f"mkinitramfs.py failed with exit {result.returncode}")
+
+    # mkinitramfs now fails on a missing SHIPPED_BINS entry itself; installing
+    # from the same imported spec keeps the optional set and the per-binary
+    # records (path, sha256, ELF machine) in build_manifest.json consistent.
+    print("==> Installing required and optional binaries into the packaged rootfs ...")
+    try:
+        records = build_manifest.install_binaries(
+            cargo_dir, os.path.join(rootfs, "usr", "bin"), required, optional, architecture
+        )
+    except build_manifest.MissingRequiredBinaries as exc:
+        return _fail(str(exc))
+
+    summary = build_manifest.summarize(records)
+    print(
+        f"[OK] required binaries installed: {summary['required_installed']}/{summary['required_total']}"
+    )
+    if summary["optional_installed"] or summary["optional_total"]:
+        print(
+            f"[OK] optional binaries installed: {summary['optional_installed']}/{summary['optional_total']}"
+            + (
+                f" (missing: {', '.join(summary['optional_missing'])})"
+                if summary["optional_missing"]
+                else ""
+            )
+        )
+
+    print("==> Repackaging the initramfs from the final rootfs ...")
+    try:
+        build_manifest.repack_initramfs(out_dir, rootfs, architecture, records, source_label)
+    except (RuntimeError, ValueError) as exc:
+        return _fail(str(exc))
+
+    payload = build_manifest.build_manifest_payload(
+        target=canonical,
+        raw_target=raw_target,
+        architecture=architecture,
+        target_triple=triple,
+        image_format=info.get("image_format", ""),
+        git_revision=_git_revision(),
+        cargo_output=os.path.relpath(cargo_dir, TOP).replace(os.sep, "/"),
+        binary_records=records,
+        out_dir=out_dir,
+        built_at=datetime.now(timezone.utc).isoformat(),
+    )
+    manifest_path = build_manifest.write_build_manifest(
+        os.path.join(out_dir, "build_manifest.json"), payload
+    )
+    build_manifest.write_checksums(out_dir)
+
+    print("=========================================================")
+    print(f"   OnuronOS image assembled: {out_dir}")
+    print(f"   Target: {canonical} ({architecture})")
+    print(f"   Binaries: {summary['required_installed']} required, "
+          f"{summary['optional_installed']} optional")
+    print("   Not run: QEMU boot, AVB signing, hardware validation (see manifest)")
+    print(f"   Manifest: {manifest_path}")
+    print("=========================================================")
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "target",
+        nargs="?",
+        default="qemu-x86_64",
+        help="canonical target or alias (default: qemu-x86_64)",
+    )
+    args = parser.parse_args(argv)
+    return run(args.target)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -29,6 +29,11 @@ jobs:
           sudo env "PATH=$PATH" python3 build/sandbox-attack-test.py
       - name: Build & harness unit tests
         run: python3 -m unittest discover -s build -p "test_*.py"
+      - name: OnePlus 6T boot pipeline spec/packer check (no kernel or device)
+        # Validates the fajita target spec, kernel pin, config fragment, firmware
+        # manifest and a v2 packer round-trip. It builds no image: there is no
+        # cross toolchain, kernel tree, rootfs or phone here.
+        run: bash build/fajita/build-fajita.sh --check
       - name: Build Linux musl binaries
         run: cargo build --release --workspace --target x86_64-unknown-linux-musl
       - name: Package initramfs (fetch Linux kernel)

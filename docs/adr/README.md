@@ -72,6 +72,15 @@ How will the decision be tested or falsified?
 | [ADR-0024](./0024-payload-format-v2-metadata.md) | Payload Format v2: Mode and Ownership in the Tree Digest | Accepted | 2026-12-08 |
 | [ADR-0025](./0025-payload-format-v3-metadata.md) | Payload Format v3: Directories, Xattrs, Capabilities and ACLs | Accepted | 2026-12-08 |
 | [ADR-0026](./0026-xdg-shell-minimal.md) | Minimal xdg-shell in the Hand-Rolled Wayland Server | Accepted | 2026-12-08 |
+| [ADR-0027](./0027-argon2id-pin-kdf.md) | Argon2id for PIN Verification and Key Wrapping | Accepted | 2026-12-08 |
+| [ADR-0028](./0028-hal-provenance.md) | HalValue Provenance: No Placeholder Is Reported as Available | Accepted | 2026-12-08 |
+| [ADR-0029](./0029-fajita-boot-image.md) | OnePlus 6T Boot Image: Header v2, Bundled DTB, A/B Slots | Accepted | 2026-12-08 |
+| [ADR-0030](./0030-wayland-input.md) | Wayland Seat Input: Pointer, Keyboard and Minimal xdg_popup | Accepted | 2026-12-08 |
+| [ADR-0031](./0031-selinux-minimal-policy.md) | Minimal Compiling SELinux Policy for the Native Domains | Accepted | 2026-12-08 |
+| [ADR-0032](./0032-nillang-control-flow-and-locals.md) | NilLang Break/Continue, Local Bindings and Positioned Diagnostics | Accepted | 2026-12-08 |
+| [ADR-0033](./0033-alap-lifecycle-contract.md) | Alap Lifecycle Contract, State Persistence and Layer Boundaries | Accepted | 2026-12-08 |
+| [ADR-0034](./0034-damage-and-regions.md) | wl_region and Damage-Limited Redraw in the CPU Compositor | Accepted | 2026-12-08 |
+| [ADR-0035](./0035-release-signature-gate.md) | Release Signature Gate and the Test-Only Trust Anchor | Accepted | 2026-12-09 |
 
 Do not use ADRs to silently override the canonical architecture. A decision that
 changes a fixed architectural choice requires explicit maintainer approval.

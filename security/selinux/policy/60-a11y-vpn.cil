@@ -1,3 +1,5 @@
-;; policy/60-a11y-vpn.cil — VPN & Accessibility Rules
-(type vpnd_t)
-(type nilsr_t)
+;; policy/60-a11y-vpn.cil — VPN and accessibility domains.
+;;
+;; Deliberately empty (ADR-0031). vpnd and nilsr exist as supervised binaries,
+;; but their network/credential access has not been audited yet. Do not add a
+;; domain here until an interface and an allow list are written down.

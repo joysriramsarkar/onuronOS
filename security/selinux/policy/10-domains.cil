@@ -1,7 +1,134 @@
-;; policy/10-domains.cil — System Core Domains
-(type nilinit_t)
+;; policy/10-domains.cil — Native domains, exec types and domain transitions.
+;;
+;; A domain exists only for a binary that nilinit actually supervises (see
+;; etc/nilos/services.toml). The transition is the standard SELinux exec
+;; transition, so once the image is labeled nilinit starts each daemon in its
+;; own domain instead of inheriting init_t.
+
+;; --- domains ----------------------------------------------------------------
+(type init_t)
 (type nild_t)
-(type nilshell_t)
-(type softbus_t)
-(type nilpkg_t)
+(type inputd_t)
+(type netd_t)
+(type powerd_t)
 (type nilkeyd_t)
+
+;; --- executable types -------------------------------------------------------
+(type init_exec_t)
+(type nild_exec_t)
+(type inputd_exec_t)
+(type netd_exec_t)
+(type powerd_exec_t)
+(type nilkeyd_exec_t)
+
+(roletype system_r init_t)
+(roletype system_r nild_t)
+(roletype system_r inputd_t)
+(roletype system_r netd_t)
+(roletype system_r powerd_t)
+(roletype system_r nilkeyd_t)
+
+(roletype object_r init_exec_t)
+(roletype object_r nild_exec_t)
+(roletype object_r inputd_exec_t)
+(roletype object_r netd_exec_t)
+(roletype object_r powerd_exec_t)
+(roletype object_r nilkeyd_exec_t)
+
+(typeattributeset domain (init_t nild_t inputd_t netd_t powerd_t nilkeyd_t))
+
+;; Daemons that bind a Unix socket (readiness + IPC). nild only writes a
+;; readiness marker, so it is deliberately absent.
+(typeattribute socket_server)
+(typeattributeset socket_server
+  (init_t inputd_t netd_t powerd_t nilkeyd_t))
+
+;; --- exec transitions -------------------------------------------------------
+(typetransition init_t init_exec_t process init_t)
+(typetransition init_t nild_exec_t process nild_t)
+(typetransition init_t inputd_exec_t process inputd_t)
+(typetransition init_t netd_exec_t process netd_t)
+(typetransition init_t powerd_exec_t process powerd_t)
+(typetransition init_t nilkeyd_exec_t process nilkeyd_t)
+
+(allow init_t init_t (process (transition)))
+(allow init_t nild_t (process (transition)))
+(allow init_t inputd_t (process (transition)))
+(allow init_t netd_t (process (transition)))
+(allow init_t powerd_t (process (transition)))
+(allow init_t nilkeyd_t (process (transition)))
+
+;; Source domain may read and execute the labelled binary...
+(allow init_t init_exec_t (file (read open getattr execute map)))
+(allow init_t nild_exec_t (file (read open getattr execute map)))
+(allow init_t inputd_exec_t (file (read open getattr execute map)))
+(allow init_t netd_exec_t (file (read open getattr execute map)))
+(allow init_t powerd_exec_t (file (read open getattr execute map)))
+(allow init_t nilkeyd_exec_t (file (read open getattr execute map)))
+
+;; ...and the resulting domain must declare the binary its entrypoint.
+(allow init_t init_exec_t (file (entrypoint)))
+(allow nild_t nild_exec_t (file (entrypoint read open getattr execute map)))
+(allow inputd_t inputd_exec_t (file (entrypoint read open getattr execute map)))
+(allow netd_t netd_exec_t (file (entrypoint read open getattr execute map)))
+(allow powerd_t powerd_exec_t (file (entrypoint read open getattr execute map)))
+(allow nilkeyd_t nilkeyd_exec_t (file (entrypoint read open getattr execute map)))
+
+;; --- per-domain process rules ----------------------------------------------
+;; Threads and children are created with clone/fork; readiness and restart
+;; handling use signals. No domain may ptrace another (permission not declared).
+(allow domain self (process (fork transition sigchld sigkill signal getsched setsched)))
+
+;; --- runtime state shared by every daemon ----------------------------------
+;; nilsd::notify_ready writes <ready>/<service>; first_listener_or_bind
+;; creates/removes the fallback socket. Both live under /run/nilos or
+;; /run/onuron (see runtime/nilsd/src/lib.rs and each daemon's main()).
+(allow domain nilos_run_t (dir (read write getattr search add_name remove_name create)))
+(allow domain nilos_run_t (file (read write open getattr setattr create unlink rename)))
+(allow socket_server nilos_run_t (sock_file (create read write open getattr setattr unlink rename)))
+(allow socket_server self (unix_stream_socket (create bind listen accept read write getattr setattr)))
+
+;; --- PID 1 (nilinit) --------------------------------------------------------
+;; mount_early_fs / mount_data_partition mount these filesystems; nilinit
+;; loads kernel modules (finit_module) and performs reboot/poweroff.
+(allow init_t self (capability (sys_admin sys_module sys_boot)))
+(allow init_t fs_t (filesystem (mount remount unmount getattr)))
+(allow init_t rootfs_t (filesystem (mount remount unmount getattr)))
+(allow init_t tmpfs_t (filesystem (mount remount unmount getattr)))
+(allow init_t proc_t (filesystem (mount remount unmount getattr)))
+(allow init_t sysfs_t (filesystem (mount remount unmount getattr)))
+(allow init_t devpts_t (filesystem (mount remount unmount getattr)))
+(allow init_t device_t (filesystem (mount remount unmount getattr)))
+
+;; /proc/cmdline (selinux opt-out, installer/soak flags) and /proc/mounts.
+(allow init_t proc_t (dir (read getattr search)))
+(allow init_t proc_t (file (read open getattr)))
+
+;; /etc/nilos/services.toml + ipc-policy.toml.
+(allow init_t nilos_etc_t (dir (read getattr search)))
+(allow init_t nilos_etc_t (file (read open getattr)))
+
+;; Executing /usr/bin/nilinstall on a live-installer boot, and reading the
+;; immutable initramfs tree.
+(allow init_t rootfs_t (dir (read getattr search)))
+(allow init_t rootfs_t (file (read open getattr execute map)))
+(allow init_t rootfs_t (lnk_file (read getattr)))
+
+;; /data skeleton, recovery boot counter, /data mount attempts.
+(allow init_t nilos_data_t (dir (read write getattr search add_name remove_name create rmdir ioctl)))
+(allow init_t nilos_data_t (file (read write open getattr setattr create unlink rename)))
+
+;; /run and /tmp are fresh tmpfs mounts at boot; nilinit creates
+;; /run/onuron, /run/onuron/ready and /run/nilos before any daemon starts.
+;; Those directories acquire nilos_run_t only once file contexts are applied.
+(allow init_t tmpfs_t (dir (read write getattr search add_name remove_name create rmdir)))
+(allow init_t tmpfs_t (file (read write open getattr setattr create unlink rename)))
+
+;; Logging: kmsg, console and ttyS0 are opened through libc.
+(allow init_t kmsg_t (chr_file (write open getattr)))
+(allow init_t console_t (chr_file (read write open getattr)))
+
+;; Loading the policy itself and switching to enforcing happen while PID 1 is
+;; still the kernel SID; the explicit rules keep the intent visible.
+(allow kernel_t self (security (load_policy setenforce)))
+(allow init_t self (security (load_policy setenforce)))

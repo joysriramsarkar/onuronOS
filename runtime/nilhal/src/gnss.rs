@@ -258,8 +258,7 @@ mod tests {
     fn handles_partial_satellite_hdop_and_truncated_fields_safely() {
         // Truncated GGA without altitude/HDOP/sats, followed by partial GSV satellite tuples
         let truncated_gga = with_checksum("GIGGA,123519,2836.8340,N,07712.5400,E,1");
-        let partial_sats_gga =
-            with_checksum("GPGGA,123520,2836.8340,N,07712.5400,E,1,,NaN,bad,M");
+        let partial_sats_gga = with_checksum("GPGGA,123520,2836.8340,N,07712.5400,E,1,,NaN,bad,M");
         let partial_gsv = with_checksum("GIGSV,1,1,04,01,55");
         let truncated_rmc = with_checksum("GNRMC,123520,A,2836.8340,S,07712.5400,W");
 

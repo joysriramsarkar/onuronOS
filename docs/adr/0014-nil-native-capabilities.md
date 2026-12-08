@@ -111,3 +111,91 @@ protocol (Matrix), written in NilLang, running in the simulator terminal.
   network policy from the manifest.
 - Matrix login, room membership, E2EE, threading and attachments.
 - Any operation other than `matrix.send` having a binding.
+
+## Addendum: the capability matrix is data
+
+The original decision described the operation → permission mapping in prose,
+and the VM held a second copy in a `match`. That mapping is now one table,
+`runtime/nillang/src/capabilities.rs`, and the VM delegates to it
+(`NilVM::required_capability_for_host_op` is a thin wrapper). There is no
+second prefix list.
+
+An operation is trimmed, then matched against **exact** rows first and
+**prefix** rows second. That ordering is load-bearing: `db.read` and
+`storage.read` are read-only even though `db.` and `storage.` are write
+prefixes.
+
+| Operation | Match | Permission | Allowed callers |
+|---|---|---|---|
+| `net.` | prefix | `network` | `Native` |
+| `http.` | prefix | `network` | `Native` |
+| `matrix.` | prefix | `network` | `Native` |
+| `fetch` | exact | `network` | `Native` |
+| `db.read` | exact | `storage.read` | `Native`, `PersistentState` |
+| `storage.read` | exact | `storage.read` | `Native`, `PersistentState` |
+| `db.` | prefix | `storage.write` | `Native`, `LegacyHostCall`, `PersistentState` |
+| `storage.` | prefix | `storage.write` | `Native`, `LegacyHostCall`, `PersistentState` |
+| `persist` | exact | `storage.write` | `Native`, `LegacyHostCall`, `PersistentState` |
+| `audio.` | prefix | `audio` | `Native` |
+| `std.audio.` | prefix | `audio` | `Native` |
+| `camera.` | prefix | `camera` | `Native` |
+| `location.` | prefix | `location` | `Native` |
+
+`Native` is a declared `@Native` operation run through
+`NilVM::invoke_native`; `LegacyHostCall` is the pre-`@Native`
+`invoke_host_call` path, which only has a real implementation for storage
+writes and answers `NoNativeBinding` for everything else; `PersistentState`
+names `save_persistent_state`/`load_persistent_state`, which check the
+permission directly rather than naming an operation. `nilc capabilities`
+prints this table, and `nilc capabilities --json` prints
+`{"permissions": [...], "operations": [...]}` with stable ordering.
+
+The matrix reproduces the previous `match` exactly; a table-driven test pins
+every old decision (including `storage.read.all` being a *write* and `net`
+being unknown). `runtime/nillang/tests/capability_matrix.rs` scans every
+`@Native` in `apps/*/src/main.nil`, fails when an operation has no row, and
+requires the app's `manifest.json` to declare the resulting permission. That is
+why `apps/nilsend/manifest.json` exists and why `nilsim` builds the package
+from it instead of a hard-coded `vec!["network"]`: the declaration and the grant
+now have one source each.
+
+Still not covered: there is no per-app UID/signature check at the VM boundary
+(that remains `nilrt`'s job), and the table only constrains *names*; a host can
+still register a binding for an operation it should not offer. The two-key rule
+(declared + granted) is unchanged.
+
+## Addendum: deterministic fuzz smoke, not a proof
+
+`runtime/nillang/tests/fuzz_smoke.rs` is a **smoke test**. It uses a fixed
+xorshift PRNG with five fixed seeds and no wall-clock or OS randomness:
+
+- 2,000 parser inputs (random UTF-8 byte streams and random token streams);
+- 300 generated programs / 900 handler dispatches (nested `while`, `if`,
+  `let`, `break`/`continue`, user calls including unbounded recursion, native
+  declarations);
+- 500 byte mutations of a compiled package plus 200 random byte blobs fed to
+  the loader.
+
+The assertion is the safety contract only: no panic, no hang, and either
+success or a *typed* error. The statement budget bounds execution. A bytecode
+mutant that loads is exercised through `native_decls`, `render_scene`,
+`to_alap_component` and its handlers.
+
+This is not coverage-guided fuzzing, it does not learn from failures, and it
+does not replace a `cargo-fuzz`/libFuzzer target. Adding that target (and a
+corpus) is a follow-up; no fuzzing crate is added by this decision, matching
+the no-new-crates constraint. Thousands of cases, not millions.
+
+The fixed corpus does reach the arithmetic failure path and several typed-error
+families; the string ceiling is covered by a direct VM test. Two real defects
+surfaced while writing the generator and are fixed here:
+
+- **Integer overflow panicked in debug builds.** `i64::MAX + 1`,
+  `i64::MIN * -1`, `i64::MIN / -1`, `i64::MIN % -1` and unary `-i64::MIN`
+  reached unchecked Rust arithmetic. They now return
+  `Overflow: integer arithmetic overflow in '<op>'`.
+- **String concatenation could exhaust memory.** `s = s + s` inside a loop
+  doubles the value each step and the statement budget does not bound bytes.
+  `+`, `upper` and `lower` now refuse a computed string over
+  `MAX_VALUE_BYTES` (1 MiB) with `ValueTooLarge`. Host-provided state is
+  trusted input and is not re-measured.

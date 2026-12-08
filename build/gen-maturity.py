@@ -12,7 +12,18 @@ Checks performed (both in normal and --check mode):
   * the `ui_screens` keys in docs/maturity.toml match the SIMULATED_SCREENS
     registry in shell/src/simulated.rs in both directions (no orphan screens and
     no phantom claims);
-  * every `tier` is one of the recognised values.
+  * every `tier` is one of the recognised values;
+  * `integration` / `hardware`, when present, are one of the recognised values.
+
+The table has three separate axes so implementation maturity is not confused
+with integration or hardware validation:
+
+  * Implementation  -- the `tier` (production .. not-implemented);
+  * Integration     -- real / simulated / ui-only / none;
+  * Hardware        -- validated / not-validated / qemu-only / none.
+
+`integration` and `hardware` are optional per entry. A missing value is rendered
+with the safe default below, so existing maturity.toml entries keep working.
 
 --check exits non-zero (with a unified diff) when README.md is stale.
 
@@ -33,7 +44,7 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
 
 BEGIN = "<!-- BEGIN GENERATED: maturity -->"
 END = "<!-- END GENERATED: maturity -->"
-TABLE_HEADER = "| Subsystem / Feature | Maturity | Details & Reality |"
+TABLE_HEADER = "| Subsystem / Feature | Implementation | Integration | Hardware | Details & Reality |"
 
 # tier -> (emoji, human label) matching the README legend.
 TIERS = {
@@ -44,7 +55,41 @@ TIERS = {
     "not-implemented": ("🔴", "Not implemented"),
 }
 
+# Integration axis: what user-facing path actually runs.
+INTEGRATIONS = ("real", "simulated", "ui-only", "none")
+# Hardware axis: whether the behaviour has run on physical hardware.
+HARDWARE = ("validated", "not-validated", "qemu-only", "none")
+
 SIMULATED_MARKER = "**[SIMULATED]**"
+
+
+def effective_axes(entry):
+    """Return (integration, hardware), applying the documented safe defaults.
+
+    Defaults only describe what is already known from `tier`/`simulated`:
+      integration: not-implemented -> none, simulated -> simulated,
+                   stub -> none, otherwise real
+      hardware:    not-implemented -> none, otherwise not-validated
+    """
+    tier = entry.get("tier")
+    if entry.get("integration") is not None:
+        integration = entry["integration"]
+    elif tier == "not-implemented":
+        integration = "none"
+    elif entry.get("simulated"):
+        integration = "simulated"
+    elif tier == "stub":
+        integration = "none"
+    else:
+        integration = "real"
+
+    if entry.get("hardware") is not None:
+        hardware = entry["hardware"]
+    elif tier == "not-implemented":
+        hardware = "none"
+    else:
+        hardware = "not-validated"
+    return integration, hardware
 
 
 def repo_root():
@@ -94,6 +139,16 @@ def validate(entries, registry, root):
         tier = entry.get("tier")
         if tier not in TIERS:
             errors.append(f"{name}: invalid tier `{tier}` (expected one of {sorted(TIERS)})")
+        if entry.get("integration") is not None and entry["integration"] not in INTEGRATIONS:
+            errors.append(
+                f"{name}: invalid integration `{entry['integration']}` "
+                f"(expected one of {list(INTEGRATIONS)})"
+            )
+        if entry.get("hardware") is not None and entry["hardware"] not in HARDWARE:
+            errors.append(
+                f"{name}: invalid hardware `{entry['hardware']}` "
+                f"(expected one of {list(HARDWARE)})"
+            )
         for rel in entry.get("evidence", []):
             full = os.path.normpath(os.path.join(root, rel))
             if not os.path.exists(full):
@@ -118,14 +173,17 @@ def validate(entries, registry, root):
 
 
 def render_table(entries):
-    lines = [TABLE_HEADER, "|---|---|---|"]
+    lines = [TABLE_HEADER, "|---|---|---|---|---|"]
     for entry in entries:
         tier = entry["tier"]
         emoji, label = TIERS[tier]
+        integration, hardware = effective_axes(entry)
         details = entry.get("details", "")
         if entry.get("simulated") and SIMULATED_MARKER not in details:
             details = f"{details} {SIMULATED_MARKER}" if details else SIMULATED_MARKER
-        lines.append(f"| **{entry['name']}** | {emoji} {label} | {details} |")
+        lines.append(
+            f"| **{entry['name']}** | {emoji} {label} | `{integration}` | `{hardware}` | {details} |"
+        )
     return "\n".join(lines)
 
 

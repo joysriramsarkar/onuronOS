@@ -9,7 +9,7 @@ use nilpkg::{
     fetch::{fetch_package, FetchOptions},
     generate_keypair, get_app_dir, get_cache_dir, get_key_dir, install_demo, install_local,
     keygen_command, list_packages, pack_package, remove_package, revoke_command, rollback_package,
-    trust_command, upgrade_local, validate_app_id, verify_installed,
+    rotate_keys_command, trust_command, upgrade_local, validate_app_id, verify_installed,
 };
 
 /// `nilpkg pack <binary> <output.nilax> --app-id <id> ...`
@@ -75,7 +75,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     let signing_key = if let Some(kp) = key_path {
         let text = std::fs::read_to_string(&kp)
             .map_err(|e| format!("Could not read key {}: {e}", kp.display()))?;
-        if text.starts_with("enc1$") {
+        if text.starts_with("enc1$") || text.starts_with("enc2$") || text.starts_with("enc3$") {
             let pass = nilpkg::keymgmt::read_passphrase("Passphrase: ")?;
             let raw = nilpkg::keymgmt::decrypt_private_key(&text, &pass)
                 .ok_or("Failed to decrypt private key (wrong passphrase or tampered file)")?;
@@ -140,6 +140,8 @@ fn print_help() {
     println!("  nilpkg list                          — List installed manifests (not reverified)");
     println!("  nilpkg verify <pkg_id>               — Recheck installed files, signature and publisher trust");
     println!("  nilpkg keygen                        — Generate developer Ed25519 signing keypair");
+    println!("  nilpkg keys rotate                   — Re-encrypt private keys (enc1/enc2 -> enc3 Argon2id)");
+    println!("                                         [--dir <keystore>]");
     println!("  nilpkg trust <keyfile>               — Trust a publisher public key");
     println!("  nilpkg revoke <keyfile>              — Revoke a trusted publisher key");
     println!("  nilpkg info <pkg_id>                 — View package manifest & Ed25519 signature");
@@ -296,6 +298,40 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "keygen" => ok(keygen_command(), "Keygen"),
+        "keys" => {
+            let Some(action) = args.get(2) else {
+                eprintln!("Usage: nilpkg keys rotate [--dir <keystore>]");
+                return ExitCode::FAILURE;
+            };
+            if action != "rotate" {
+                eprintln!(
+                    "Unknown keys action '{action}'. Usage: nilpkg keys rotate [--dir <keystore>]"
+                );
+                return ExitCode::FAILURE;
+            }
+            let mut dir = get_key_dir();
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--dir" => match args.get(i + 1) {
+                        Some(path) => {
+                            dir = PathBuf::from(path);
+                            i += 1;
+                        }
+                        None => {
+                            eprintln!("--dir requires a keystore directory");
+                            return ExitCode::FAILURE;
+                        }
+                    },
+                    other => {
+                        eprintln!("Unknown option '{other}' for 'keys rotate'");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 1;
+            }
+            ok(rotate_keys_command(&dir), "Key rotation")
+        }
         "info" => {
             if args.len() < 3 {
                 eprintln!("Usage: nilpkg info <package_id>");

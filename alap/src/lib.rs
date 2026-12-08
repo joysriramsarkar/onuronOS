@@ -10,11 +10,14 @@ pub use component::{Alignment, Component, ScrollDirection};
 
 pub mod prelude {
     pub use crate::component::{Alignment, Component, ScrollDirection};
-    pub use crate::lifecycle::{AppLifecycle, LifecycleState};
+    pub use crate::lifecycle::{
+        AppLifecycle, HostRuntime, LifecycleError, LifecycleEvent, LifecycleState, NoopHostRuntime,
+        Transition,
+    };
     pub use crate::router::{Router, Screen};
     pub use crate::runtime::AlapApp;
     pub use crate::services::{ServiceError, ServiceResult, ServiceStatus};
-    pub use crate::state::{State, StateId, StateStore};
+    pub use crate::state::{RestoreReport, State, StateError, StateId, StateRecord, StateStore};
 }
 
 #[cfg(test)]
@@ -68,7 +71,7 @@ mod tests {
     #[test]
     fn test_app_lifecycle_transitions() {
         let mut lifecycle = AppLifecycle::new();
-        assert_eq!(lifecycle.state(), LifecycleState::Uninitialized);
+        assert_eq!(lifecycle.state(), LifecycleState::Created);
 
         let inited = Arc::new(AtomicBool::new(false));
         let inited_clone = Arc::clone(&inited);
@@ -76,22 +79,27 @@ mod tests {
             inited_clone.store(true, Ordering::SeqCst);
         });
 
-        lifecycle.start();
-        assert_eq!(lifecycle.state(), LifecycleState::Running);
+        let started = lifecycle.start().unwrap();
+        assert_eq!(lifecycle.state(), LifecycleState::Started);
+        assert_eq!(started.sequence, 1);
         assert!(inited.load(Ordering::SeqCst));
 
-        // Start again is idempotent
-        lifecycle.start();
-        assert_eq!(lifecycle.state(), LifecycleState::Running);
+        // Starting twice is an illegal transition, reported not ignored.
+        let err = lifecycle.start().unwrap_err();
+        assert_eq!(err.from, LifecycleState::Started);
+        assert_eq!(err.event, LifecycleEvent::Start);
+        assert_eq!(lifecycle.state_sequence(), 1);
 
-        lifecycle.pause();
+        lifecycle.pause().unwrap();
         assert_eq!(lifecycle.state(), LifecycleState::Paused);
 
-        lifecycle.resume();
-        assert_eq!(lifecycle.state(), LifecycleState::Running);
+        lifecycle.resume().unwrap();
+        assert_eq!(lifecycle.state(), LifecycleState::Resumed);
+        assert_eq!(lifecycle.history().len(), 3);
 
-        lifecycle.dispose();
+        lifecycle.dispose().unwrap();
         assert_eq!(lifecycle.state(), LifecycleState::Disposed);
+        assert!(lifecycle.dispose().is_err());
     }
 
     #[test]

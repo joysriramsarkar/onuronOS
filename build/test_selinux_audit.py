@@ -42,7 +42,7 @@ class SelinuxAuditTests(unittest.TestCase):
         bad_file = os.path.join(POLICY_DIR, "99-test-violation.cil")
         try:
             with open(bad_file, "w") as f:
-                f.write("(allow nilos_app_t nilinit_t (process (transition)))\n")
+                f.write("(allow nilos_app_t init_t (process (transition)))\n")
             audit_sh = os.path.join(TOP, "security", "selinux", "ci", "audit.sh")
             res = subprocess.run([bash_bin, audit_sh], cwd=TOP, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             self.assertNotEqual(res.returncode, 0, "audit.sh should fail when neverallow is violated")

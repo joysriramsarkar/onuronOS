@@ -83,8 +83,12 @@ pub const SECCOMP_IOCTL_NOTIF_SEND: libc::c_ulong = ioc(
 pub const SECCOMP_IOCTL_NOTIF_ID_VALID: libc::c_ulong =
     ioc(IOC_WRITE, 0x21, 2, mem::size_of::<u64>() as u32);
 /// `SECCOMP_IOCTL_NOTIF_ADDFD`: install a supervisor-opened fd into the app.
-pub const SECCOMP_IOCTL_NOTIF_ADDFD: libc::c_ulong =
-    ioc(IOC_WRITE, 0x21, 3, mem::size_of::<SeccompNotifAddfd>() as u32);
+pub const SECCOMP_IOCTL_NOTIF_ADDFD: libc::c_ulong = ioc(
+    IOC_WRITE,
+    0x21,
+    3,
+    mem::size_of::<SeccompNotifAddfd>() as u32,
+);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -911,15 +915,17 @@ static ADDFD_LOGGED: AtomicBool = AtomicBool::new(false);
 /// Open the already-resolved path under the app's root with the app's
 /// fsuid/fsgid. The caller owns the returned fd.
 fn open_resolved(pid: u32, resolved: &Path, flags: i32, mode: u32) -> Result<RawFd, i32> {
-    let host_path =
-        PathBuf::from(format!("/proc/{pid}/root")).join(resolved.strip_prefix("/").unwrap_or(resolved));
+    let host_path = PathBuf::from(format!("/proc/{pid}/root"))
+        .join(resolved.strip_prefix("/").unwrap_or(resolved));
     let cpath = CString::new(host_path.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
 
     let (uid, gid) = app_credentials(pid);
     let previous_uid = unsafe { libc::setfsuid(uid) };
     let previous_gid = unsafe { libc::setfsgid(gid) };
     let fd = unsafe { libc::open(cpath.as_ptr(), flags | libc::O_CLOEXEC, mode) };
-    let errno = io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+    let errno = io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EIO);
     unsafe {
         libc::setfsuid(previous_uid as libc::uid_t);
         libc::setfsgid(previous_gid as libc::gid_t);
@@ -1052,16 +1058,18 @@ fn handle_one(listener: &OwnedFd, resolver: &PathResolver, pid: u32, policy: &Ap
     let mut resp: SeccompNotifResp = unsafe { mem::zeroed() };
     resp.id = notif.id;
     match decision {
-        Ok(Verdict::Open { path, flags, mode }) => match inject_open(&listener, notif.id, &path, flags, mode, pid) {
-            AddfdOutcome::Installed(fd) => resp.val = fd,
-            AddfdOutcome::Fallback => {
-                // Kernel without ADDFD (or O_PATH/O_TMPFILE): CONTINUE keeps
-                // the app working, but the allow-side race remains. Documented
-                // in ADR-0022.
-                resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+        Ok(Verdict::Open { path, flags, mode }) => {
+            match inject_open(&listener, notif.id, &path, flags, mode, pid) {
+                AddfdOutcome::Installed(fd) => resp.val = fd,
+                AddfdOutcome::Fallback => {
+                    // Kernel without ADDFD (or O_PATH/O_TMPFILE): CONTINUE keeps
+                    // the app working, but the allow-side race remains. Documented
+                    // in ADR-0022.
+                    resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+                }
+                AddfdOutcome::Failed(errno) => resp.error = -errno,
             }
-            AddfdOutcome::Failed(errno) => resp.error = -errno,
-        },
+        }
         Ok(Verdict::Continue) => {
             // The kernel performs the original syscall itself. We cannot
             // fabricate a file descriptor for these operations, so CONTINUE is
@@ -1393,7 +1401,10 @@ mod tests {
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
         unsafe { libc::close(fd) };
         assert!(n > 0);
-        assert_eq!(&buf[..n as usize], b"safe", "ADDFD must open the resolved path, not re-look-up the symlink");
+        assert_eq!(
+            &buf[..n as usize],
+            b"safe",
+            "ADDFD must open the resolved path, not re-look-up the symlink"
+        );
     }
-
 }

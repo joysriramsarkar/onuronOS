@@ -1,0 +1,6 @@
+{
+  "name": "NilSend",
+  "app_id": "org.onuron.nilsend",
+  "version": "1.0.0",
+  "permissions": ["network"]
+}

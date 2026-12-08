@@ -126,9 +126,8 @@ pub fn update(state: &mut MessagesState, ev: Ev) {
                 if let Ok(mut s) =
                     std::os::unix::net::UnixStream::connect("/run/nilos/telephony.sock")
                 {
-                    let _ = s.write_all(
-                        format!("AT+CMGS=\"{}\"\r\n{}\x1A", contact, text).as_bytes(),
-                    );
+                    let _ =
+                        s.write_all(format!("AT+CMGS=\"{}\"\r\n{}\x1A", contact, text).as_bytes());
                 }
             }
         }

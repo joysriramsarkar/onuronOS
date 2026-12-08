@@ -1,5 +1,165 @@
-;; policy/00-base.cil — Core Class & Common Permissions
-(class process (fork sigchld sigkill sigstop signal getsched setsched transition))
-(class file (read write create getattr setattr unlink rename open execute execute_no_trans map))
-(class dir (read write create getattr setattr unlink rmdir search add_name remove_name))
-(class unix_stream_socket (create connect bind listen accept read write getattr setattr))
+;; policy/00-base.cil — Base policy: classes, users, roles, SIDs, filesystems.
+;;
+;; Scope (ADR-0031): a *minimal but real* CIL policy for the native OnuronOS
+;; domains. It compiles with secilc and expresses the operations the current
+;; source actually performs. It is NOT an enforcing-boot claim: the image still
+;; boots with onuron.selinux=off, and no enforcing boot has been run.
+;;
+;; Deliberate choices:
+;;   * MLS/MCS is disabled ((mls false)). Per-app category isolation is not
+;;     implemented, so declaring categories would be pretending. The app types
+;;     in 20-app-mcs.cil are plain object/domain types for now.
+;;   * no unconfined user, role or domain exists in this policy.
+;;   * handleunknown deny: a class/permission the kernel knows but this policy
+;;     does not declare is denied, never allowed by default.
+
+(mls false)
+(handleunknown deny)
+
+;; ---------------------------------------------------------------------------
+;; Object classes. Every class listed here must also appear in classorder.
+;; Only permissions that an allow rule below uses are needed, but the class
+;; declaration names the kernel permission set.
+;; ---------------------------------------------------------------------------
+(classorder
+  (process file dir lnk_file chr_file fifo_file sock_file
+   unix_stream_socket unix_dgram_socket filesystem capability capability2 security))
+
+(class process
+  (fork transition sigchld sigkill signal getsched setsched))
+
+(class file
+  (ioctl read write open getattr setattr create unlink rename execute
+   execute_no_trans map lock append entrypoint))
+
+(class dir
+  (ioctl read write getattr setattr search add_name remove_name rmdir create))
+
+(class lnk_file (read getattr))
+
+(class chr_file (ioctl read write open getattr map))
+
+(class fifo_file (read write open getattr))
+
+(class sock_file
+  (ioctl read write open getattr setattr create unlink rename lock append map))
+
+(class unix_stream_socket
+  (create bind connect listen accept read write getattr setattr shutdown))
+
+(class unix_dgram_socket
+  (create bind connect read write getattr setattr sendto recvfrom))
+
+(class filesystem (mount remount unmount getattr))
+
+(class capability
+  (chown dac_override dac_read_search fowner fsetid kill setgid setuid
+   setpcap linux_immutable net_bind_service net_broadcast net_admin net_raw
+   ipc_lock ipc_owner sys_module sys_rawio sys_chroot sys_ptrace sys_pacct
+   sys_admin sys_boot sys_nice sys_resource sys_time sys_tty_config mknod
+   lease audit_write audit_control setfcap))
+
+(class capability2
+  (mac_override mac_admin syslog wake_alarm block_suspend audit_read
+   perfmon bpf checkpoint_restore))
+
+(class security
+  (compute_av compute_create compute_member check_context load_policy
+   compute_relabel compute_user setenforce setbool setsecparam
+   setcheckreqprot read_policy validate_trans))
+
+;; ---------------------------------------------------------------------------
+;; Sensitivity / level. Non-MLS policies still need one sensitivity so that
+;; contexts have a level; the range is always s0-s0.
+;; ---------------------------------------------------------------------------
+(sensitivity s0)
+(sensitivityorder (s0))
+(level s0 (s0))
+
+;; ---------------------------------------------------------------------------
+;; Users and roles. system_u:system_r runs the native domains;
+;; system_u:object_r labels files, sockets and filesystem objects.
+;; ---------------------------------------------------------------------------
+(user system_u)
+(role system_r)
+(role object_r)
+(userrole system_u system_r)
+(userrole system_u object_r)
+(userlevel system_u s0)
+(userrange system_u ((s0) (s0)))
+
+;; ---------------------------------------------------------------------------
+;; Initial SIDs. A policy that omits "unlabeled" cannot be loaded safely, and
+;; "security" labels selinuxfs.
+;; ---------------------------------------------------------------------------
+(sid kernel)
+(sid security)
+(sid unlabeled)
+(sidorder (kernel security unlabeled))
+(sidcontext kernel (system_u system_r kernel_t ((s0) (s0))))
+(sidcontext security (system_u system_r security_t ((s0) (s0))))
+(sidcontext unlabeled (system_u object_r unlabeled_t ((s0) (s0))))
+
+;; ---------------------------------------------------------------------------
+;; Core types.
+;; ---------------------------------------------------------------------------
+(type kernel_t)
+(type security_t)
+(type unlabeled_t)
+(type rootfs_t)
+(type tmpfs_t)
+(type devpts_t)
+(type device_t)
+(type proc_t)
+(type sysfs_t)
+(type fs_t)
+
+;; Onuron object types. These are labels, not domains.
+(type nilos_etc_t)
+(type nilos_run_t)
+(type nilos_data_t)
+(type nilos_user_data_t)
+(type net_conf_t)
+(type input_dev_t)
+(type devnull_t)
+(type kmsg_t)
+(type console_t)
+
+;; Every non-domain type is owned by object_r.
+(roletype object_r security_t)
+(roletype object_r unlabeled_t)
+(roletype object_r rootfs_t)
+(roletype object_r tmpfs_t)
+(roletype object_r devpts_t)
+(roletype object_r device_t)
+(roletype object_r proc_t)
+(roletype object_r sysfs_t)
+(roletype object_r fs_t)
+(roletype object_r nilos_etc_t)
+(roletype object_r nilos_run_t)
+(roletype object_r nilos_data_t)
+(roletype object_r nilos_user_data_t)
+(roletype object_r net_conf_t)
+(roletype object_r input_dev_t)
+(roletype object_r devnull_t)
+(roletype object_r kmsg_t)
+(roletype object_r console_t)
+
+;; Domain attribute, used by the policy tests and by future neverallow rules.
+(typeattribute domain)
+
+;; ---------------------------------------------------------------------------
+;; Filesystem labeling. These are the filesystems nilinit actually mounts
+;; (nilinit/src/main.rs::mount_early_fs and mount_data_partition):
+;;   rootfs (initramfs), proc, sysfs, devtmpfs, devpts, tmpfs, selinuxfs,
+;;   and ext4 for /data.
+;; ---------------------------------------------------------------------------
+(fsuse xattr ext4 (system_u object_r fs_t ((s0) (s0))))
+(fsuse trans tmpfs (system_u object_r tmpfs_t ((s0) (s0))))
+(fsuse trans devtmpfs (system_u object_r device_t ((s0) (s0))))
+(fsuse trans devpts (system_u object_r devpts_t ((s0) (s0))))
+
+(genfscon rootfs / (system_u object_r rootfs_t ((s0) (s0))))
+(genfscon proc / (system_u object_r proc_t ((s0) (s0))))
+(genfscon sysfs / (system_u object_r sysfs_t ((s0) (s0))))
+(genfscon selinuxfs / (system_u object_r security_t ((s0) (s0))))
