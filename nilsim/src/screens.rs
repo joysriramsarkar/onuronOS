@@ -173,6 +173,7 @@ fn bn(n: impl ToString) -> String {
 fn clear(p: &mut FramePainter) {
     let th = tp(p);
     p.fill_rect(0, 0, SW as u16, SH as u16, th.bg);
+    ambient_glow(p);
 }
 
 /// Rounded square launcher tile with a vector icon.
@@ -206,7 +207,7 @@ pub fn render_home(p: &mut FramePainter, state: &SimState) {
         24,
         35,
         10.5,
-        "OnuronOS · নীল-শাঁখা · HarmonyUX",
+        "OnuronOS · নীল-শাঁখা প্রো · HarmonyUX",
         th.dim,
         false,
     );
@@ -222,15 +223,30 @@ pub fn render_home(p: &mut FramePainter, state: &SimState) {
     p.register_button(0, 38, SW as u16, 96, "open_control");
 
     // ── HarmonyOS Live Service Cards (সার্ভিস কার্ড) ────────────────────────
-    // Left Service Card: Super Device + Media capsule
-    card(p, 16, 140, 174, 76);
-    rr(p, 26, 150, 34, 34, 11, th.tile);
-    icon(p, "triangle", 43.0, 167.0, 18.0, th.accent);
+    // Left Service Card: Super Device + SoftBus state + Media capsule.
+    // The status pill reads the real peer list: brass tint only when a peer
+    // is actually registered, never a decorative "active" claim.
+    let peers_connected = !state.softbus_peers.is_empty();
+    glass_card(p, 16, 136, 174, 118, peers_connected);
+    rr(
+        p,
+        28,
+        148,
+        34,
+        34,
+        11,
+        if peers_connected {
+            th.accent_soft
+        } else {
+            th.tile
+        },
+    );
+    icon(p, "triangle", 45.0, 165.0, 18.0, th.accent);
     // Quick media play/pause pill in top-right of card (registered before card)
     rr(
         p,
         148,
-        150,
+        148,
         32,
         28,
         10,
@@ -244,7 +260,7 @@ pub fn render_home(p: &mut FramePainter, state: &SimState) {
         p,
         if state.music_playing { "pause" } else { "play" },
         164.0,
-        164.0,
+        162.0,
         14.0,
         if state.music_playing {
             th.on_accent
@@ -252,35 +268,78 @@ pub fn render_home(p: &mut FramePainter, state: &SimState) {
             th.icon
         },
     );
-    p.register_button(146, 148, 36, 32, "media_toggle");
-    text(p, 68, 151, 13.0, "সুপার ডিভাইস", th.text, true);
+    p.register_button(146, 146, 36, 32, "media_toggle");
+    text(p, 28, 194, 15.0, "সুপার ডিভাইস", th.text, true);
     text(
         p,
-        26,
-        192,
-        11.0,
+        28,
+        218,
+        11.5,
         &format!("{}টি ডিভাইস · সফটবাস", bn(state.softbus_peers.len())),
         th.med,
         false,
     );
-    p.register_button(16, 140, 174, 76, "app:softbus");
-
-    // Right Service Card: Indian & Global Services Hub (UPI / 112 / NavIC / Passkey)
-    card(p, 198, 140, 176, 76);
-    rr(p, 208, 150, 34, 34, 11, th.tile);
-    icon(p, "shield", 225.0, 167.0, 18.0, th.accent);
-    text(p, 250, 151, 13.0, "সেবা কেন্দ্র", th.text, true);
-    text(p, 250, 170, 10.5, "ভারত ও বিশ্ব", th.dim, false);
-    text(
+    rr(
         p,
-        208,
-        192,
-        11.0,
-        "UPI · ১১২ · NavIC · Passkey",
-        th.med,
-        false,
+        28,
+        232,
+        118,
+        20,
+        10,
+        if peers_connected {
+            th.accent_soft
+        } else {
+            th.tile
+        },
     );
-    p.register_button(198, 140, 176, 76, "app:services");
+    text_center(
+        p,
+        87,
+        236,
+        9.5,
+        if peers_connected {
+            "SoftBus সক্রিয়"
+        } else {
+            "কোনো ডিভাইস নেই"
+        },
+        if peers_connected { th.accent } else { th.dim },
+        true,
+    );
+    p.register_button(16, 136, 174, 118, "app:softbus");
+
+    // Right Service Card: battery ring + Indian & Global Services Hub
+    // (UPI / 112 / NavIC / Passkey). The ring is the real battery level;
+    // it turns danger-coloured at the same ≤20% step as the status bar.
+    glass_card(p, 198, 136, 176, 118, false);
+    text(p, 210, 150, 13.5, "সেবা ও ব্যাটারি", th.text, true);
+    text(p, 210, 172, 10.5, "UPI · ১১২ · NavIC", th.dim, false);
+    let ring_col = if state.battery_level <= 20 {
+        th.danger
+    } else {
+        th.accent
+    };
+    circle(p, 320.0, 206.0, 30.0, 6.0, th.track);
+    arc(
+        p,
+        320.0,
+        206.0,
+        30.0,
+        30.0,
+        -std::f32::consts::FRAC_PI_2,
+        -std::f32::consts::FRAC_PI_2 + (state.battery_level as f32 / 100.0) * std::f32::consts::TAU,
+        6.0,
+        ring_col,
+    );
+    text_center(
+        p,
+        320,
+        198,
+        15.0,
+        &format!("{}%", bn(state.battery_level)),
+        th.text,
+        true,
+    );
+    p.register_button(198, 136, 176, 118, "app:services");
 
     // ── Native 4-Column App Grid (12 core tiles) ────────────────────────────
     for (i, a) in NATIVE_APPS.iter().enumerate() {
@@ -288,24 +347,25 @@ pub fn render_home(p: &mut FramePainter, state: &SimState) {
         let row = (i / 4) as i16;
         let id = format!("app:{}", a.id);
         let x = grid_x(col);
-        let y = 230 + row * 84;
+        let y = 268 + row * 84;
         let s = 54u16;
-        rr(p, x + 2, y, s, s, 17, th.tile);
+        glass_card(p, x + 2, y, s, s, false);
         icon(p, a.icon, (x + 29) as f32, (y + 27) as f32, 24.0, th.icon);
         text_center(p, x + 29, y + 58, 12.0, a.label, th.med, false);
         p.register_button(x, y, s + 4, s + 16, &id);
     }
 
     // ── Android Compatibility Shelf (separate subsystem per AGENTS.md §1/§3) ─
-    card_full(p, 492, 60);
-    icon_tile(p, 28, 502, "apk");
-    text(p, 78, 504, 14.0, "অ্যান্ড্রয়েড সামঞ্জস্য", th.text, true);
-    text(p, 78, 526, 11.5, "আলাদা স্যান্ডবক্স · নিজস্ব অনুমতি", th.dim, false);
-    icon(p, "chevron_r", 345.0, 522.0, 14.0, th.dim);
-    p.register_button(16, 492, CARD_W, 60, "android_shelf");
+    glass_card_full(p, 518, 58, false);
+    rr(p, 28, 528, 38, 38, 12, th.accent_soft);
+    icon(p, "apk", 47.0, 547.0, 19.0, th.accent);
+    text(p, 78, 530, 13.0, "অ্যান্ড্রয়েড সামঞ্জস্য", th.text, true);
+    text(p, 78, 550, 10.5, "আলাদা স্যান্ডবক্স · নিজস্ব অনুমতি", th.dim, false);
+    icon(p, "chevron_r", 352.0, 547.0, 14.0, th.dim);
+    p.register_button(16, 518, CARD_W, 58, "android_shelf");
 
     // ── System Telemetry Strip ──────────────────────────────────────────────
-    card_full(p, 562, 62);
+    card_full(p, 588, 56);
     let used = state.storage_usage().0;
     let used_label = if used == 0 {
         "—".to_string()
@@ -336,13 +396,15 @@ pub fn render_home(p: &mut FramePainter, state: &SimState) {
     ];
     for (i, (label, value)) in stats.iter().enumerate() {
         let cx = 75 + i as i16 * 120;
-        text_center(p, cx, 574, 10.5, label, th.dim, false);
-        text_center(p, cx, 594, 15.5, value, th.text, true);
+        text_center(p, cx, 600, 10.5, label, th.dim, false);
+        text_center(p, cx, 620, 15.5, value, th.text, true);
     }
-    p.register_button(16, 562, CARD_W, 62, "set:battery");
+    p.register_button(16, 588, CARD_W, 56, "set:battery");
 
     // ── HarmonyOS-style Floating Bottom Dock ────────────────────────────────
-    card_full(p, 636, 84);
+    rr(p, MARGIN, 656, CARD_W, 80, DOCK_R, th.dock);
+    rrb(p, MARGIN, 656, CARD_W, 80, DOCK_R, th.border);
+    p.fill_rect(MARGIN + 26, 657, CARD_W - 52, 1, th.specular);
     let dock_items = [
         ("phone", "ফোন", "app:phone"),
         ("chat", "বার্তা", "app:messages"),
@@ -351,12 +413,13 @@ pub fn render_home(p: &mut FramePainter, state: &SimState) {
     ];
     for (i, (ic, label, id)) in dock_items.iter().enumerate() {
         let dx = 32 + i as i16 * 88;
-        rr(p, dx, 646, 48, 48, 16, th.tile);
+        rr(p, dx, 666, 48, 48, 16, th.tile);
+        rrb(p, dx, 666, 48, 48, 16, th.border);
         icon(
             p,
             ic,
             (dx + 24) as f32,
-            670.0,
+            690.0,
             22.0,
             if *id == "app:services" {
                 th.accent
@@ -364,8 +427,8 @@ pub fn render_home(p: &mut FramePainter, state: &SimState) {
                 th.icon
             },
         );
-        text_center(p, dx + 24, 698, 11.0, label, th.med, false);
-        p.register_button(dx - 4, 642, 56, 72, id);
+        text_center(p, dx + 24, 718, 11.0, label, th.med, false);
+        p.register_button(dx - 4, 662, 56, 72, id);
     }
 }
 
@@ -441,7 +504,7 @@ pub fn render_lockscreen(p: &mut FramePainter, state: &SimState) {
     }
 
     let keys = ["১", "২", "৩", "৪", "৫", "৬", "৭", "৮", "৯", "*", "০", "#"];
-    keypad(p, 396, &keys, "pin");
+    circular_keypad(p, 396, &keys, "pin");
 
     // Clean PIN/unlock hint well below keypad bottom (y=647), zero collision.
     let hint_w = 236u16;
@@ -504,67 +567,64 @@ pub fn render_control_center(p: &mut FramePainter, state: &SimState) {
     text(p, 278, 45, 11.5, "সুপার ডিভাইস", th.text, true);
     p.register_button(248, 38, 126, 28, "app:softbus");
 
-    // 2x4 Quick Toggles
+    // 2×4 Quick Toggles (3.0 wide pills). Same eight toggles, same ids,
+    // same on/off state sources as the old icon tiles — the label now
+    // sits inside the pill, so state reads at a glance without hunting
+    // for which glyph is brass-filled.
     let tiles: [(&str, &str, bool, &str); 8] = [
         ("wifi", "ওয়াই-ফাই", state.wifi_enabled, "tg:wifi"),
         ("bluetooth", "ব্লুটুথ", state.bt_enabled, "tg:bt"),
         ("torch", "টর্চ", state.torch_enabled, "tg:torch"),
         ("bell_off", "নীরব", state.volume_level == 0, "tg:silent"),
         ("rotate", "রোটেশন", state.rotation_lock, "tg:rotation"),
-        ("airplane", "বিমান", state.airplane, "tg:airplane"),
+        ("airplane", "বিমান মোড", state.airplane, "tg:airplane"),
         ("cellular", "ডেটা", state.cellular_enabled, "tg:cellular"),
-        ("leaf", "সেভার", state.battery_saver, "tg:saver"),
+        ("leaf", "সাশ্রয়", state.battery_saver, "tg:saver"),
     ];
     for (i, (ic, label, on, id)) in tiles.iter().enumerate() {
-        let col = (i % 4) as i16;
-        let row = (i / 4) as i16;
-        let x = 28 + col * 92;
-        let y = 80 + row * 88;
-        if *on {
-            rr(p, x, y, 56, 56, 18, th.accent);
-            icon(p, ic, (x + 28) as f32, (y + 28) as f32, 23.0, th.on_accent);
-        } else {
-            rr(p, x, y, 56, 56, 18, th.tile);
-            icon(p, ic, (x + 28) as f32, (y + 28) as f32, 23.0, th.icon);
-        }
-        text_center(
+        let col = (i % 2) as i16;
+        let row = (i / 2) as i16;
+        control_pill(
             p,
-            x + 28,
-            y + 60,
-            11.0,
+            16 + col * 184,
+            76 + row * 52,
+            174,
+            46,
+            ic,
             label,
-            if *on { th.text } else { th.med },
-            false,
+            *on,
+            id,
         );
-        p.register_button(x, y, 56, 76, id);
     }
 
-    // HarmonyOS Split Row: Left = Brightness, Right = Media Control
-    card(p, 16, 260, 174, 74);
-    text(p, 28, 272, 12.5, "উজ্জ্বলতা", th.text, true);
+    // HarmonyOS Split Row: Left = Brightness, Right = Media Control.
+    // The brightness track is a capsule now; its drag band in
+    // `apps::drag_slider` moved with the card (y 290..358, x 28..178).
+    card(p, 16, 290, 174, 68);
+    text(p, 28, 302, 12.5, "উজ্জ্বলতা", th.text, true);
     let pv = format!("{}%", bn(state.brightness_level));
-    text_right(p, 178, 272, 12.0, &pv, th.med, true);
+    text_right(p, 178, 302, 12.0, &pv, th.med, true);
     let bx = 28;
     let bw = 150;
-    rr(p, bx, 306, bw as u16, 6, 3, th.track);
-    let fw = ((bw as f32) * state.brightness_level as f32 / 100.0).max(6.0) as u16;
-    rr(p, bx, 306, fw.min(bw as u16), 6, 3, th.accent);
+    rr(p, bx, 338, bw as u16, 10, 5, th.track);
+    let fw = ((bw as f32) * state.brightness_level as f32 / 100.0).max(10.0) as u16;
+    rr(p, bx, 338, fw.min(bw as u16), 5, 5, th.accent);
     disc(
         p,
         (bx as f32 + fw.min(bw as u16) as f32).clamp(bx as f32 + 6.0, (bx + bw) as f32 - 6.0),
-        309.0,
-        5.0,
+        343.0,
+        6.0,
         0xFFF9EC,
     );
-    p.register_button(16, 260, 174, 74, "sl:brightness");
+    p.register_button(16, 290, 174, 68, "sl:brightness");
 
     // Right Media Capsule
-    card(p, 198, 260, 176, 74);
-    text(p, 210, 271, 12.5, "মিডিয়া প্লেয়ার", th.text, true);
+    card(p, 198, 290, 176, 68);
+    text(p, 210, 301, 12.5, "মিডিয়া প্লেয়ার", th.text, true);
     text(
         p,
         210,
-        288,
+        318,
         10.5,
         if state.music_playing {
             "চলছে · Onuron Audio"
@@ -574,14 +634,14 @@ pub fn render_control_center(p: &mut FramePainter, state: &SimState) {
         th.dim,
         false,
     );
-    rr(p, 210, 305, 34, 22, 8, th.tile);
-    icon(p, "prev", 227.0, 316.0, 13.0, th.icon);
-    p.register_button(208, 303, 38, 26, "media_prev");
+    rr(p, 210, 335, 34, 22, 8, th.tile);
+    icon(p, "prev", 227.0, 346.0, 13.0, th.icon);
+    p.register_button(208, 333, 38, 26, "media_prev");
 
     rr(
         p,
         268,
-        305,
+        335,
         36,
         22,
         8,
@@ -595,7 +655,7 @@ pub fn render_control_center(p: &mut FramePainter, state: &SimState) {
         p,
         if state.music_playing { "pause" } else { "play" },
         286.0,
-        316.0,
+        346.0,
         13.0,
         if state.music_playing {
             th.on_accent
@@ -603,16 +663,16 @@ pub fn render_control_center(p: &mut FramePainter, state: &SimState) {
             th.icon
         },
     );
-    p.register_button(266, 303, 40, 26, "media_toggle");
+    p.register_button(266, 333, 40, 26, "media_toggle");
 
-    rr(p, 326, 305, 34, 22, 8, th.tile);
-    icon(p, "next", 343.0, 316.0, 13.0, th.icon);
-    p.register_button(324, 303, 38, 26, "media_next");
-    p.register_button(198, 260, 176, 40, "app:music");
+    rr(p, 326, 335, 34, 22, 8, th.tile);
+    icon(p, "next", 343.0, 346.0, 13.0, th.icon);
+    p.register_button(324, 333, 38, 26, "media_next");
+    p.register_button(198, 290, 176, 40, "app:music");
 
     // Super Device Quick Continuity Strip
-    card_full(p, 344, 62);
-    text(p, 28, 353, 11.5, "সুপার ডিভাইস কন্টিনিউইটি", th.med, true);
+    card_full(p, 370, 62);
+    text(p, 28, 380, 11.5, "সুপার ডিভাইস কন্টিনিউইটি", th.med, true);
     let mut qx = 28;
     for (i, (name, _)) in state.softbus_peers.iter().take(3).enumerate() {
         let short = if name.contains("টিভি") {
@@ -625,15 +685,15 @@ pub fn render_control_center(p: &mut FramePainter, state: &SimState) {
             name.split(' ').next().unwrap_or(name)
         };
         let id = format!("softbus:quick{}", i);
-        qx += chip(p, qx, 372, short, i == 0, &id) + 6;
+        qx += chip(p, qx, 396, short, i == 0, &id) + 6;
     }
 
-    section_label(p, 418, "নোটিফিকেশন");
+    section_label(p, 438, "নোটিফিকেশন");
     if !state.notifications.is_empty() {
         text_right(
             p,
             SW - MARGIN,
-            419,
+            439,
             11.5,
             &format!("{} টি", bn(state.notifications.len())),
             th.dim,
@@ -641,9 +701,9 @@ pub fn render_control_center(p: &mut FramePainter, state: &SimState) {
         );
     }
 
-    let mut y = 446;
+    let mut y = 466;
     for (i, n) in state.notifications.iter().take(3).enumerate() {
-        let h = 68u16;
+        let h = 64u16;
         card_full(p, y, h);
         let tint = match n.icon.as_str() {
             "chat" => 0x3ECF8E,
@@ -651,7 +711,7 @@ pub fn render_control_center(p: &mut FramePainter, state: &SimState) {
             "sliders" => 0xB79BFF,
             _ => 0x8FD3FF,
         };
-        icon_tile_tint(p, 35, y + 14, &n.icon, tint);
+        icon_tile_tint(p, 35, y + 11, &n.icon, tint);
         text(p, 85, y + 11, 12.0, &n.app, th.med, false);
         text_right(p, SW - 58, y + 11, 11.0, &n.time, th.med, false);
         rr(p, SW - 46, y + 8, 22, 22, 11, th.tile);
@@ -1821,7 +1881,7 @@ pub fn render_oobe(p: &mut FramePainter, state: &SimState, step: u8) {
                 }
             }
             let keys = ["১", "২", "৩", "৪", "৫", "৬", "৭", "৮", "৯", "*", "০", "#"];
-            keypad(p, 200, &keys, "oobepin");
+            circular_keypad(p, 200, &keys, "oobepin");
             dots(p, 470, 3, 2);
             primary_button(p, 708, "সম্পন্ন", "oobe_done");
         }

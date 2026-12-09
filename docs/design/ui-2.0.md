@@ -5,6 +5,7 @@
   `apps.rs`). Android compatibility screens are unaffected in architecture.
 - **Supersedes visually:** the 1.7 violet system recorded in `docs/ui-design-spec.md`.
 - **Extended by:** [`docs/design/harmony-ux.md`](./harmony-ux.md) (`ADR-0013` — Home live service cards, floating bottom dock, split Control Center, Super Device Hub, and Indian/Global Services Hub).
+- **Extended by:** [`docs/adr/0042-ui-3-glass-tokens.md`](../adr/0042-ui-3-glass-tokens.md) — UI 3.0 “নীল-শাঁখা প্রো” glass tokens, ambient glow, status-bar pulse pill, Control Center pills, circular keypads. Token values below are the 3.0 values; the 2.0 history is in ADR-0011.
 - **Canvas:** unchanged — 390×796 logical px (2× the 780×1592 reference art).
 
 ## 1. কেন বদলাল
@@ -28,18 +29,21 @@
 
 | Token | Dark | Light | Contrast (যাচাই করা) |
 |---|---|---|---|
-| `bg` | `#0B0F22` | `#F6F1E6` | — |
+| `bg` | `#070A19` | `#F6F1E6` | — |
 | `card` | `#151B33` | `#FFFCF5` | text/card 14.7 : 1 (dark), 17.7 : 1 (light) |
-| `tile` | `#1E2542` | `#EFE7D7` | icon/tile 11.0 : 1 (dark), 10.7 : 1 (light) |
-| `border` | `#2A3152` | `#DCD2BF` | অ-টেক্সট, শুধু বিভাজক |
-| `text` | `#F4EEE2` | `#101528` | 16.4 : 1 / 16.1 : 1 |
-| `med` | `#B6B2C4` | `#4A4A5E` | 8.2 : 1 / 8.4 : 1 |
-| `dim` | `#86839A` | `#76707F` | 4.6 : 1 / 4.7 : 1 |
-| `accent` (পিতল) | `#D9A441` | `#8A5B12` | accent/bg 8.4 : 1 / 5.2 : 1 |
+| `card_elevated` (3.0) | `#171C36` | `#FFF8EB` | dim/card_elevated 4.6 : 1 (dark; draft `#1D2545` was 4.1 : 1) |
+| `tile` | `#222B4E` | `#EFE7D7` | icon/tile 10.9 : 1 (dark), 11.7 : 1 (light) |
+| `border` | `#2C355A` | `#DCD2BF` | অ-টেক্সট, শুধু বিভাজক |
+| `specular` (3.0) | `#455285` | `#FFFFFF` | অ-টেক্সট, কার্ডের উপরের চুলের লাইন |
+| `text` | `#F4EEE2` | `#101528` | 17.0 : 1 / 16.1 : 1 |
+| `med` | `#B8B4C6` | `#4A4A5E` | 8.4 : 1 / 8.4 : 1 |
+| `dim` | `#86839A` | `#6A6577` | 4.6 : 1 / 5.5 : 1 |
+| `accent` (পিতল) | `#D9A441` | `#8A5B12` | accent/bg 8.8 : 1 / 5.2 : 1 |
+| `accent_soft` (3.0) | `#2C251D` | `#EFE1C6` | accent/accent_soft 6.7 : 1 / 4.5 : 1 |
 | `on_accent` | `#191207` | `#FFF9EC` | 8.3 : 1 / 5.6 : 1 |
-| `icon` | `#E6DCC8` | `#2A2F45` | 11.0 : 1 / 10.7 : 1 |
-| `track` | `#232A47` | `#E7DDC9` | — |
-| `danger` | `#E0604A` | `#A8322A` | শুধু লেবেল/চিহ্ন |
+| `icon` | `#ECE4D5` | `#24293D` | 10.9 : 1 / 11.7 : 1 |
+| `track` | `#232A47` | `#E2D8C4` | — |
+| `danger` | `#E0604A` | `#B3342C` | শুধু লেবেল/চিহ্ন |
 | `ok` | `#4FA97D` | `#2A6E4F` | — |
 | `warn` | `#D08A3E` | `#8C5A10` | — |
 

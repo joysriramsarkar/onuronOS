@@ -15,6 +15,7 @@ fn bn(n: impl ToString) -> String {
 fn clear(p: &mut FramePainter) {
     let th = tp(p);
     p.fill_rect(0, 0, SW as u16, SH as u16, th.bg);
+    ambient_glow(p);
 }
 
 fn ime_switcher_pill(p: &mut FramePainter, state: &SimState, y: i16) -> i16 {
@@ -296,7 +297,7 @@ pub fn render_app_phone(p: &mut FramePainter, state: &SimState) {
     text_center(p, SW / 2, 330, 21.0, &number, th.text, true);
 
     let keys = ["১", "২", "৩", "৪", "৫", "৬", "৭", "৮", "৯", "*", "০", "#"];
-    keypad_tight(p, 380, &keys, "dial");
+    circular_keypad(p, 380, &keys, "dial");
 
     // Call button.
     disc(p, (SW / 2) as f32, 700.0, 34.0, 0x2FBF71);
@@ -1893,7 +1894,7 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
     if id == "notif_clear" {
         let visible = state.notifications.len().min(3);
         for i in 0..visible {
-            state.emit_dissolve(ui::MARGIN, 446 + (i as i16) * 78, ui::CARD_W, 68);
+            state.emit_dissolve(ui::MARGIN, 466 + (i as i16) * 74, ui::CARD_W, 64);
         }
         state.notifications.clear();
         state.screen = Screen::Home;
@@ -1903,8 +1904,8 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
         let idx: usize = rest.parse().unwrap_or(0);
         if idx < state.notifications.len() {
             state.notifications.remove(idx);
-            let y = 446 + (idx.min(2) as i16) * 78;
-            state.emit_dissolve(ui::MARGIN, y, ui::CARD_W, 68);
+            let y = 466 + (idx.min(2) as i16) * 74;
+            state.emit_dissolve(ui::MARGIN, y, ui::CARD_W, 64);
         }
         return true;
     }
@@ -2839,8 +2840,8 @@ pub fn handle_action(state: &mut SimState, id: &str) -> bool {
         return true;
     }
     if let Some(rest) = id.strip_prefix("theme_") {
-        // 0 light, 1 dark, 2 amoled, 3 auto
-        state.theme_mode = rest.parse::<u8>().unwrap_or(1).min(3);
+        // 0 light, 1 dark, 2 amoled, 3 auto — one table in ui::ThemeMode.
+        state.theme_mode = ui::ThemeMode::from_u8(rest.parse::<u8>().unwrap_or(1)).as_u8();
         state.set_theme_from_mode();
         state.prefs_dirty = true;
         return true;
@@ -2865,7 +2866,9 @@ pub fn drag_slider(state: &mut SimState, x: i16, y: i16) -> bool {
     // (previously only the 34px strip around the track responded).
     match state.screen {
         Screen::ControlCenter => {
-            if (260..334).contains(&y) && (16..=190).contains(&x) {
+            // Brightness split card moved to y 290..358 in the 3.0 pill
+            // layout; the track itself is x 28..178 inside the card.
+            if (290..358).contains(&y) && (16..=190).contains(&x) {
                 let c_ratio = (((x - 28) as f32 / 150.0).clamp(0.0, 1.0) * 100.0) as u8;
                 state.brightness_level = c_ratio.clamp(15, 100);
                 state.prefs_dirty = true;

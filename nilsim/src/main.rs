@@ -53,6 +53,31 @@ use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOption
 const SCREEN_WIDTH: usize = 390;
 const SCREEN_HEIGHT: usize = 796;
 
+/// Supersampling factor for the live window and the art exporter (ADR-0042
+/// addendum). The shell is *drawn* at 390×796 logical coordinates but
+/// *rasterised* into a 780×1592 device buffer — strokes, circles and glyph
+/// coverage are computed at half-logical-pixel precision — then resolved
+/// back to the window size with the existing bilinear `rescale_to`. At
+/// 1× the same code path produced the soft, grey-edged icons users saw:
+/// a 2px anti-aliased stroke on a 390px canvas has nowhere sharper to
+/// land. Logical buffers (tests, the headless walkthrough) keep factor
+/// 1 automatically — `FramePainter::new` derives it from the buffer
+/// length, so no call site changes.
+const SSAA: usize = 2;
+const DEV_WIDTH: usize = SCREEN_WIDTH * SSAA;
+const DEV_HEIGHT: usize = SCREEN_HEIGHT * SSAA;
+
+/// Frame dimensions for a pixel buffer of `len`: the supersampled device
+/// size for a 4× buffer, the logical size otherwise. Used by the screen
+/// transition compositor, which works on raw buffers.
+fn frame_dims(len: usize) -> (usize, usize) {
+    if len == DEV_WIDTH * DEV_HEIGHT {
+        (DEV_WIDTH, DEV_HEIGHT)
+    } else {
+        (SCREEN_WIDTH, SCREEN_HEIGHT)
+    }
+}
+
 // ─── Color Palette (Figma 3D Fluid Purple Glass Theme) ─────────────────────────
 const COLOR_BG: u32 = 0xF4F6FA; // Gallery light background
 const COLOR_DOCK_BG: u32 = 0xFFFFFF; // White dock
@@ -92,26 +117,29 @@ pub(crate) struct Theme {
 }
 
 pub(crate) fn get_theme(pal: ui::Palette) -> Theme {
+    // Mirrors the 3.0 tokens in ui.rs (`surface_alt` = tile). The terminal
+    // and memories renderers read this struct; keep the values in step so
+    // the two shell surfaces never disagree about the ground colour.
     match pal {
         ui::Palette::Dark => Theme {
-            bg: 0x0B0F22,
+            bg: 0x070A19,
             surface: 0x151B33,
-            surface_alt: 0x1E2542,
-            border: 0x2A3152,
+            surface_alt: 0x222B4E,
+            border: 0x2C355A,
             text_high: 0xF4EEE2,
-            text_med: 0xB6B2C4,
+            text_med: 0xB8B4C6,
             text_dim: 0x86839A,
             purple: 0xD9A441,
         },
         ui::Palette::Amoled => Theme {
             bg: 0x000000,
-            surface: 0x0F0F14,
-            surface_alt: 0x16161D,
-            border: 0x24242E,
-            text_high: 0xF4EEE2,
-            text_med: 0xB6B2C4,
+            surface: 0x111218,
+            surface_alt: 0x1B1D28,
+            border: 0x262936,
+            text_high: 0xF7F4EC,
+            text_med: 0xB8B4C6,
             text_dim: 0x86839A,
-            purple: 0xD9A441,
+            purple: 0xE2AE4B,
         },
         ui::Palette::Light => Theme {
             bg: 0xF6F1E6,
@@ -120,7 +148,7 @@ pub(crate) fn get_theme(pal: ui::Palette) -> Theme {
             border: 0xDCD2BF,
             text_high: 0x101528,
             text_med: 0x4A4A5E,
-            text_dim: 0x76707F,
+            text_dim: 0x6A6577,
             purple: 0x8A5B12,
         },
     }
@@ -583,8 +611,16 @@ fn clean_normalize_path(base: &Path, rel: &str) -> PathBuf {
 // ─── Framebuffer Painter ──────────────────────────────────────────────────────
 struct FramePainter<'a> {
     buffer: &'a mut [u32],
+    /// Logical canvas size (390×796). Every layout coordinate in the
+    /// shell is in these units; renderers reading `p.width`/`p.height`
+    /// keep working unchanged at any supersample factor.
     width: usize,
     height: usize,
+    /// Supersample factor derived in `new` from the backing buffer:
+    /// 2 when the buffer holds a 780×1592 device frame, else 1.
+    /// Rasterisers multiply their logical inputs by this factor and
+    /// then work in device pixels; `put_px`/`blend_px` are device-space.
+    pub(crate) ss: usize,
     fonts: &'a FontEngine,
     buttons: Vec<TouchButton>,
     pub(crate) palette: ui::Palette,
@@ -600,10 +636,16 @@ impl<'a> FramePainter<'a> {
         fonts: &'a FontEngine,
         palette: ui::Palette,
     ) -> Self {
+        let ss = if buffer.len() == width * height * SSAA * SSAA {
+            SSAA
+        } else {
+            1
+        };
         FramePainter {
             buffer,
             width,
             height,
+            ss,
             fonts,
             buttons: Vec::new(),
             palette,
@@ -612,29 +654,44 @@ impl<'a> FramePainter<'a> {
         }
     }
 
+    /// Device-frame width in pixels (`width * ss`).
+    pub(crate) fn dev_w(&self) -> usize {
+        self.width * self.ss
+    }
+
+    /// Device-frame height in pixels (`height * ss`).
+    pub(crate) fn dev_h(&self) -> usize {
+        self.height * self.ss
+    }
+
     pub(crate) fn theme(&self) -> Theme {
         get_theme(self.palette)
     }
 
+    /// Write one *device* pixel. Coordinates here are device pixels, not
+    /// logical canvas pixels — the logical-API methods below scale their
+    /// inputs by `ss` and then rasterise in device space, which is where
+    /// the supersampling precision comes from.
     pub(crate) fn put_px(&mut self, x: i16, y: i16, color: u32) {
         if x < 0 || y < 0 {
             return;
         }
         let (x, y) = (x as usize, y as usize);
-        if x < self.width && y < self.height {
-            self.buffer[y * self.width + x] = color;
+        if x < self.dev_w() && y < self.dev_h() {
+            self.buffer[y * self.dev_w() + x] = color;
         }
     }
 
+    /// Alpha-blend one *device* pixel (see `put_px`).
     pub(crate) fn blend_px(&mut self, x: i16, y: i16, color: u32, alpha: u8) {
         if x < 0 || y < 0 {
             return;
         }
         let (x, y) = (x as usize, y as usize);
-        if x >= self.width || y >= self.height {
+        if x >= self.dev_w() || y >= self.dev_h() {
             return;
         }
-        let i = y * self.width + x;
+        let i = y * self.dev_w() + x;
         let d = self.buffer[i];
         let a = alpha as u32;
         let ia = 255 - a;
@@ -645,9 +702,10 @@ impl<'a> FramePainter<'a> {
     }
 
     pub(crate) fn blend_rect(&mut self, x: i16, y: i16, w: u16, h: u16, color: u32, alpha: u8) {
-        for dy in 0..h as i16 {
-            for dx in 0..w as i16 {
-                self.blend_px(x + dx, y + dy, color, alpha);
+        let s = self.ss as i16;
+        for dy in 0..(h as i16 * s) {
+            for dx in 0..(w as i16 * s) {
+                self.blend_px(x * s + dx, y * s + dy, color, alpha);
             }
         }
     }
@@ -666,6 +724,17 @@ impl<'a> FramePainter<'a> {
         if w == 0 || h == 0 {
             return;
         }
+        // Rasterise in device pixels (see `put_px`): scale the logical
+        // rect/radius first, then the existing coverage loop runs at
+        // device precision.
+        let s = self.ss as i16;
+        let (x, y, w, h, r) = (
+            x * s,
+            y * s,
+            (w as i16 * s) as u16,
+            (h as i16 * s) as u16,
+            r * s,
+        );
         let w_i = w as i16;
         let h_i = h as i16;
         let rr = r.min(w_i / 2).min(h_i / 2).max(0);
@@ -714,6 +783,16 @@ impl<'a> FramePainter<'a> {
         if w == 0 || h == 0 || sw == 0 || sh == 0 {
             return;
         }
+        // Device-space destination (see `blend_rounded_rect`); the cover
+        // mapping below then samples the source per device pixel.
+        let s = self.ss as i16;
+        let (x, y, w, h, r) = (
+            x * s,
+            y * s,
+            (w as i16 * s) as u16,
+            (h as i16 * s) as u16,
+            r * s,
+        );
         let wf = w as f32;
         let hf = h as f32;
         let scale = (wf / sw as f32).max(hf / sh as f32);
@@ -790,15 +869,19 @@ impl<'a> FramePainter<'a> {
         }
     }
     fn fill_rect(&mut self, x: i16, y: i16, w: u16, h: u16, color: u32) {
-        for dy in 0..(h as i16) {
+        // Logical rect in, device rect painted (see `put_px`).
+        let s = self.ss as i16;
+        let (x, y, w, h) = (x * s, y * s, w as i16 * s, h as i16 * s);
+        let dev_w = self.dev_w();
+        for dy in 0..h {
             let py = y + dy;
-            if py < 0 || py >= self.height as i16 {
+            if py < 0 || py >= self.dev_h() as i16 {
                 continue;
             }
-            let row_offset = (py as usize) * self.width;
-            for dx in 0..(w as i16) {
+            let row_offset = (py as usize) * dev_w;
+            for dx in 0..w {
                 let px = x + dx;
-                if px >= 0 && px < self.width as i16 {
+                if px >= 0 && px < dev_w as i16 {
                     self.buffer[row_offset + px as usize] = color;
                 }
             }
@@ -809,18 +892,31 @@ impl<'a> FramePainter<'a> {
         if w == 0 || h == 0 {
             return;
         }
+        // Device-space rasterisation (see `blend_rounded_rect`): the
+        // corner coverage below then falls off over one *device* pixel,
+        // which is what makes supersampled card corners land crisply
+        // once the frame is resolved down.
+        let s = self.ss as i16;
+        let (x, y, w, h, r) = (
+            x * s,
+            y * s,
+            (w as i16 * s) as u16,
+            (h as i16 * s) as u16,
+            r * s,
+        );
+        let dev_w = self.dev_w();
         let w_i = w as i16;
         let h_i = h as i16;
         let rr = r.min(w_i / 2).min(h_i / 2).max(0);
         for dy in 0..h_i {
             let py = y + dy;
-            if py < 0 || py >= self.height as i16 {
+            if py < 0 || py >= self.dev_h() as i16 {
                 continue;
             }
-            let row_offset = (py as usize) * self.width;
+            let row_offset = (py as usize) * dev_w;
             for dx in 0..w_i {
                 let px = x + dx;
-                if px < 0 || px >= self.width as i16 {
+                if px < 0 || px >= dev_w as i16 {
                     continue;
                 }
                 let mut cov: u8 = 255;
@@ -918,8 +1014,14 @@ impl<'a> FramePainter<'a> {
             px_size
         };
 
+        // Rasterise at device size (`px_size * ss`) and advance in device
+        // pixels; the return value is converted back to a logical end-x
+        // so layout callers are unaffected. `text_w_ex` stays logical.
+        let ss = self.ss as f32;
+        let dpx = px_size * ss;
         let runs = self.split_script_runs(text);
-        let mut cur_x = x;
+        let mut cur_x = (x as f32 * ss).round() as i16;
+        let start_x_dev = cur_x;
 
         for (run_text, is_bengali) in runs {
             if is_bengali {
@@ -940,7 +1042,7 @@ impl<'a> FramePainter<'a> {
 
                     let glyph_buffer = rustybuzz::shape(&face, &[], buffer);
                     let upem = face.units_per_em() as f32;
-                    let scale = px_size / upem;
+                    let scale = dpx / upem;
 
                     for (info, pos) in glyph_buffer
                         .glyph_infos()
@@ -948,25 +1050,25 @@ impl<'a> FramePainter<'a> {
                         .zip(glyph_buffer.glyph_positions().iter())
                     {
                         let glyph_id = info.glyph_id as u16;
-                        let (metrics, bitmap) = bfont.rasterize_indexed(glyph_id, px_size);
+                        let (metrics, bitmap) = bfont.rasterize_indexed(glyph_id, dpx);
 
                         let x_offset = (pos.x_offset as f32 * scale).round() as i16;
                         let y_offset = (pos.y_offset as f32 * scale).round() as i16;
 
                         let char_x = cur_x + x_offset + metrics.xmin as i16;
-                        let char_y = y
-                            + (px_size as i16 - metrics.ymin as i16 - metrics.height as i16)
+                        let char_y = (y as f32 * ss).round() as i16
+                            + (dpx as i16 - metrics.ymin as i16 - metrics.height as i16)
                             - y_offset;
 
                         for (row, dy) in (0..metrics.height).enumerate() {
                             let py = char_y + dy as i16;
-                            if py < 0 || py >= self.height as i16 {
+                            if py < 0 || py >= self.dev_h() as i16 {
                                 continue;
                             }
-                            let row_offset = (py as usize) * self.width;
+                            let row_offset = (py as usize) * self.dev_w();
                             for (col, dx) in (0..metrics.width).enumerate() {
                                 let px = char_x + dx as i16;
-                                if px >= 0 && px < (self.width as i16 - 4) {
+                                if px >= 0 && px < (self.dev_w() as i16 - 4) {
                                     let alpha = bitmap[row * metrics.width + col];
                                     if alpha > 0 {
                                         let idx = row_offset + px as usize;
@@ -989,19 +1091,20 @@ impl<'a> FramePainter<'a> {
                     if ch == '\n' {
                         break;
                     }
-                    let (metrics, bitmap) = font.rasterize(ch, px_size);
+                    let (metrics, bitmap) = font.rasterize(ch, dpx);
                     let char_x = cur_x + metrics.xmin as i16;
-                    let char_y = y + (px_size as i16 - metrics.ymin as i16 - metrics.height as i16);
+                    let char_y = (y as f32 * ss).round() as i16
+                        + (dpx as i16 - metrics.ymin as i16 - metrics.height as i16);
 
                     for (row, dy) in (0..metrics.height).enumerate() {
                         let py = char_y + dy as i16;
-                        if py < 0 || py >= self.height as i16 {
+                        if py < 0 || py >= self.dev_h() as i16 {
                             continue;
                         }
-                        let row_offset = (py as usize) * self.width;
+                        let row_offset = (py as usize) * self.dev_w();
                         for (col, dx) in (0..metrics.width).enumerate() {
                             let px = char_x + dx as i16;
-                            if px >= 0 && px < (self.width as i16 - 4) {
+                            if px >= 0 && px < (self.dev_w() as i16 - 4) {
                                 let alpha = bitmap[row * metrics.width + col];
                                 if alpha > 0 {
                                     let idx = row_offset + px as usize;
@@ -1010,12 +1113,13 @@ impl<'a> FramePainter<'a> {
                             }
                         }
                     }
-                    cur_x += (metrics.advance_width.round() as i16).max(1);
+                    cur_x += (metrics.advance_width.round() as i16).max(self.ss as i16);
                 }
             }
         }
 
-        cur_x
+        // Back to logical coordinates (see the `cur_x` note above).
+        x + ((cur_x - start_x_dev) as f32 / ss).round() as i16
     }
 
     fn text_width(&self, px_size: f32, text: &str, is_mono: bool) -> i16 {
@@ -2669,16 +2773,14 @@ impl SimState {
 
     /// Apply the persisted theme choice; `auto` follows the local clock.
     /// AMOLED (2) is an explicit OLED power-saving theme, never an auto result.
+    /// The mode word ⇄ `ui::ThemeMode` mapping lives in ui.rs (ADR-0042) so
+    /// the resolver, the picker handler and the prefs file share one table.
     fn set_theme_from_mode(&mut self) {
         let (h, _) = get_ist_time_parts();
-        self.theme_mode = self.theme_mode.min(3);
-        self.amoled = self.theme_mode == 2;
-        self.dark_mode = match self.theme_mode {
-            0 => false,
-            1 | 2 => true,
-            // 3 (and anything unexpected) => auto: 06:00..18:00 light, else dark
-            _ => !(6..18).contains(&h),
-        };
+        let mode = ui::ThemeMode::from_u8(self.theme_mode);
+        self.theme_mode = mode.as_u8();
+        self.amoled = mode == ui::ThemeMode::Amoled;
+        self.dark_mode = mode.resolve(h).is_dark();
     }
 
     /// The resolved palette for painting.
@@ -5202,6 +5304,9 @@ fn draw_circle_outline_aa(
     thickness: f32,
     color: u32,
 ) {
+    // Inputs are logical; rasterise in device pixels (see `put_px`).
+    let s = p.ss as f32;
+    let (cx, cy, r, thickness) = (cx * s, cy * s, r * s, thickness * s);
     let min_x = (cx - r - thickness - 2.0).floor() as i16;
     let max_x = (cx + r + thickness + 2.0).ceil() as i16;
     let min_y = (cy - r - thickness - 2.0).floor() as i16;
@@ -5229,6 +5334,12 @@ fn draw_line_aa(
     thickness: f32,
     color: u32,
 ) {
+    // Inputs are logical; rasterise in device pixels (see `put_px`).
+    // This is the icon path: at ss=2 a 2px logical stroke becomes a 4px
+    // device stroke whose coverage survives the downscale resolve
+    // instead of dissolving into grey at 1×.
+    let s = p.ss as f32;
+    let (x1, y1, x2, y2, thickness) = (x1 * s, y1 * s, x2 * s, y2 * s, thickness * s);
     let min_x = (x1.min(x2) - thickness - 2.0).floor() as i16;
     let max_x = (x1.max(x2) + thickness + 2.0).ceil() as i16;
     let min_y = (y1.min(y2) - thickness - 2.0).floor() as i16;
@@ -5554,7 +5665,9 @@ fn export_ui(
         ("terminal", Screen::AppTerminal),
         ("memories", Screen::AppMemories),
     ];
-    let mut buffer = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+    // Paint supersampled (see SSAA) and resolve to logical size below,
+    // so exported BMPs have the same crisp edges as the live window.
+    let mut buffer = vec![0u32; DEV_WIDTH * DEV_HEIGHT];
     state.pin_input.clear();
     state.lock_error = false;
     state.camera_zoom = "১X".into();
@@ -5574,9 +5687,17 @@ fn export_ui(
                     FramePainter::new(&mut buffer, SCREEN_WIDTH, SCREEN_HEIGHT, fonts, pal);
                 paint_screen(&mut painter, state);
             }
+            let resolved = rescale_to(
+                &buffer,
+                DEV_WIDTH,
+                DEV_HEIGHT,
+                SCREEN_WIDTH,
+                SCREEN_HEIGHT,
+                get_theme(pal).bg,
+            );
             save_bmp(
                 &out_dir.join(format!("{}-{}.bmp", name, pal.name())),
-                &buffer,
+                &resolved,
                 SCREEN_WIDTH,
                 SCREEN_HEIGHT,
             );
@@ -5616,9 +5737,17 @@ fn export_ui(
                 FramePainter::new(&mut buffer, SCREEN_WIDTH, SCREEN_HEIGHT, fonts, dark);
             paint_screen(&mut painter, state);
         }
+        let resolved = rescale_to(
+            &buffer,
+            DEV_WIDTH,
+            DEV_HEIGHT,
+            SCREEN_WIDTH,
+            SCREEN_HEIGHT,
+            get_theme(dark).bg,
+        );
         save_bmp(
             &out_dir.join(format!("{name}.bmp")),
-            &buffer,
+            &resolved,
             SCREEN_WIDTH,
             SCREEN_HEIGHT,
         );
@@ -7202,10 +7331,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let mut buffer: Vec<u32> = vec![COLOR_BG; SCREEN_WIDTH * SCREEN_HEIGHT];
+    // Device frame at SSAA resolution; the painter derives its factor
+    // from this buffer's length (see FramePainter::new).
+    let mut buffer: Vec<u32> = vec![COLOR_BG; DEV_WIDTH * DEV_HEIGHT];
 
     let mut window = Window::new(
-        "OnuronOS 2.0 — নীল-শাঁখা · HarmonyUX",
+        "OnuronOS 3.0 — নীল-শাঁখা প্রো · HarmonyUX",
         SCREEN_WIDTH,
         SCREEN_HEIGHT,
         WindowOptions {
@@ -7510,18 +7641,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_painted_screen = state.screen.clone();
     let mut prev_display_raw: Vec<u32> = Vec::new();
     let mut active_transition: Option<ScreenTransition> = None;
-    let mut composited_buf: Vec<u32> = vec![COLOR_BG; SCREEN_WIDTH * SCREEN_HEIGHT];
+    let mut composited_buf: Vec<u32> = vec![COLOR_BG; DEV_WIDTH * DEV_HEIGHT];
     let mut control_return_screen: Screen = Screen::Home;
     let mut control_backdrop_raw: Vec<u32> = Vec::new();
-    let mut overlay_preview_buf: Vec<u32> = vec![COLOR_BG; SCREEN_WIDTH * SCREEN_HEIGHT];
+    let mut overlay_preview_buf: Vec<u32> = vec![COLOR_BG; DEV_WIDTH * DEV_HEIGHT];
     let mut overlay_preview_screen: Option<Screen> = None;
     let mut suppress_next_auto_transition = false;
     let mut live_drag_kind = LiveDragKind::None;
     let mut live_drag_progress: f32 = 0.0;
 
     println!(
-        "[OK] Simulator running at {}x{} with Onuron OS & Alap Engine.",
-        SCREEN_WIDTH, SCREEN_HEIGHT
+        "[OK] Simulator running at {}x{} ({}x supersampled) with Onuron OS & Alap Engine.",
+        SCREEN_WIDTH, SCREEN_HEIGHT, SSAA
     );
 
     while window.is_open() && !state.exit_requested {
@@ -8174,7 +8305,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     buffer.clone(),
                                     drag_prog,
                                 ));
-                            } else if overlay_preview_buf.len() == SCREEN_WIDTH * SCREEN_HEIGHT {
+                            } else if overlay_preview_buf.len() == DEV_WIDTH * DEV_HEIGHT {
                                 active_transition = Some(ScreenTransition::new(
                                     TransitionKind::ControlClose,
                                     overlay_preview_buf.clone(),
@@ -8201,13 +8332,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     drag_prog,
                                 ));
                             } else {
-                                let bg =
-                                    if control_backdrop_raw.len() == SCREEN_WIDTH * SCREEN_HEIGHT {
-                                        control_backdrop_raw.clone()
-                                    } else {
-                                        overlay_preview_buf.clone()
-                                    };
-                                if bg.len() == SCREEN_WIDTH * SCREEN_HEIGHT {
+                                let bg = if control_backdrop_raw.len() == DEV_WIDTH * DEV_HEIGHT {
+                                    control_backdrop_raw.clone()
+                                } else {
+                                    overlay_preview_buf.clone()
+                                };
+                                if bg.len() == DEV_WIDTH * DEV_HEIGHT {
                                     active_transition = Some(ScreenTransition::new(
                                         TransitionKind::ControlOpen,
                                         bg,
@@ -8226,7 +8356,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     buffer.clone(),
                                     drag_prog,
                                 ));
-                            } else if overlay_preview_buf.len() == SCREEN_WIDTH * SCREEN_HEIGHT {
+                            } else if overlay_preview_buf.len() == DEV_WIDTH * DEV_HEIGHT {
                                 active_transition = Some(ScreenTransition::new(
                                     TransitionKind::DrawerClose,
                                     overlay_preview_buf.clone(),
@@ -8244,7 +8374,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     buffer.clone(),
                                     drag_prog,
                                 ));
-                            } else if overlay_preview_buf.len() == SCREEN_WIDTH * SCREEN_HEIGHT {
+                            } else if overlay_preview_buf.len() == DEV_WIDTH * DEV_HEIGHT {
                                 active_transition = Some(ScreenTransition::new(
                                     TransitionKind::DrawerOpen,
                                     overlay_preview_buf.clone(),
@@ -8535,7 +8665,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // 6. Composite active screen transition or live finger-follow drag
         if state.screen != last_painted_screen {
-            if prev_display_raw.len() == SCREEN_WIDTH * SCREEN_HEIGHT {
+            if prev_display_raw.len() == DEV_WIDTH * DEV_HEIGHT {
                 composited_buf.copy_from_slice(&prev_display_raw);
             } else {
                 composited_buf.copy_from_slice(&buffer);
@@ -8558,7 +8688,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 LiveDragKind::None => unreachable!(),
             };
             let use_cached_backdrop = live_drag_kind == LiveDragKind::ControlPullUp
-                && control_backdrop_raw.len() == SCREEN_WIDTH * SCREEN_HEIGHT;
+                && control_backdrop_raw.len() == DEV_WIDTH * DEV_HEIGHT;
             if !use_cached_backdrop && overlay_preview_screen.as_ref() != Some(&target_overlay) {
                 let saved_scroll = state.scroll_y;
                 let saved_screen = state.screen.clone();
@@ -8639,13 +8769,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         apply_theme_and_brightness(&mut composited_buf, state.dark_mode, state.brightness_level);
 
-        if present_w == SCREEN_WIDTH && present_h == SCREEN_HEIGHT {
-            window.update_with_buffer(&composited_buf, SCREEN_WIDTH, SCREEN_HEIGHT)?;
+        // Supersample resolve: the composited frame is DEV_WIDTH×DEV_HEIGHT;
+        // present it through the bilinear letterbox resampler (780→390 on
+        // a 1× window, 780→window-client-rect under Windows DPI scaling).
+        // That downscale is the SSAA resolve — it is what turns the 2px
+        // logical strokes rasterised at 2× into crisp weights instead of
+        // the old 1× grey mush.
+        if present_w == DEV_WIDTH && present_h == DEV_HEIGHT {
+            window.update_with_buffer(&composited_buf, DEV_WIDTH, DEV_HEIGHT)?;
         } else {
             let scaled = rescale_to(
                 &composited_buf,
-                SCREEN_WIDTH,
-                SCREEN_HEIGHT,
+                DEV_WIDTH,
+                DEV_HEIGHT,
                 present_w,
                 present_h,
                 get_theme(state.palette()).bg,
@@ -9629,21 +9765,23 @@ fn composite_zoom_layer(
     bg_buf: &[u32],
     fg_buf: &[u32],
     out: &mut [u32],
+    w: usize,
+    h: usize,
     bg_dim_256: u32,
     scale: f32,
     alpha_256: u32,
 ) {
-    let sw = SCREEN_WIDTH as i32;
-    let sh = SCREEN_HEIGHT as i32;
+    let sw = w as i32;
+    let sh = h as i32;
     let cx = sw / 2;
     let cy = sh / 2;
     let inv_fp = ((1.0 / scale.max(0.1)) * 65536.0).round() as i32;
     for y in 0..sh {
         let sy_fp = (cy << 16) + (y - cy) * inv_fp;
         let sy = sy_fp >> 16;
-        let row = y as usize * SCREEN_WIDTH;
+        let row = y as usize * w;
         if sy >= 0 && sy < sh {
-            let src_row = sy as usize * SCREEN_WIDTH;
+            let src_row = sy as usize * w;
             for x in 0..sw {
                 let bg = dim_px(bg_buf[row + x as usize], bg_dim_256);
                 let sx_fp = (cx << 16) + (x - cx) * inv_fp;
@@ -9656,7 +9794,7 @@ fn composite_zoom_layer(
                 }
             }
         } else {
-            for x in 0..SCREEN_WIDTH {
+            for x in 0..w {
                 out[row + x] = dim_px(bg_buf[row + x], bg_dim_256);
             }
         }
@@ -9667,22 +9805,24 @@ fn composite_vertical_layer(
     bg_buf: &[u32],
     fg_buf: &[u32],
     out: &mut [u32],
+    w: usize,
+    h: usize,
     bg_dim_256: u32,
     offset_y: i32,
     alpha_256: u32,
 ) {
-    let sh = SCREEN_HEIGHT as i32;
+    let sh = h as i32;
     for y in 0..sh {
-        let row = y as usize * SCREEN_WIDTH;
+        let row = y as usize * w;
         let src_y = y - offset_y;
         if src_y >= 0 && src_y < sh {
-            let src_row = src_y as usize * SCREEN_WIDTH;
-            for x in 0..SCREEN_WIDTH {
+            let src_row = src_y as usize * w;
+            for x in 0..w {
                 let bg = dim_px(bg_buf[row + x], bg_dim_256);
                 out[row + x] = mix_px(bg, fg_buf[src_row + x], alpha_256);
             }
         } else {
-            for x in 0..SCREEN_WIDTH {
+            for x in 0..w {
                 out[row + x] = dim_px(bg_buf[row + x], bg_dim_256);
             }
         }
@@ -9690,7 +9830,10 @@ fn composite_vertical_layer(
 }
 
 fn composite_transition(kind: TransitionKind, prev: &[u32], curr: &[u32], out: &mut [u32], t: f32) {
-    let n = SCREEN_WIDTH * SCREEN_HEIGHT;
+    // Frame size follows the buffers: logical in tests/walkthrough,
+    // supersampled device size in the live loop (see SSAA).
+    let (w, h) = frame_dims(out.len());
+    let n = w * h;
     if prev.len() < n || curr.len() < n || out.len() < n {
         let len = out.len().min(curr.len());
         out[..len].copy_from_slice(&curr[..len]);
@@ -9702,45 +9845,45 @@ fn composite_transition(kind: TransitionKind, prev: &[u32], curr: &[u32], out: &
             let bg_dim = ((1.0 - 0.38 * t) * 256.0).round() as u32;
             let scale = 0.84 + 0.16 * t;
             let alpha = ((t * 1.35).clamp(0.0, 1.0) * 256.0).round() as u32;
-            composite_zoom_layer(prev, curr, out, bg_dim, scale, alpha);
+            composite_zoom_layer(prev, curr, out, w, h, bg_dim, scale, alpha);
         }
         TransitionKind::ZoomClose => {
             let bg_dim = ((0.62 + 0.38 * t) * 256.0).round() as u32;
             let scale = 1.0 - 0.12 * t;
             let alpha = ((1.0 - t).powf(0.85).clamp(0.0, 1.0) * 256.0).round() as u32;
-            composite_zoom_layer(curr, prev, out, bg_dim, scale, alpha);
+            composite_zoom_layer(curr, prev, out, w, h, bg_dim, scale, alpha);
         }
         TransitionKind::ControlOpen => {
             let bg_dim = ((1.0 - 0.45 * t) * 256.0).round() as u32;
-            let offset_y = -((1.0 - t) * SCREEN_HEIGHT as f32).round() as i32;
+            let offset_y = -((1.0 - t) * h as f32).round() as i32;
             let alpha = ((0.35 + 0.65 * t).clamp(0.0, 1.0) * 256.0).round() as u32;
-            composite_vertical_layer(prev, curr, out, bg_dim, offset_y, alpha);
+            composite_vertical_layer(prev, curr, out, w, h, bg_dim, offset_y, alpha);
         }
         TransitionKind::ControlClose => {
             let bg_dim = ((0.55 + 0.45 * t) * 256.0).round() as u32;
-            let offset_y = -(t * SCREEN_HEIGHT as f32).round() as i32;
+            let offset_y = -(t * h as f32).round() as i32;
             let alpha = ((1.0 - t * 0.65).clamp(0.0, 1.0) * 256.0).round() as u32;
-            composite_vertical_layer(curr, prev, out, bg_dim, offset_y, alpha);
+            composite_vertical_layer(curr, prev, out, w, h, bg_dim, offset_y, alpha);
         }
         TransitionKind::DrawerOpen => {
             let bg_dim = ((1.0 - 0.42 * t) * 256.0).round() as u32;
-            let offset_y = ((1.0 - t) * (SCREEN_HEIGHT as f32 * 0.72)).round() as i32;
+            let offset_y = ((1.0 - t) * (h as f32 * 0.72)).round() as i32;
             let alpha = ((t * 1.25).clamp(0.0, 1.0) * 256.0).round() as u32;
-            composite_vertical_layer(prev, curr, out, bg_dim, offset_y, alpha);
+            composite_vertical_layer(prev, curr, out, w, h, bg_dim, offset_y, alpha);
         }
         TransitionKind::DrawerClose => {
             let bg_dim = ((0.58 + 0.42 * t) * 256.0).round() as u32;
-            let offset_y = (t * (SCREEN_HEIGHT as f32 * 0.72)).round() as i32;
+            let offset_y = (t * (h as f32 * 0.72)).round() as i32;
             let alpha = ((1.0 - t * 1.2).clamp(0.0, 1.0) * 256.0).round() as u32;
-            composite_vertical_layer(curr, prev, out, bg_dim, offset_y, alpha);
+            composite_vertical_layer(curr, prev, out, w, h, bg_dim, offset_y, alpha);
         }
         TransitionKind::PushSlide => {
-            let sw = SCREEN_WIDTH as i32;
+            let sw = w as i32;
             let curr_x = ((1.0 - t) * sw as f32).round() as i32;
             let para_x = -(t * (sw as f32 * 0.28)).round() as i32;
             let bg_dim = ((1.0 - 0.35 * t) * 256.0).round() as u32;
-            for y in 0..SCREEN_HEIGHT {
-                let row = y * SCREEN_WIDTH;
+            for y in 0..h {
+                let row = y * w;
                 for x in 0..sw {
                     if x >= curr_x {
                         let sx = (x - curr_x).clamp(0, sw - 1) as usize;
@@ -9749,7 +9892,7 @@ fn composite_transition(kind: TransitionKind, prev: &[u32], curr: &[u32], out: &
                         let px = (x - para_x).clamp(0, sw - 1) as usize;
                         let mut bg = dim_px(prev[row + px], bg_dim);
                         let dist = curr_x - x;
-                        if dist <= 6 {
+                        if dist <= 6 * (w / SCREEN_WIDTH) as i32 {
                             bg = dim_px(bg, (180 + dist as u32 * 12).min(256));
                         }
                         out[row + x as usize] = bg;
@@ -9758,12 +9901,12 @@ fn composite_transition(kind: TransitionKind, prev: &[u32], curr: &[u32], out: &
             }
         }
         TransitionKind::PopSlide => {
-            let sw = SCREEN_WIDTH as i32;
+            let sw = w as i32;
             let prev_x = (t * sw as f32).round() as i32;
             let para_x = -((1.0 - t) * (sw as f32 * 0.28)).round() as i32;
             let bg_dim = ((0.65 + 0.35 * t) * 256.0).round() as u32;
-            for y in 0..SCREEN_HEIGHT {
-                let row = y * SCREEN_WIDTH;
+            for y in 0..h {
+                let row = y * w;
                 for x in 0..sw {
                     if x >= prev_x {
                         let sx = (x - prev_x).clamp(0, sw - 1) as usize;
@@ -9772,7 +9915,7 @@ fn composite_transition(kind: TransitionKind, prev: &[u32], curr: &[u32], out: &
                         let px = (x - para_x).clamp(0, sw - 1) as usize;
                         let mut bg = dim_px(curr[row + px], bg_dim);
                         let dist = prev_x - x;
-                        if dist <= 6 {
+                        if dist <= 6 * (w / SCREEN_WIDTH) as i32 {
                             bg = dim_px(bg, (180 + dist as u32 * 12).min(256));
                         }
                         out[row + x as usize] = bg;
@@ -9782,9 +9925,9 @@ fn composite_transition(kind: TransitionKind, prev: &[u32], curr: &[u32], out: &
         }
         TransitionKind::UnlockUp => {
             let bg_dim = ((0.60 + 0.40 * t) * 256.0).round() as u32;
-            let offset_y = -(t * (SCREEN_HEIGHT as f32 * 0.55)).round() as i32;
+            let offset_y = -(t * (h as f32 * 0.55)).round() as i32;
             let alpha = ((1.0 - t * 1.25).clamp(0.0, 1.0) * 256.0).round() as u32;
-            composite_vertical_layer(curr, prev, out, bg_dim, offset_y, alpha);
+            composite_vertical_layer(curr, prev, out, w, h, bg_dim, offset_y, alpha);
         }
         TransitionKind::CrossFade => {
             let alpha = (t * 256.0).round() as u32;
@@ -10010,7 +10153,7 @@ mod tests {
     #[test]
     fn test_particle_emitter_renders_alpha_blended_dots() {
         let fonts = FontEngine::load();
-        let mut buf = vec![0x0B0F22u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        let mut buf = vec![0x070A19u32; SCREEN_WIDTH * SCREEN_HEIGHT];
         let mut emitter = ui::ParticleEmitter::new();
         emitter.spawn_rect(
             16,
@@ -10033,11 +10176,67 @@ mod tests {
             );
             emitter.render(&mut painter);
         }
-        let changed = buf.iter().filter(|&&px| px != 0x0B0F22).count();
+        let changed = buf.iter().filter(|&&px| px != 0x070A19).count();
         assert!(
             changed > 50,
             "expected rendered particle pixels, got {}",
             changed
+        );
+    }
+
+    #[test]
+    fn supersampled_render_resolves_to_crisper_edges_than_1x() {
+        // The 1× icon problem (ADR-0042 addendum): a 2px logical stroke
+        // anti-aliased on a 390px canvas dissolves into grey. Painting
+        // the same strokes into a 2× device buffer and resolving down
+        // must land on different, richer edge values — same image,
+        // sharper weights.
+        let fonts = FontEngine::load();
+        let paint = |buf: &mut [u32], expect_ss: usize| {
+            let mut p =
+                FramePainter::new(buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, ui::Palette::Dark);
+            assert_eq!(p.ss, expect_ss);
+            ui::icon(&mut p, "phone", 195.0, 398.0, 220.0, 0xFFFFFF);
+            ui::icon(&mut p, "chat", 195.0, 398.0, 220.0, 0xD9A441);
+            // Glyph coverage takes the same device-space path.
+            p.draw_text_smooth(120, 600, 20.0, "অনুরণ", 0xFFFFFF, false);
+        };
+        let mut buf1x = vec![0x000000u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        paint(&mut buf1x, 1);
+        let mut buf2x = vec![0x000000u32; DEV_WIDTH * DEV_HEIGHT];
+        paint(&mut buf2x, SSAA);
+        let resolved = rescale_to(
+            &buf2x,
+            DEV_WIDTH,
+            DEV_HEIGHT,
+            SCREEN_WIDTH,
+            SCREEN_HEIGHT,
+            0x000000,
+        );
+        assert_eq!(resolved.len(), buf1x.len());
+        let differing = buf1x.iter().zip(&resolved).filter(|(a, b)| a != b).count();
+        assert!(
+            differing > 0,
+            "2x-downscaled render must differ from the 1x render (SSAA inactive?)"
+        );
+        assert!(
+            differing < buf1x.len() / 20,
+            "2x render should be the same image with crisper edges, got {differing} differing px"
+        );
+        // Edge richness: distinct colours in the icon's bounding region.
+        let distinct = |buf: &[u32]| {
+            let mut seen = std::collections::HashSet::new();
+            for y in 298..498 {
+                for x in 95..295 {
+                    seen.insert(buf[y * SCREEN_WIDTH + x]);
+                }
+            }
+            seen.len()
+        };
+        let (d1, d2) = (distinct(&buf1x), distinct(&resolved));
+        assert!(
+            d2 > d1,
+            "supersampled edges should carry more intermediate values: 1x={d1} 2x={d2}"
         );
     }
 
