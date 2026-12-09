@@ -2493,8 +2493,68 @@ fn draw_notifications(sink: &mut Sink, state: &AppState) {
 }
 
 // ─── Main Loop ────────────────────────────────────────────────────────────────
+/// `onuron.shell_ipc_probe=1` is a QEMU/bring-up hook: before the UI loop it
+/// talks to the daemons the shell really uses, through the same client
+/// libraries, and prints the outcome.
+///
+/// This is what proves client-side SELinux peer rules. A path that exists is not
+/// a path that may be used: the shell runs as `nilshell_t` and a wrong or
+/// missing `connectto` rule fails here (and logs an AVC), not on a user's first
+/// tap. The strict accessors are used on purpose -- the infallible ones return a
+/// simulated payload and would report success for a denied socket.
+fn shell_ipc_probe_if_requested() {
+    let Ok(cmdline) = fs::read_to_string("/proc/cmdline") else {
+        return;
+    };
+    if !cmdline
+        .split_ascii_whitespace()
+        .any(|token| token == "onuron.shell_ipc_probe=1")
+    {
+        return;
+    }
+    // The shell and powerd/netd start in parallel, so the first attempt can
+    // beat the daemon's bind. Retry for a bounded window instead of reporting a
+    // service as unreachable before it has had a chance to listen.
+    let wait = |mut attempt: Box<dyn FnMut() -> Result<(), String>>| -> Result<(), String> {
+        let mut last = String::from("no attempt");
+        for _ in 0..20 {
+            match attempt() {
+                Ok(()) => return Ok(()),
+                Err(e) => last = e,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        Err(last)
+    };
+    match wait(Box::new(|| {
+        nilpower::PowerClient::try_battery_info().map(|_| ())
+    })) {
+        Ok(()) => println!("SHELL IPC: power=ok"),
+        Err(e) => println!("SHELL IPC: power=fail {e}"),
+    }
+    match wait(Box::new(|| nilnet::NetClient::try_state().map(|_| ()))) {
+        Ok(()) => println!("SHELL IPC: net=ok"),
+        Err(e) => println!("SHELL IPC: net=fail {e}"),
+    }
+    match wait(Box::new(|| {
+        nilbus_client::SoftBusClient::get_nearby_peers().map(|_| ())
+    })) {
+        Ok(()) => println!("SHELL IPC: bus=ok"),
+        Err(e) => println!("SHELL IPC: bus=fail {e}"),
+    }
+    // The notification client is fire-and-forget (it ignores a connect failure
+    // and still writes the local store), so there is no result to print; the
+    // call still exercises `connectto` and a denial would be logged as an AVC.
+    let _ = nilnotify::NotificationClient::post(
+        "boot-check",
+        "selinux ipc probe",
+        "notification path exercised",
+    );
+}
+
 fn main() {
     let _ = nilsd::notify_ready("nilshell", None);
+    shell_ipc_probe_if_requested();
     let mut sink = Sink::new();
     let mut state = AppState::load();
     let mut settings_in_section: Option<usize> = None;

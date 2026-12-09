@@ -40,8 +40,10 @@ fn probe(path: &str) -> Result<(), String> {
     use std::os::unix::net::UnixStream;
 
     let mut stream = UnixStream::connect(path).map_err(|e| format!("connect: {e}"))?;
+    // A guest under QEMU can be slow to answer the first frame (a daemon may
+    // still be finishing its own start-up work), so wait longer than a UI would.
     stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
+        .set_read_timeout(Some(Duration::from_secs(10)))
         .map_err(|e| format!("timeout: {e}"))?;
 
     Frame::new(MessageType::Ping, 1, Vec::new())

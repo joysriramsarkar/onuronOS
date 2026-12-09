@@ -840,24 +840,38 @@ generated `file_contexts`. Rules:
   `init_t` is allowed and silent. Socket-activated services never run during a
   boot, so the gate connects to them with `onuron.activate=<names>` and a real
   client (`tools/nilipcprobe`) that requires a framed Ping/Pong.
-- **An activation listener is labelled when it is created.** PID 1 writes
-  `/proc/self/attr/sockcreate` before `bind` (type comes from `socket_label` in
-  `etc/nilos/services.toml`) and clears it afterwards; unlabelled, the socket is
-  `init_t` and the daemon's `accept()` is a cross-domain denial. The policy
-  grants create/bind/connectto to PID 1, accept/read/write to the owning domain,
-  and nothing else. Write the attribute with a plain write-only open
-  (`OpenOptions`), never `fs::write`: `O_CREAT|O_TRUNC` on a procfs attribute
-  makes the kernel take the `CAP_DAC_OVERRIDE` path and logs a `dac_override`
-  denial for PID 1. A socket-activated daemon must use
+- **An activation listener is labelled when it is created, and belongs to the
+  daemon.** PID 1 writes `/proc/self/attr/sockcreate` before `bind` (type comes
+  from `socket_label` in `etc/nilos/services.toml`) and clears it afterwards;
+  unlabelled, the socket is `init_t` and the daemon's `accept()` is a
+  cross-domain denial. The policy grants create/bind/connectto to PID 1,
+  accept/read/write to the owning domain, and nothing else. Write the attribute
+  with a plain write-only open (`OpenOptions`), never `fs::write`: `O_CREAT|O_TRUNC`
+  on a procfs attribute makes the kernel take the `CAP_DAC_OVERRIDE` path and
+  logs a `dac_override` denial for PID 1. A socket-activated daemon must use
   `nilsd::first_listener_or_bind()`; a plain `bind()` unlinks PID 1's listener
-  and drops the connection that triggered activation.
+  and drops the connection that triggered activation, and the passed descriptor
+  is `O_NONBLOCK` for the supervisor's poll, so the daemon must switch it back
+  to blocking or its accept loop spins on `WouldBlock`.
+- **A confined client needs its own `connectto`.** A path existing is not
+  permission to use it, and the shell's infallible accessors (`battery_info`,
+  `state`) hide a denial behind a simulated payload. Grant
+  `nilshell_t -> powerd_t/netd_t/nilbus_t` (roughly: the server domain, because
+  a daemon that binds its own socket labels it with its own SID) and
+  `nilshell_t -> notifyd_sock_t` for notifyd, which still runs as `init_t` and
+  is labelled so the client does not get `connectto init_t`. Prove it with
+  `onuron.shell_ipc_probe=1` and the strict accessors (`try_battery_info`,
+  `try_state`), never by pointing at a path check.
+- **A lazy daemon's first client can beat its bind.** The shell and powerd/netd
+  start in parallel, and nilttsd used to bind only after its greeting synthesis;
+  a single connect attempt reports a running service as unreachable and a 3 s
+  read timeout expires on a service that is up. Bind before doing slow work,
+  report ready after binding, and let a probe retry within a bounded window.
 - **One mutex guard per `println!`.** `btd` hung in its first real start because
   `manager.lock().unwrap()` appeared twice in one `println!`; the temporary
   guard lives to the end of the statement, so the second lock deadlocked. A
   never-started socket-activated daemon can carry a startup deadlock for a long
-  time — the boot gate that starts it is what found this. `nilttsd` still
-  advertises `/run/nilos/tts.sock` without ever binding; that is a known defect,
-  not a working service.
+  time — the boot gate that starts it is what found this.
 - Boot order is label → load → setcon → enforce, all fail-closed in `nilinit`.
   Labeling (`tools/nilselinux`) must run **before** the policy exists; after
   load the kernel gives PID 1 `kernel_t`, so `nilinit` writes

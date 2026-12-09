@@ -157,16 +157,47 @@ I/O on it, and nothing else may.
 The gate does not stop at "the service started": `tools/nilipcprobe` connects,
 sends a framed `Ping` and requires a `Pong` (`--require-ipc`). That exercises
 `connectto` (client → listener SID), `accept` and `read`/`write` (daemon → its
-own socket type) instead of assuming them. The four confined activation sockets
-answer correctly with zero denials.
+own socket type) instead of assuming them. Five activation sockets answer
+correctly with zero denials, including `nilttsd`.
 
-The three daemons that used to `bind()` unconditionally (`camerad`, `btd`,
-`nilandroidd`) now call `nilsd::first_listener_or_bind()`, which uses the passed
-descriptor when `LISTEN_FDS` is set. Before that they unlinked PID 1's listener
-and bound a new one, so the first activation connection was queued on a socket
-nobody served.
+### 8. A confined client needs its own rule
 
-### 8. What the first real runs found
+The shell is the first confined client. `nilshell_t` may `connectto` exactly
+the sockets it uses from source -- `powerd_t`, `netd_t`, `nilbus_t` (each daemon
+binds its own socket, so the listener carries that domain) and the separately
+labelled `notifyd_sock_t` (notifyd still runs as `init_t`, and granting
+`connectto init_t` would cover every PID 1 socket). A path existing is not
+permission to use it, and the shell's own infallible accessors would hide a
+denial behind a simulated payload, so `onuron.shell_ipc_probe=1` makes the shell
+call the real clients with the strict accessors (`try_battery_info`,
+`try_state`, `get_nearby_peers`) and print `SHELL IPC: power|net|bus=ok`. The
+gate requires `ok` for all three.
+
+`nilttsd` used to advertise `/run/nilos/tts.sock` without ever binding it: a
+client that connected triggered activation, was handed the descriptor, and hung
+forever. It now serves the socket it advertises -- `Ping`/`Pong`, a status
+request, and a `Custom(0x0F01) Speak` that returns phonemes, sample count and a
+cached WAV path -- with the standard IPC authorization. Its greeting synthesis
+runs *after* the bind, because the client had been timing out on a service that
+was already running.
+
+### 9. What the next real runs found
+
+- **A socket-activated listener is non-blocking.** The supervisor polls its copy
+  with a zero timeout, so the descriptor is `O_NONBLOCK`; a daemon that took it
+  and called `incoming()` got `WouldBlock` forever -- a busy spin, and for
+  `telephonyd` a printed "Error accepting connection" that looked like a client
+  failure. `nilsd::first_listener_or_bind()` now sets it blocking again: the
+  daemon owns the accept loop, the supervisor only polls.
+- **`nilttsd`'s work can outlast a client's patience.** Binding after the
+  greeting synthesis meant the first request timed out (3 s) on a running
+  service. Bind and report ready first, synthesize afterwards.
+- **A client can start before its server's socket exists.** The shell and
+  `powerd`/`netd` start in parallel; a single probe attempt reported "not
+  reachable" for a daemon that was about to bind. The probe waits (bounded) and
+  reports the last error instead of guessing.
+
+### 10. What the first SELinux runs found
 
 - **A socket-activated service does not run at boot at all.** `camerad`,
   `telephonyd`, `btd`, `nilupd`, `notifyd`, `nilimed`, `nilttsd`, `nilandroidd`
@@ -180,11 +211,6 @@ nobody served.
   `/proc/self/attr/sockcreate` with `O_CREAT|O_TRUNC` makes the kernel take the
   `CAP_DAC_OVERRIDE` path and log a `capability { dac_override }` denial for PID
   1. libselinux opens it write-only; `nilinit` does the same.
-- **`nilttsd` advertises a socket it never serves.** It declares
-  `socket_activation = "/run/nilos/tts.sock"` but its `main()` never binds or
-  accepts anything. A client connecting there triggers activation, receives the
-  descriptor, and hangs; this is a real defect to fix (or remove the entry) and
-  is why the gate only claims the four sockets it probes.
 
 ## Alternatives considered
 
@@ -207,11 +233,12 @@ nobody served.
   rest report `init_t`, and the boot log lists them. "Zero AVC" proves the policy
   and boot path for what actually ran, not full per-service confinement.
 - Socket activation and socket peer rules are exercised by the boot gate for the
-  four confined activation sockets (labelled listener, `connectto`, `accept`,
-  framed Ping/Pong). The same is not yet true for a confined *client* talking to
-  a daemon (the shell is `nilshell_t` and does not open these sockets), for the
-  unconfined activated daemons, or for `nilttsd`, which advertises a socket it
-  never serves.
+  five confined/activation sockets (labelled listener, `connectto`, `accept`,
+  framed Ping/Pong) and for the shell's client path to `powerd`, `netd` and
+  `nilbus` (`SHELL IPC: ...=ok`). The shell's notification connect is
+  source-derived but not asserted (the client is fire-and-forget), a confined
+  app domain talking to the other daemons is not covered, and the unconfined
+  activated daemons still run as `init_t`.
 - `rootfstype=tmpfs` is required for the QEMU initramfs: the default `rootfs`
   (ramfs) does not support `security.selinux` xattrs, so labeling cannot work
   there. A device root filesystem (ext4) uses `fs_use_xattr` and needs an

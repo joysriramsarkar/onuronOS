@@ -147,6 +147,9 @@
 (type camerad_sock_t)
 (type telephonyd_sock_t)
 (type btd_sock_t)
+;; notifyd keeps running as init_t for now, but its socket is labelled so a
+;; confined client can be granted that socket instead of all of init_t.
+(type notifyd_sock_t)
 (type nilos_user_data_t)
 (type net_conf_t)
 (type input_dev_t)
@@ -182,6 +185,7 @@
 (roletype object_r camerad_sock_t)
 (roletype object_r telephonyd_sock_t)
 (roletype object_r btd_sock_t)
+(roletype object_r notifyd_sock_t)
 (roletype object_r nilos_user_data_t)
 (roletype object_r net_conf_t)
 (roletype object_r input_dev_t)

@@ -159,6 +159,19 @@
 (allow init_t telephonyd_sock_t (unix_stream_socket (connectto)))
 (allow init_t btd_sock_t (unix_stream_socket (connectto)))
 
+;; --- client-side peer rules -------------------------------------------------
+;; The shell is a real client of these daemons (shell/src/main.rs uses the
+;; nilpower/nilnet/nilbus/nilnotify clients). A path existing is not permission
+;; to use it: each grant names the exact server socket type.
+(allow nilshell_t powerd_t (unix_stream_socket (connectto)))
+(allow nilshell_t netd_t (unix_stream_socket (connectto)))
+(allow nilshell_t nilbus_t (unix_stream_socket (connectto)))
+;; notifyd still runs as init_t, so its listener is labelled notifyd_sock_t and
+;; the client needs only that socket, not every init_t socket.
+(allow init_t notifyd_sock_t (unix_stream_socket (create bind listen getattr getopt)))
+(allow init_t notifyd_sock_t (unix_stream_socket (accept read write getattr getopt setopt)))
+(allow nilshell_t notifyd_sock_t (unix_stream_socket (connectto)))
+
 ;; --- per-domain process rules ----------------------------------------------
 ;; Threads and children are created with clone/fork; readiness and restart
 ;; handling use signals. No domain may ptrace another (permission not declared).
