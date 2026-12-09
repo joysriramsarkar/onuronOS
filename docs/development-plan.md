@@ -209,10 +209,12 @@ Tasks:
 
 - [x] P0-5.1 Argon2id key derivation (ADR-0027): PIN records
       `v2$argon2id$m=19456,t=2,p=1$salt$hash`, versioned `nilkeyd` wrapped-key
-      KDF (`kdf`/`kdf_params`), `nilpkg` `enc3$`; v1/PBKDF2/plaintext records
-      verify once and migrate; parameters are bounds-checked before derivation;
-      the RFC 9106 vector is a test. Failed-attempt backoff is capped and wired
-      into the lockscreen.
+      KDF (`kdf`/`kdf_params`); `nilpkg` now writes
+      `enc4$chacha20poly1305$…` AEAD records (ADR-0036, header bound as AAD)
+      while still decrypting `enc3$`/`enc2$`/`enc1$` (rotation is explicit);
+      v1/PBKDF2/plaintext records verify once and migrate; parameters are
+      bounds-checked before derivation; the RFC 9106 and RFC 8439 vectors are
+      tests. Failed-attempt backoff is capped and wired into the lockscreen.
 - [x] P0-5.2 HAL provenance (ADR-0028): `HalValue`/`Provenance`, panel geometry
       from `/sys/class/drm`/`fb0` (no hardcoded 1080x2400), brightness
       `Unavailable` instead of a fabricated 80, a real evdev reader, and

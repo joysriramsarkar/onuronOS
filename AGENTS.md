@@ -729,8 +729,15 @@ it and says so.
 
 PIN verification is Argon2id (`v2$argon2id$m=19456,t=2,p=1$<salt>$<hash>`);
 `nilkeyd` records name their KDF (`kdf`/`kdf_params`) so old PBKDF2-SHA256
-records still unwrap, and `nilpkg` writes `enc3$` while still decrypting
-`enc2$`. Three rules:
+records still unwrap, and `nilpkg` writes AEAD records
+(`enc4$chacha20poly1305$m=..,t=..,p=..$salt$nonce$ciphertext`, ADR-0036) while
+still decrypting `enc3$`/`enc2$`/`enc1$` without rewriting them. Rotate with
+`nilpkg keys rotate`. Three rules:
+
+- Never hand-roll a cipher construction for key material. The old `enc3$`
+  HMAC-SHA256 keystream + XOR is read-only legacy; new writes go through
+  ChaCha20-Poly1305 with the record header as AAD, so parameter/salt/nonce
+  tampering is an authentication failure, not a re-derivation.
 
 - Parameters live in the record and are bounds-checked before derivation
   (`m` 8192–262144 KiB, `t` 1–32, `p` 1–8, `m*t <= 1_000_000`); a hostile
