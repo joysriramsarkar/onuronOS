@@ -822,8 +822,9 @@ and generated `file_contexts`. Rules:
   rootfs+tmpfs `security.selinux` xattr), and the **QEMU initramfs boots
   enforcing with zero AVCs** (`build/qemu-selinux-test.py --require-zero-avc`:
   334 labels, `enforce=1`, 24 services, core healthy). Do not extend that to a
-  physical device or to per-service confinement: most daemons still have no
-  domain and run as `init_t`. The pinned Alpine kernel has no SELinux
+  physical device or to full per-service confinement: the seven core services
+  and `inputd` have domains, the remaining supervised daemons still run as
+  `init_t`. The pinned Alpine kernel has no SELinux
   (`selinuxfs_mount=FAIL errno=19`), and the QEMU root must be
   `rootfstype=tmpfs` because the default ramfs root cannot store
   `security.selinux` xattrs.

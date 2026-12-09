@@ -97,15 +97,16 @@ What this proves: the image labels itself before loading the policy, loads
 supervised set, and completes the boot without an AVC denial **for this
 policy**.
 
-What it does not prove: per-service confinement (most daemons have no domain
-yet and run as `init_t`), a device root filesystem, MCS categories, or any
-physical hardware. The 297 "unmatched" files received the explicit default
-`rootfs_t` label rather than a per-path type.
+What it does not prove: full per-service confinement (the seven core services
+and `inputd` have domains; the remaining supervised daemons still run as
+`init_t`), a device root filesystem, MCS categories, or any physical hardware.
+The 294 "unmatched" files received the explicit default `rootfs_t` label rather
+than a per-path type.
 
 ## What remains
 
-- A domain for every supervised daemon (only `nild`, `inputd`, `netd`, `powerd`,
-  `nilkeyd` and `init` have one; the other services run as `init_t`).
+- A domain for each remaining supervised daemon (the seven core services plus
+  `inputd` are confined; the rest still run as `init_t`).
 - Per-app MCS categories and a domain for `nilshell`/`nilpkg`/SoftBus/Android.
 - Offline labeling or restorecon for a persistent device root filesystem.
 - An enforcing boot on a physical OnePlus 6T (no device has run this).

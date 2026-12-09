@@ -12,6 +12,9 @@
 (type netd_t)
 (type powerd_t)
 (type nilkeyd_t)
+(type audiod_t)
+(type nilbus_t)
+(type nilshell_t)
 
 ;; --- executable types -------------------------------------------------------
 (type init_exec_t)
@@ -20,6 +23,9 @@
 (type netd_exec_t)
 (type powerd_exec_t)
 (type nilkeyd_exec_t)
+(type audiod_exec_t)
+(type nilbus_exec_t)
+(type nilshell_exec_t)
 
 (roletype system_r init_t)
 (roletype system_r nild_t)
@@ -27,6 +33,9 @@
 (roletype system_r netd_t)
 (roletype system_r powerd_t)
 (roletype system_r nilkeyd_t)
+(roletype system_r audiod_t)
+(roletype system_r nilbus_t)
+(roletype system_r nilshell_t)
 
 (roletype object_r init_exec_t)
 (roletype object_r nild_exec_t)
@@ -34,14 +43,17 @@
 (roletype object_r netd_exec_t)
 (roletype object_r powerd_exec_t)
 (roletype object_r nilkeyd_exec_t)
+(roletype object_r audiod_exec_t)
+(roletype object_r nilbus_exec_t)
+(roletype object_r nilshell_exec_t)
 
-(typeattributeset domain (init_t nild_t inputd_t netd_t powerd_t nilkeyd_t))
+(typeattributeset domain (init_t nild_t inputd_t netd_t powerd_t nilkeyd_t audiod_t nilbus_t nilshell_t))
 
 ;; Daemons that bind a Unix socket (readiness + IPC). nild only writes a
 ;; readiness marker, so it is deliberately absent.
 (typeattribute socket_server)
 (typeattributeset socket_server
-  (init_t inputd_t netd_t powerd_t nilkeyd_t))
+  (init_t inputd_t netd_t powerd_t nilkeyd_t audiod_t nilbus_t nilshell_t))
 
 ;; --- exec transitions -------------------------------------------------------
 (typetransition init_t init_exec_t process init_t)
@@ -50,6 +62,9 @@
 (typetransition init_t netd_exec_t process netd_t)
 (typetransition init_t powerd_exec_t process powerd_t)
 (typetransition init_t nilkeyd_exec_t process nilkeyd_t)
+(typetransition init_t audiod_exec_t process audiod_t)
+(typetransition init_t nilbus_exec_t process nilbus_t)
+(typetransition init_t nilshell_exec_t process nilshell_t)
 
 (allow init_t init_t (process (transition)))
 (allow init_t nild_t (process (transition noatsecure rlimitinh siginh)))
@@ -57,6 +72,9 @@
 (allow init_t netd_t (process (transition noatsecure rlimitinh siginh)))
 (allow init_t powerd_t (process (transition noatsecure rlimitinh siginh)))
 (allow init_t nilkeyd_t (process (transition noatsecure rlimitinh siginh)))
+(allow init_t audiod_t (process (transition noatsecure rlimitinh siginh)))
+(allow init_t nilbus_t (process (transition noatsecure rlimitinh siginh)))
+(allow init_t nilshell_t (process (transition noatsecure rlimitinh siginh)))
 
 ;; Source domain may read and execute the labelled binary...
 (allow init_t init_exec_t (file (read open getattr execute map)))
@@ -65,6 +83,9 @@
 (allow init_t netd_exec_t (file (read open getattr execute map)))
 (allow init_t powerd_exec_t (file (read open getattr execute map)))
 (allow init_t nilkeyd_exec_t (file (read open getattr execute map)))
+(allow init_t audiod_exec_t (file (read open getattr execute map)))
+(allow init_t nilbus_exec_t (file (read open getattr execute map)))
+(allow init_t nilshell_exec_t (file (read open getattr execute map)))
 
 ;; ...and the resulting domain must declare the binary its entrypoint.
 (allow init_t init_exec_t (file (entrypoint)))
@@ -73,6 +94,25 @@
 (allow netd_t netd_exec_t (file (entrypoint read open getattr execute map)))
 (allow powerd_t powerd_exec_t (file (entrypoint read open getattr execute map)))
 (allow nilkeyd_t nilkeyd_exec_t (file (entrypoint read open getattr execute map)))
+(allow audiod_t audiod_exec_t (file (entrypoint read open getattr execute map)))
+(allow nilbus_t nilbus_exec_t (file (entrypoint read open getattr execute map)))
+(allow nilshell_t nilshell_exec_t (file (entrypoint read open getattr execute map)))
+
+;; --- audiod / nilbus / nilshell ---------------------------------------------
+;; audiod reads ALSA's procfs view and opens /dev/snd (device_t via the domain
+;; baseline).
+(allow audiod_t proc_t (dir (search getattr read)))
+(allow audiod_t proc_t (file (read open getattr)))
+;; nilbus binds /run/nilos/bus.sock and its QUIC socket (baseline covers
+;; tmpfs sockets and network); it has no filesystem reads of its own.
+;; nilshell renders on the console, reads /proc and sysfs, and keeps user
+;; configuration under /data.
+(allow nilshell_t proc_t (dir (search getattr read)))
+(allow nilshell_t proc_t (file (read open getattr)))
+(allow nilshell_t sysfs_t (dir (search getattr read)))
+(allow nilshell_t sysfs_t (file (read open getattr)))
+(allow nilshell_t nilos_data_t (dir (read write getattr search add_name remove_name create rmdir ioctl)))
+(allow nilshell_t nilos_data_t (file (read write open getattr setattr create unlink rename)))
 
 ;; --- per-domain process rules ----------------------------------------------
 ;; Threads and children are created with clone/fork; readiness and restart
@@ -182,6 +222,12 @@
 (allow domain devnull_t (chr_file (read write open getattr)))
 (allow domain device_t (chr_file (read write open getattr ioctl)))
 (allow domain rootfs_t (dir (search getattr read)))
+(allow domain proc_t (dir (search getattr read)))
+(allow domain proc_t (file (read open getattr)))
+(allow domain proc_t (lnk_file (read getattr)))
+(allow domain unlabeled_t (udp_socket (create bind connect read write getattr setattr shutdown sendto recvfrom name_bind node_bind getopt setopt)))
+(allow domain unlabeled_t (dir (search getattr read)))
+(allow domain unlabeled_t (file (read open getattr)))
 (allow domain tmpfs_t (dir (search getattr read)))
 (allow domain tmpfs_t (dir (read write getattr search add_name remove_name create)))
 (allow domain tmpfs_t (file (read write open getattr setattr create unlink rename append)))
@@ -203,7 +249,11 @@
 (allow init_t node_t (node (bind connect sendto recvfrom name_bind)))
 (allow domain self (capability (net_bind_service net_raw)))
 (allow init_t self (dir (search getattr read)))
+(allow domain self (dir (search getattr read)))
 (allow init_t self (file (read open getattr write)))
+(allow domain self (file (read open getattr write)))
+(allow domain sysfs_t (dir (search getattr read)))
+(allow domain sysfs_t (file (read open getattr)))
 (allow init_t proc_t (lnk_file (read getattr)))
 (allow init_t sysfs_t (dir (search getattr read)))
 (allow init_t sysfs_t (lnk_file (read getattr)))

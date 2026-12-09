@@ -6,9 +6,10 @@ Accepted. The **kernel contract is proven** (`build/selinux-probe.py`:
 `selinuxfs` mounts, `policy.33` loads, `enforce=1`, `security.selinux` xattrs on
 rootfs and tmpfs), and the **product QEMU initramfs boots enforcing with zero
 AVC denials** (`build/qemu-selinux-test.py --require-zero-avc`: 24 services
-active, core services healthy, `enforce=1`, 0 denials). No physical device has
-booted it, and most daemons still run in `init_t` because they have no domain
-(P1-2.2b).
+active, core services healthy, `enforce=1`, 0 denials). All seven core services
+(`nild`, `nilkeyd`, `nilbus`, `netd`, `audiod`, `powerd`, `nilshell`) plus
+`inputd` run in their own domains; the remaining non-core daemons still run as
+`init_t`. No physical device has booted it.
 
 ## Context
 
@@ -125,9 +126,9 @@ All are source-derived from the kernel's own refusals and AVC output:
 
 - "SELinux is enforcing" now has both a probe log and a boot log. A compiling
   policy, a shipped binary or a green unit test is still not enough.
-- The green boot is an initramfs boot with the current supervised set. Most
-  daemons have no domain yet and therefore run as `init_t`; the zero-AVC result
-  proves the policy and boot path, not per-service confinement.
+- The green boot is an initramfs boot. All seven core services and `inputd`
+  have domains; the other supervised daemons still run as `init_t`, so
+  "zero AVC" proves the policy and boot path, not full per-service confinement.
 - `rootfstype=tmpfs` is required for the QEMU initramfs: the default `rootfs`
   (ramfs) does not support `security.selinux` xattrs, so labeling cannot work
   there. A device root filesystem (ext4) uses `fs_use_xattr` and needs an
