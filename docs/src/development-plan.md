@@ -349,7 +349,10 @@ Tasks:
       `--slot`, a matching sha256 and `flashing_allowed=true`.
 - [ ] P1-4.2b `vbmeta`/AVB decision and a real slot flash. No `vbmeta.img` is
       produced; disabling verity needs a vbmeta the user supplies, and no
-      verified-boot design exists yet.
+      verified-boot design exists yet. ADR-0039 separates release signing from
+      boot verification and lists the prerequisites (a bootloader that trusts
+      our key, standard AVB descriptors, dm-verity enforcement, rollback
+      protection, a recovery path); none has run on a device.
 - [ ] P1-4.3 Bring-up ladder, each with a recorded log: serial/earlycon →
       `nilinit` → display → touch → storage → battery → Wi-Fi → suspend.
       (The ladder and its evidence table exist in `docs/reference-board.md`;

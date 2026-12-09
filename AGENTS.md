@@ -501,7 +501,10 @@ core (`xdg_wm_base`/`xdg_surface`/`xdg_toplevel`, ADR-0026) and a minimal
 surfaces on the CPU into the existing DRM present path. `wayland/client.rs`
 exposes `SurfaceProducer`. Input enters through
 `WaylandServer::inject_pointer/inject_key`; nothing in the compositor reads
-`/dev/input` (that is `services/inputd`).
+`/dev/input` (that is `services/inputd`). `services/inputd` refuses its
+`InputInjectEvent` unless `NILOS_DEV_INPUT_INJECT=1`: synthetic input is a
+test/bring-up door, never a product feature, and a client must not be able to
+forge a touch the shell treats as real.
 
 Not implemented, so do not claim it: `linux-dmabuf` (no GPU buffer import —
 every frame must be copied to `wl_shm`), subsurfaces, `xdg-decoration`, cursor

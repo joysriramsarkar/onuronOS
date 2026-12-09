@@ -188,8 +188,8 @@ ui_screens = ["softbus"]
 [[entries]]
 name = "Input Daemon (inputd)"
 tier = "functional-prototype"
-details = "Linux evdev & Android Host bridge with gesture recognition (Tap, DoubleTap, LongPress, Swipe, Drag, Pinch); not yet verified on physical target"
-evidence = ["services/inputd/"]
+details = "Linux evdev multitouch/key reader with calibration, rotation and gesture recognition (Tap, DoubleTap, LongPress, Swipe, Drag, Pinch), served over framed nilprotocol IPC (`/run/onuron/input.sock`) with per-client authorization. `InputInjectEvent` (0x0203) is a test/bring-up door: it is refused unless `NILOS_DEV_INPUT_INJECT=1`, so a client cannot forge a tap the shell treats as real. The tracker is initialised with 1080x2340 display dimensions (a fajita-shaped default, not a HAL read), nilhal has a second evdev parser, and nothing has been exercised on a physical touchscreen. The Wayland compositor does not consume this stream yet (synthetic `inject_pointer` only); the inputd-to-compositor bridge is still open"
+evidence = ["services/inputd/", "services/inputd/src/main.rs"]
 simulated = false
 
 [[entries]]
