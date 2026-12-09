@@ -279,14 +279,8 @@ fn main() {
 
     #[cfg(unix)]
     {
-        use std::os::unix::net::UnixListener;
         let sock_path = PathBuf::from(BT_SOCK_PATH);
-        if let Some(parent) = sock_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::remove_file(&sock_path);
-
-        match UnixListener::bind(&sock_path) {
+        match nilsd::first_listener_or_bind(BT_SOCK_PATH) {
             Ok(listener) => {
                 println!("[btd] Listening for IPC at {}", sock_path.display());
                 let _ = nilsd::notify_ready("btd", Some(BT_SOCK_PATH));

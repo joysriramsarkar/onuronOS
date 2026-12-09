@@ -139,6 +139,26 @@
 (allow nilshell_t nilos_data_t (dir (read write getattr search add_name remove_name create rmdir ioctl)))
 (allow nilshell_t nilos_data_t (file (read write open getattr setattr create unlink rename)))
 
+;; --- socket activation ------------------------------------------------------
+;; PID 1 creates each confined service's listener with that service's socket
+;; type (services.toml `socket_label`, applied through sockcreate). The socket
+;; create/bind is PID 1's, the accept and the I/O on the accepted connection are
+;; the daemon's, and only the service itself and PID 1 may talk over it.
+(allow init_t inputd_sock_t (unix_stream_socket (create bind listen getattr getopt)))
+(allow init_t camerad_sock_t (unix_stream_socket (create bind listen getattr getopt)))
+(allow init_t telephonyd_sock_t (unix_stream_socket (create bind listen getattr getopt)))
+(allow init_t btd_sock_t (unix_stream_socket (create bind listen getattr getopt)))
+
+(allow inputd_t inputd_sock_t (unix_stream_socket (accept read write getattr getopt setopt)))
+(allow camerad_t camerad_sock_t (unix_stream_socket (accept read write getattr getopt setopt)))
+(allow telephonyd_t telephonyd_sock_t (unix_stream_socket (accept read write getattr getopt setopt)))
+(allow btd_t btd_sock_t (unix_stream_socket (accept read write getattr getopt setopt)))
+
+(allow init_t inputd_sock_t (unix_stream_socket (connectto)))
+(allow init_t camerad_sock_t (unix_stream_socket (connectto)))
+(allow init_t telephonyd_sock_t (unix_stream_socket (connectto)))
+(allow init_t btd_sock_t (unix_stream_socket (connectto)))
+
 ;; --- per-domain process rules ----------------------------------------------
 ;; Threads and children are created with clone/fork; readiness and restart
 ;; handling use signals. No domain may ptrace another (permission not declared).
@@ -163,9 +183,11 @@
 (allow socket_server self (unix_stream_socket (create bind listen accept connect read write getattr setattr)))
 
 ;; --- PID 1 (nilinit) --------------------------------------------------------
-;; mount_early_fs / mount_data_partition mount these filesystems; nilinit
+;; `mount_early_fs` / `mount_data_partition` mount these filesystems; nilinit
 ;; loads kernel modules (finit_module) and performs reboot/poweroff.
 (allow init_t self (capability (sys_admin sys_module sys_boot)))
+;; Setting `/proc/self/attr/sockcreate` before binding an activation listener.
+(allow init_t self (process (setsockcreate)))
 (allow init_t fs_t (filesystem (mount remount unmount getattr)))
 (allow init_t rootfs_t (filesystem (mount remount unmount getattr)))
 (allow init_t tmpfs_t (filesystem (mount remount unmount getattr)))

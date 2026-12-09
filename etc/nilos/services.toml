@@ -3,6 +3,11 @@
 # Canonical inventory of system daemons supervised by nilinit (PID 1).
 # Complies with Roadmap Section 34.1: versioned schema, distinct responsibilities,
 # socket activation paths, and restart policies.
+#
+# `socket_label` (optional) names the SELinux type PID 1 creates the activation
+# listener with (ADR-0041). A confined service needs it: an unlabelled listener
+# carries PID 1's `init_t` SID and the service's accept() is then a cross-domain
+# denial. The value must exist in security/selinux/policy.
 
 version = 1
 
@@ -46,24 +51,28 @@ name = "inputd"
 exec = "/usr/bin/inputd"
 restart = "always"
 socket_activation = "/run/nilos/input.sock"
+socket_label = "system_u:object_r:inputd_sock_t"
 
 [[services]]
 name = "telephonyd"
 exec = "/usr/bin/telephonyd"
 restart = "always"
 socket_activation = "/run/nilos/telephony.sock"
+socket_label = "system_u:object_r:telephonyd_sock_t"
 
 [[services]]
 name = "camerad"
 exec = "/usr/bin/camerad"
 restart = "always"
 socket_activation = "/run/nilos/camera.sock"
+socket_label = "system_u:object_r:camerad_sock_t"
 
 [[services]]
 name = "btd"
 exec = "/usr/bin/btd"
 restart = "always"
 socket_activation = "/run/nilos/bt.sock"
+socket_label = "system_u:object_r:btd_sock_t"
 
 [[services]]
 name = "nilupd"

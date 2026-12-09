@@ -5,15 +5,15 @@
 Accepted. The **kernel contract is proven** (`build/selinux-probe.py`:
 `selinuxfs` mounts, `policy.33` loads, `enforce=1`, `security.selinux` xattrs on
 rootfs and tmpfs), and the **product QEMU initramfs boots enforcing with zero
-AVC denials** (`build/qemu-selinux-test.py --require-zero-avc --require-domains`:
-24 services active, core services healthy, `enforce=1`, 0 denials, and 10
-services reporting their own domain). Ten services are observed confined -- the
-seven core services (`nild`, `nilkeyd`, `nilbus`, `netd`, `audiod`, `powerd`,
-`nilshell`) plus `camerad`, `telephonyd` and `btd`, the last three started by
-the boot gate's test hook because they are socket-activated. `inputd` has a
-domain but is never started in a boot, so it is not in that count. The other
-supervised daemons still run as `init_t` and the boot log says so. No physical
-device has booted it.
+AVC denials** (`build/qemu-selinux-test.py --require-zero-avc --require-domains
+--require-ipc`: `enforce=1`, 0 denials, 11 services reporting their own domain,
+and all four confined service sockets answering a framed Ping with a Pong). The
+confined set is the seven core services (`nild`, `nilkeyd`, `nilbus`, `netd`,
+`audiod`, `powerd`, `nilshell`) plus `inputd`, `camerad`, `telephonyd` and `btd`.
+The last four are socket-activated: the boot gate starts them through the real
+activation path, whose listener is labelled with the service's socket type. The
+other supervised daemons still run as `init_t` and the boot log says so. No
+physical device has booted it.
 
 ## Context
 
@@ -132,29 +132,59 @@ markers back and log `SELinux service domain: <name>=<context>`. The harness
 then compares those lines with the expected domains (`--require-domains`).
 
 Two test-only boot hooks exist for this, exactly as with `onuron.soak_secs`:
-`onuron.selinux_report=1` (read the markers) and `onuron.start_services=<names>`
-(start socket-activated services eagerly). A lazy service never runs during a
-boot, so without the second hook its domain would be a claim rather than an
-observation. Product boots stay lazy.
+`onuron.selinux_report=1` (read the markers) and `onuron.activate=<names>`
+(connect to the activation sockets). A lazy service never runs during a boot, so
+without the second hook its domain would be a claim rather than an observation.
+Product boots stay lazy.
 
-### 7. What the first real run found
+### 7. Socket activation is part of the interface
+
+The listener PID 1 binds is created **with the service's socket type**, not PID
+1's. `nilinit` writes `/proc/self/attr/sockcreate` (`process { setsockcreate }`)
+before `bind` and clears it afterwards; `etc/nilos/services.toml` carries the
+type as `socket_label`. Without this the socket is `init_t`, and the daemon's
+`accept()` is a cross-domain operation:
+
+```
+avc: denied { read write } for comm="camerad" path="socket:[403]"
+      scontext=camerad_t tcontext=init_t tclass=unix_stream_socket
+```
+
+The policy then states the peer relationship explicitly: PID 1 may
+create/bind/connect each confined listener, the owning domain may accept and do
+I/O on it, and nothing else may.
+
+The gate does not stop at "the service started": `tools/nilipcprobe` connects,
+sends a framed `Ping` and requires a `Pong` (`--require-ipc`). That exercises
+`connectto` (client → listener SID), `accept` and `read`/`write` (daemon → its
+own socket type) instead of assuming them. The four confined activation sockets
+answer correctly with zero denials.
+
+The three daemons that used to `bind()` unconditionally (`camerad`, `btd`,
+`nilandroidd`) now call `nilsd::first_listener_or_bind()`, which uses the passed
+descriptor when `LISTEN_FDS` is set. Before that they unlinked PID 1's listener
+and bound a new one, so the first activation connection was queued on a socket
+nobody served.
+
+### 8. What the first real runs found
 
 - **A socket-activated service does not run at boot at all.** `camerad`,
   `telephonyd`, `btd`, `nilupd`, `notifyd`, `nilimed`, `nilttsd`, `nilandroidd`
   and `inputd` are started on demand. A zero-AVC boot says nothing about them,
-  which is why the domain report needed the start hook.
+  which is why the domain report needed an activation hook.
 - **`btd` hung on startup.** Its banner printed and then it stopped forever:
   three `manager.lock()` calls inside one `println!` deadlock because the
   temporary guard of the first call lives until the end of the statement. It had
   never been started, so nothing had ever seen it. Fixed by holding one guard.
-- **An activation descriptor is labeled `init_t`.** PID 1 creates the listener,
-  so the socket carries PID 1's SID; handing it to a confined daemon produces
-  `avc: denied { read write } for comm="camerad" ... tcontext=init_t
-  tclass=unix_stream_socket`. The test hook therefore starts services *without*
-  the descriptor for now. Fixing this needs per-service socket labels
-  (`setsockcreate` before `bind`) and explicit accept/connect peer rules; until
-  then socket activation is unproven under SELinux and three daemons
-  (`camerad`, `btd`, `nilandroidd`) still ignore `LISTEN_FDS` and rebind.
+- **`fs::write` on a procfs attribute is not a plain write.** Opening
+  `/proc/self/attr/sockcreate` with `O_CREAT|O_TRUNC` makes the kernel take the
+  `CAP_DAC_OVERRIDE` path and log a `capability { dac_override }` denial for PID
+  1. libselinux opens it write-only; `nilinit` does the same.
+- **`nilttsd` advertises a socket it never serves.** It declares
+  `socket_activation = "/run/nilos/tts.sock"` but its `main()` never binds or
+  accepts anything. A client connecting there triggers activation, receives the
+  descriptor, and hangs; this is a real defect to fix (or remove the entry) and
+  is why the gate only claims the four sockets it probes.
 
 ## Alternatives considered
 
@@ -172,16 +202,16 @@ observation. Product boots stay lazy.
 
 - "SELinux is enforcing" now has both a probe log and a boot log. A compiling
   policy, a shipped binary or a green unit test is still not enough.
-- The green boot is an initramfs boot. Ten services report their own domain
-  (the seven core services plus `camerad`, `telephonyd`, `btd`); the rest report
-  `init_t`, and the boot log lists them. `inputd` has a domain but never starts
-  in a boot, so it is unobserved. "Zero AVC" proves the policy and boot path for
-  what actually ran, not full per-service confinement.
-- Socket-activated daemons are exercised through a test hook, not through the
-  real activation path: the activated listener is labeled `init_t` today, and
-  cross-domain socket IPC (`connectto`/`accept` between a client domain and a
-  daemon socket) has no policy at all. That is the next SELinux task, not a
-  working feature.
+- The green boot is an initramfs boot. Eleven services report their own domain
+  (the seven core services plus `inputd`, `camerad`, `telephonyd`, `btd`); the
+  rest report `init_t`, and the boot log lists them. "Zero AVC" proves the policy
+  and boot path for what actually ran, not full per-service confinement.
+- Socket activation and socket peer rules are exercised by the boot gate for the
+  four confined activation sockets (labelled listener, `connectto`, `accept`,
+  framed Ping/Pong). The same is not yet true for a confined *client* talking to
+  a daemon (the shell is `nilshell_t` and does not open these sockets), for the
+  unconfined activated daemons, or for `nilttsd`, which advertises a socket it
+  never serves.
 - `rootfstype=tmpfs` is required for the QEMU initramfs: the default `rootfs`
   (ramfs) does not support `security.selinux` xattrs, so labeling cannot work
   there. A device root filesystem (ext4) uses `fs_use_xattr` and needs an
@@ -190,7 +220,6 @@ observation. Product boots stay lazy.
   the harness skips with instructions when it is absent, and the SELinux
   workflow uses `--require-ready`/`--require-zero-avc` where the kernel exists.
 - Remaining, explicitly not claimed: a device rootfs labeled on disk, per-app
-  MCS categories, a domain for every shipped service, per-service socket labels
-  and peer rules for IPC, SELinux policy for the other daemons (audio, shell and
-  SoftBus have domains; camera/telephony/Bluetooth do too now; package manager,
-  update, media and Android domains do not), and any hardware validation.
+  MCS categories, a domain for every shipped service (package manager, update,
+  media and the Android bridge still run as `init_t`), a confined *client*
+  domain authorised to talk to each service socket, and any hardware validation.

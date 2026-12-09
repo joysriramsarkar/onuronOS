@@ -28,7 +28,7 @@
 
 (class process
   (fork transition sigchld sigkill signal getsched setsched dyntransition
-   setcurrent noatsecure rlimitinh siginh))
+   setcurrent noatsecure rlimitinh siginh setsockcreate))
 
 (class file
   (ioctl read write open getattr setattr create unlink rename execute
@@ -140,6 +140,13 @@
 (type nilos_run_t)
 (type nilos_data_t)
 (type telephony_data_t)
+;; Activation listeners PID 1 binds for a confined service. Without these the
+;; socket carries PID 1's SID and the service's accept() is a cross-domain
+;; denial.
+(type inputd_sock_t)
+(type camerad_sock_t)
+(type telephonyd_sock_t)
+(type btd_sock_t)
 (type nilos_user_data_t)
 (type net_conf_t)
 (type input_dev_t)
@@ -171,6 +178,10 @@
 (roletype object_r nilos_run_t)
 (roletype object_r nilos_data_t)
 (roletype object_r telephony_data_t)
+(roletype object_r inputd_sock_t)
+(roletype object_r camerad_sock_t)
+(roletype object_r telephonyd_sock_t)
+(roletype object_r btd_sock_t)
 (roletype object_r nilos_user_data_t)
 (roletype object_r net_conf_t)
 (roletype object_r input_dev_t)

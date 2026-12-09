@@ -86,6 +86,7 @@ members = [
   "tools/nilup",
   "tools/nilstore",
   "tools/nilselinux",
+  "tools/nilipcprobe",
   "android/agent",
   "android-host",
 ]

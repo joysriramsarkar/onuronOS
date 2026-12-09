@@ -183,6 +183,44 @@ class SelinuxPolicyTests(unittest.TestCase):
         ]:
             self.assertIn(required, contexts, f"missing file context for {required}")
 
+    def test_confined_activation_sockets_have_a_policy_type(self):
+        """A socket-activated service with a domain needs a labelled listener.
+
+        nilinit creates the listener; unlabelled, it carries `init_t` and the
+        daemon's accept() is a cross-domain denial. A typo in `socket_label`
+        would only show up as that denial at boot, so check the name here.
+        """
+        services_toml = os.path.join(TOP, "etc", "nilos", "services.toml")
+        with open(services_toml, encoding="utf-8") as f:
+            entries = re.split(r"^\[\[services\]\]", f.read(), flags=re.M)[1:]
+        declared_types = set(re.findall(r"\(type\s+([A-Za-z0-9_]+)\)", self.text))
+        confined = set(
+            re.findall(
+                r"\(typetransition\s+init_t\s+([A-Za-z0-9_]+)_exec_t\s+process\s+([A-Za-z0-9_]+)\)",
+                self.text,
+            )
+        )
+        confined_domains = {name for name, _ in confined}
+        checked = 0
+        for entry in entries:
+            name = re.search(r'^name\s*=\s*"([^"]+)"', entry, flags=re.M)
+            activated = re.search(r"^socket_activation\s*=", entry, flags=re.M)
+            label = re.search(r'^socket_label\s*=\s*"([^"]+)"', entry, flags=re.M)
+            if not (name and activated and name.group(1) in confined_domains):
+                continue
+            checked += 1
+            self.assertIsNotNone(
+                label,
+                f"confined service {name.group(1)} is socket-activated but has no socket_label",
+            )
+            sock_type = label.group(1).rsplit(":", 1)[-1]
+            self.assertIn(
+                sock_type,
+                declared_types,
+                f"socket_label {label.group(1)} for {name.group(1)} is not a declared type",
+            )
+        self.assertGreater(checked, 0, "no confined socket-activated service found")
+
 
 if __name__ == "__main__":
     unittest.main()

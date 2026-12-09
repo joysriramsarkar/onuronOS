@@ -562,37 +562,41 @@ fn main() {
     let manager = Arc::new(Mutex::new(_manager));
     #[cfg(unix)]
     {
-        use std::os::unix::net::UnixListener;
         let sock_path = PathBuf::from(CAMERA_SOCK_PATH);
-        if let Some(parent) = sock_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::remove_file(&sock_path);
-        if let Ok(listener) = UnixListener::bind(&sock_path) {
-            println!("[camerad] Listening for IPC at {}", sock_path.display());
-            let _ = nilsd::notify_ready("camerad", Some(CAMERA_SOCK_PATH));
-            let mgr = Arc::clone(&manager);
-            thread::spawn(move || {
-                let policy = nilsd::auth::load_default_policy();
-                for stream in listener.incoming().flatten() {
-                    if !nilsd::auth::authorize_stream(&policy, "camerad", &stream) {
-                        continue;
-                    }
-                    let mut stream = stream;
-                    let mgr = Arc::clone(&mgr);
-                    thread::spawn(move || {
-                        while let Ok(frame) = nilprotocol::read_frame(&mut stream) {
-                            let resp = {
-                                let mut m = mgr.lock().unwrap_or_else(|e| e.into_inner());
-                                handle_ipc_request(&mut m, &frame)
-                            };
-                            if nilprotocol::write_frame(&mut stream, &resp).is_err() {
-                                break;
-                            }
+        match nilsd::first_listener_or_bind(CAMERA_SOCK_PATH) {
+            Ok(listener) => {
+                println!("[camerad] Listening for IPC at {}", sock_path.display());
+                let _ = nilsd::notify_ready("camerad", Some(CAMERA_SOCK_PATH));
+                let mgr = Arc::clone(&manager);
+                thread::spawn(move || {
+                    let policy = nilsd::auth::load_default_policy();
+                    for stream in listener.incoming().flatten() {
+                        if !nilsd::auth::authorize_stream(&policy, "camerad", &stream) {
+                            continue;
                         }
-                    });
-                }
-            });
+                        let mut stream = stream;
+                        let mgr = Arc::clone(&mgr);
+                        thread::spawn(move || {
+                            while let Ok(frame) = nilprotocol::read_frame(&mut stream) {
+                                let resp = {
+                                    let mut m = mgr.lock().unwrap_or_else(|e| e.into_inner());
+                                    handle_ipc_request(&mut m, &frame)
+                                };
+                                if nilprotocol::write_frame(&mut stream, &resp).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            Err(e) => {
+                eprintln!(
+                    "[camerad] [ FAIL ] cannot listen on {}: {}",
+                    sock_path.display(),
+                    e
+                );
+            }
         }
     }
     #[cfg(not(unix))]

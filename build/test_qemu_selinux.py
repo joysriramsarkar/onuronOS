@@ -103,6 +103,16 @@ audit: type=1400 audit(1.2:3): avc:  denied  { read open } for pid=12 comm="nild
         for service, domain in harness.EXPECTED_DOMAINS.items():
             self.assertEqual(domain, f"{service}_t")
 
+    def test_parses_ipc_probe_results(self):
+        serial = (
+            "IPC: /run/nilos/input.sock PONG\n"
+            "IPC: /run/nilos/bt.sock FAIL connect: Permission denied\n"
+        )
+        parsed = harness.parse_serial(serial)
+        self.assertEqual(parsed["ipc"]["/run/nilos/input.sock"], "PONG")
+        self.assertTrue(parsed["ipc"]["/run/nilos/bt.sock"].startswith("FAIL"))
+        self.assertIn("/run/nilos/input.sock", harness.IPC_EXPECTED)
+
 
 
 if __name__ == "__main__":

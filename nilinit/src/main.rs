@@ -55,6 +55,11 @@ struct Service {
     restart: String,
     #[serde(default)]
     socket_activation: Option<String>,
+    /// SELinux type the activation listener is created with. Confined services
+    /// need it: PID 1's own `init_t` socket cannot be accepted by another
+    /// domain.
+    #[serde(default)]
+    socket_label: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -743,17 +748,41 @@ fn start_soak_if_requested() {
     }
 }
 
-/// `onuron.start_services=<name>[,<name>...]` is a QEMU/bring-up test hook: it
-/// starts a socket-activated service eagerly so a boot actually exercises its
-/// exec transition and domain.
+/// Start every service whose activation listener has a pending connection.
+/// Returns the names started in this pass.
+fn spawn_pending_activations(
+    supervisor: &mut Supervisor,
+    activator: &SocketActivationManager,
+    config: &Config,
+) -> Vec<String> {
+    let mut started = Vec::new();
+    for name in activator.check_pending() {
+        if supervisor.is_running(&name) {
+            continue;
+        }
+        if let Some(spec) = config.services.iter().find(|s| s.name == name) {
+            log_info(&format!("Socket activation triggered for {name}"));
+            supervisor.spawn_with_fd(
+                &ServiceSpec {
+                    name: spec.name.clone(),
+                    exec: spec.exec.clone(),
+                    restart: spec.restart.clone(),
+                },
+                activator.get_raw_fd(&name),
+            );
+            started.push(name);
+        }
+    }
+    started
+}
+
+/// `onuron.activate=<name>[,<name>...]` is a QEMU/bring-up test hook: it opens
+/// a connection to each activation socket, so the real activation path (label
+/// the listener, queue the connection, start the daemon with the descriptor)
+/// runs during a boot instead of being assumed to work.
 ///
-/// It starts the service the way a plain spawn does (no activation fd), because
-/// the activated listener is currently created by PID 1 and carries `init_t`;
-/// handing that descriptor to a confined service is denied by design until the
-/// activation sockets get per-service labels (see ADR-0041). Product boots stay
-/// lazy -- a socket-activated service must not run because a test wanted to see
-/// its label.
-fn start_services_on_request(
+/// Product boots stay lazy -- only a client connection starts these services.
+fn activate_on_request(
     supervisor: &mut Supervisor,
     activator: &SocketActivationManager,
     config: &Config,
@@ -763,48 +792,50 @@ fn start_services_on_request(
     };
     let mut requested: Vec<&str> = Vec::new();
     for token in cmdline.split_ascii_whitespace() {
-        if let Some(rest) = token.strip_prefix("onuron.start_services=") {
+        if let Some(rest) = token.strip_prefix("onuron.activate=") {
             requested.extend(rest.split(',').filter(|name| !name.is_empty()));
         }
     }
     if requested.is_empty() {
         return;
     }
+
+    // The probe is the client: it connects (triggering activation), sends a
+    // framed Ping and requires a Pong, so the peer rules and the read/write
+    // path are exercised, not just the accept.
+    let mut probes = Vec::new();
     for name in &requested {
-        let Some(spec) = config.services.iter().find(|s| s.name == *name) else {
-            log_warn(&format!("onuron.start_services: unknown service '{name}'"));
-            continue;
-        };
-        if supervisor.is_running(name) {
-            continue;
-        }
-        if !activator.is_registered(name) {
+        let Some(path) = activator.path(name) else {
             log_warn(&format!(
-                "onuron.start_services: '{name}' is not a socket-activated service"
+                "onuron.activate: '{name}' has no registered activation socket"
             ));
             continue;
+        };
+        match Command::new("/usr/bin/nilipcprobe").arg(path).spawn() {
+            Ok(child) => {
+                log_info(&format!("IPC probe started for '{name}'"));
+                probes.push(child);
+            }
+            Err(e) => log_warn(&format!("onuron.activate: probe for '{name}' failed: {e}")),
         }
-        log_info(&format!("Starting '{name}' now (test hook)"));
-        supervisor.spawn_with_fd(
-            &ServiceSpec {
-                name: spec.name.clone(),
-                exec: spec.exec.clone(),
-                restart: spec.restart.clone(),
-            },
-            None,
-        );
     }
 
-    // Wait (bounded) for each requested service to write its readiness marker,
-    // so the domain report that follows describes the services we started.
+    // Drive the supervisor while waiting for the readiness markers, so the
+    // report that follows describes the services that were just activated.
     let deadline = Instant::now() + Duration::from_secs(5);
     let ready_dir = std::path::Path::new("/run/onuron/ready");
     while Instant::now() < deadline {
+        spawn_pending_activations(supervisor, activator, config);
         if requested.iter().all(|name| ready_dir.join(name).exists()) {
             break;
         }
         supervisor.tick();
         thread::sleep(Duration::from_millis(50));
+    }
+    // The probe has its own read timeout, so this cannot hang the boot; reaping
+    // it keeps PID 1 from leaving a zombie.
+    for mut probe in probes {
+        let _ = probe.wait();
     }
 }
 
@@ -942,7 +973,14 @@ fn main() {
 
     for s in &config.services {
         if let Some(sock_path) = &s.socket_activation {
-            let _ = activator.register(&s.name, sock_path);
+            if let Err(e) = activator.register(&s.name, sock_path, s.socket_label.as_deref()) {
+                // Not fatal: the boot continues, the daemon's accept fails, and
+                // the SELinux gate sees the denial. Never print success here.
+                log_warn(&format!(
+                    "socket activation for '{}' could not be registered: {}",
+                    s.name, e
+                ));
+            }
         }
     }
     log_ok("Socket activation manager initialized");
@@ -1051,7 +1089,7 @@ fn main() {
             core_services.len(),
             core_services.len()
         ));
-        start_services_on_request(&mut supervisor, &activator, &config);
+        activate_on_request(&mut supervisor, &activator, &config);
         report_service_domains();
         log_ok(&format!(
             "Onuron OS boot completed in {:.2} ms ({} services active, core services verified healthy)",
@@ -1081,22 +1119,7 @@ fn main() {
         }
 
         // On-demand socket activation poll
-        let pending = activator.check_pending();
-        for name in pending {
-            if !supervisor.is_running(&name) {
-                if let Some(spec) = config.services.iter().find(|s| s.name == name) {
-                    log_info(&format!("Socket activation triggered for {}", name));
-                    supervisor.spawn_with_fd(
-                        &ServiceSpec {
-                            name: spec.name.clone(),
-                            exec: spec.exec.clone(),
-                            restart: spec.restart.clone(),
-                        },
-                        activator.get_raw_fd(&name),
-                    );
-                }
-            }
-        }
+        spawn_pending_activations(&mut supervisor, &activator, &config);
 
         // Check for pending shutdown / reboot requests. Only a trusted writer
         // (root / the shell daemon's uid) may trigger a power action; the file
