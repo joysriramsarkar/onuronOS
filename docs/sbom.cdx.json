@@ -1714,6 +1714,13 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:cargo/nilselinux@0.1.0",
+      "name": "nilselinux",
+      "purl": "pkg:cargo/nilselinux@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
       "bom-ref": "pkg:cargo/nilshell@0.1.0",
       "name": "nilshell",
       "purl": "pkg:cargo/nilshell@0.1.0",

@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""build/qemu-selinux-test.py — the enforcing-boot gate.
+
+Boots the real QEMU initramfs on a SELinux-enabled kernel and checks what the
+boot actually did:
+
+  * `nilselinux` applied the policy's file contexts before the policy existed;
+  * nilinit loaded `policy.33` and read `enforce=1` back;
+  * the supervised services were started;
+  * every AVC denial is listed by (source, target, class, permissions).
+
+It never treats "the code exists" as proof. A boot that labels nothing, fails
+to load the policy, or stays permissive is a failure. A boot with denials is a
+failure under `--require-zero-avc` (the default in the SELinux workflow) and a
+reported, categorised result otherwise.
+
+Exit codes:
+  0  enforcing boot proven (and zero denials when required)
+  1  boot ran but the contract failed
+  77 skipped: no SELinux kernel or no packaged image on this host
+
+Usage:
+  bash build/selinux/build-selinux-kernel.sh
+  python3 build/build.py && python3 build/mkinitramfs.py
+  python3 build/qemu-selinux-test.py --require-zero-avc
+"""
+import argparse
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOP = os.path.dirname(HERE)
+DEFAULT_IMAGE = os.path.join(TOP, "out", "qemu-x86_64", "nilos-initramfs.cpio.gz")
+DEFAULT_KERNEL = os.path.join(os.path.expanduser("~"), "kbuild", "selinux", "bzImage")
+
+EXIT_OK = 0
+EXIT_FAIL = 1
+EXIT_SKIP = 77
+
+
+def find_qemu():
+    found = shutil.which("qemu-system-x86_64")
+    if found:
+        return found
+    default = os.path.join(
+        os.environ.get("ProgramFiles", r"C:\Program Files"),
+        "qemu",
+        "qemu-system-x86_64.exe",
+    )
+    return default if os.path.exists(default) else None
+
+
+AVC = re.compile(
+    r"avc:\s+denied\s+\{([^}]*)\}\s+for\s+pid=(\d+)\s+comm=\"([^\"]*)\""
+    r".*?scontext=(\S+)\s+tcontext=(\S+)\s+tclass=(\S+)"
+)
+LABEL_LINE = re.compile(r"labeled=(\d+)\s+unchanged=(\d+)\s+unmatched=(\d+)\s+failed=(\d+)")
+
+
+def parse_serial(text):
+    result = {
+        "labels": None,
+        "enforcing": False,
+        "policy_loaded": False,
+        "selinuxfs_absent": False,
+        "boot_complete": False,
+        "avcs": [],
+    }
+    for line in text.splitlines():
+        match = LABEL_LINE.search(line)
+        if match:
+            result["labels"] = {
+                "labeled": int(match.group(1)),
+                "unchanged": int(match.group(2)),
+                "unmatched": int(match.group(3)),
+                "failed": int(match.group(4)),
+            }
+        if "enforcing mode (enforce=1)" in line:
+            result["enforcing"] = True
+        if "policy successfully committed" in line:
+            result["policy_loaded"] = True
+        if "SELinux filesystem not present" in line:
+            result["selinuxfs_absent"] = True
+        if "boot completed" in line.lower():
+            result["boot_complete"] = True
+        avc = AVC.search(line)
+        if avc:
+            perms = avc.group(1).split()
+            result["avcs"].append(
+                {
+                    "source": avc.group(4),
+                    "target": avc.group(5),
+                    "class": avc.group(6),
+                    "perms": perms,
+                    "comm": avc.group(3),
+                    "pid": avc.group(2),
+                }
+            )
+    return result
+
+
+def summarise_avcs(avcs):
+    table = {}
+    for avc in avcs:
+        key = (avc["source"], avc["target"], avc["class"], tuple(sorted(avc["perms"])))
+        table[key] = table.get(key, 0) + 1
+    return sorted(table.items(), key=lambda kv: -kv[1])
+
+
+def run_qemu(qemu, kernel, image, timeout):
+    cmd = [
+        qemu, "-m", "1024", "-kernel", kernel, "-initrd", image,
+        "-append", "console=ttyS0 panic=1 selinux=1 audit=1 root=/dev/ram0 rootfstype=tmpfs",
+        "-nographic", "-no-reboot", "-cpu", "max",
+    ]
+    print("==> booting:", " ".join(cmd[:8]), "...")
+    started = time.time()
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    )
+    lines = []
+    timed_out = True
+    assert proc.stdout is not None
+    while time.time() - started < timeout:
+        ready, _, _ = select.select([proc.stdout], [], [], 0.5)
+        if ready:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            lines.append(line)
+            low = line.lower()
+            # nilinit keeps supervising after a successful boot, so waiting for
+            # QEMU to exit would always time out. Stop at the verdict.
+            if "boot completed" in low or "boot failed" in low:
+                timed_out = False
+                break
+        elif proc.poll() is not None:
+            timed_out = False
+            break
+    try:
+        proc.terminate()
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    print(f"==> boot finished in {time.time() - started:.1f}s" + (" (timeout)" if timed_out else ""))
+    return "".join(lines), timed_out
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--kernel", default=DEFAULT_KERNEL, help="SELinux-enabled bzImage")
+    parser.add_argument("--image", default=DEFAULT_IMAGE, help="packaged initramfs")
+    parser.add_argument("--qemu", help="qemu-system-x86_64 binary")
+    parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--require-zero-avc", action="store_true",
+                        help="fail on any AVC denial (the enforcing gate)")
+    parser.add_argument("--log", help="write the serial log here")
+    options = parser.parse_args(argv)
+
+    if not os.path.isfile(options.kernel):
+        print(f"[SKIP] no SELinux kernel at {options.kernel}", file=sys.stderr)
+        print("       build it: bash build/selinux/build-selinux-kernel.sh", file=sys.stderr)
+        return EXIT_SKIP
+    if not os.path.isfile(options.image):
+        print(f"[SKIP] no packaged image at {options.image}", file=sys.stderr)
+        print("       build it: python3 build/build.py && python3 build/mkinitramfs.py", file=sys.stderr)
+        return EXIT_SKIP
+    qemu = options.qemu or find_qemu()
+    if not qemu:
+        print("[SKIP] qemu-system-x86_64 not found", file=sys.stderr)
+        return EXIT_SKIP
+
+    serial, timed_out = run_qemu(qemu, options.kernel, options.image, options.timeout)
+    if options.log:
+        with open(options.log, "w", encoding="utf-8") as handle:
+            handle.write(serial)
+        print(f"==> serial log: {options.log}")
+
+    parsed = parse_serial(serial)
+
+    if parsed["selinuxfs_absent"] and not parsed["policy_loaded"]:
+        print("[SKIP] the booted kernel has no selinuxfs; use the SELinux kernel", file=sys.stderr)
+        return EXIT_SKIP
+
+    failures = []
+    if parsed["labels"] is None:
+        failures.append("nilselinux did not report applying file contexts")
+    elif parsed["labels"]["failed"]:
+        failures.append(f"{parsed['labels']['failed']} label(s) failed")
+    elif parsed["labels"]["labeled"] == 0 and parsed["labels"]["unchanged"] == 0:
+        failures.append("labeling matched nothing (misconfigured contexts?)")
+    if not parsed["policy_loaded"]:
+        failures.append("policy.33 was not loaded (nilinit did not log a commit)")
+    if not parsed["enforcing"]:
+        failures.append("enforce=1 was not verified")
+    if timed_out and not parsed["boot_complete"]:
+        failures.append("boot did not reach userspace before the timeout")
+
+    avcs = parsed["avcs"]
+    if options.require_zero_avc and avcs:
+        failures.append(f"{len(avcs)} AVC denial(s)")
+
+    print()
+    print("SELinux enforcing boot")
+    if parsed["labels"]:
+        labels = parsed["labels"]
+        print(f"  labels      labeled={labels['labeled']} unchanged={labels['unchanged']} "
+              f"unmatched={labels['unmatched']} failed={labels['failed']}")
+    else:
+        print("  labels      NOT REPORTED")
+    print(f"  policy      {'loaded' if parsed['policy_loaded'] else 'NOT LOADED'}")
+    print(f"  enforce     {'1' if parsed['enforcing'] else 'NOT VERIFIED'}")
+    print(f"  userspace   {'reached' if parsed['boot_complete'] else 'not seen'}")
+    print(f"  AVC denials {len(avcs)}")
+    for (source, target, cls, perms), count in summarise_avcs(avcs):
+        print(f"    {count:4d}x {source} -> {target} : {cls} {{ {' '.join(perms)} }}")
+
+    if failures:
+        print()
+        for failure in failures:
+            print(f"[FAIL] {failure}")
+        return EXIT_FAIL
+    print()
+    print("[OK] enforcing boot proven with zero unexpected AVC denials"
+          if options.require_zero_avc else "[OK] enforcing boot proven")
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())

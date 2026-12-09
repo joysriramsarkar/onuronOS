@@ -292,9 +292,14 @@ Tasks:
 - [x] P1-2.0 Base policy: users/roles/SIDs/classorder, `s0` only (`(mls false)`),
       capabilities split across `capability`/`capability2`, no unconfined
       user/role/domain, no blanket allows.
-- [ ] P1-2.1 Label the rootfs (`setfiles`/`restorecon`), load the policy in
-      `nilinit`, read back `enforce=1`, and boot **enforcing** in QEMU with zero
-      service AVCs.
+- [x] P1-2.1 Label the rootfs, load the policy in `nilinit`, read back
+      `enforce=1`, and boot **enforcing** in QEMU with zero service AVCs.
+      Proven (ADR-0041, `docs/evidence/selinux/kernel-contract.md`): kernel
+      6.6.110 from `build/selinux/build-selinux-kernel.sh`, `tools/nilselinux`
+      labels 334 paths before load, PID 1 binds `kernel_t`→`init_t`, and
+      `build/qemu-selinux-test.py --require-zero-avc` reports `enforce=1`,
+      24 services active, core healthy, **0 AVC denials**. Caveat: most
+      daemons still run in `init_t` because they have no domain (P1-2.2b).
 - [x] P1-2.2a Domains for `init_t`, `nild_t`, `inputd_t`, `netd_t`, `powerd_t`,
       `nilkeyd_t` with only source-derived grants, exec transitions and
       `file_contexts` (34 entries); `nilos_app_t` exists with zero grants and
@@ -303,8 +308,9 @@ Tasks:
       `telephonyd`, `btd`, `nilupd`, `thermald`, `nilwdt`, `notifyd`,
       `nilimed`, `nilttsd`, `nilandroidd`, `nilshell`, `nilpkg`, `nilbus`,
       SoftBus, backup/DNS/media) and socket peer-label rules.
-- [ ] P1-2.3 Wire `security/selinux/ci/audit.sh` to the QEMU boot gate and fail
-      on AVC denials for supervised services.
+- [ ] P1-2.3 Wire the SELinux QEMU harness to CI and fail on AVC denials for
+      supervised services (`build/qemu-selinux-test.py --require-zero-avc`;
+      the kernel build is the slow prerequisite).
 - [ ] P1-2.4 Remove the `onuron.selinux=off` fallback from the release image
       (keep it only for bring-up, logged).
 

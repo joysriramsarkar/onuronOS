@@ -1790,6 +1790,16 @@
       "workspace": true
     },
     {
+      "license": "AGPL-3.0-or-later",
+      "license_file": null,
+      "license_source": "cargo metadata",
+      "name": "nilselinux",
+      "repository": null,
+      "source": null,
+      "version": "0.1.0",
+      "workspace": true
+    },
+    {
       "license": "AGPL-3.0-only",
       "license_file": null,
       "license_source": "repository LICENSE (AGPL-3.0-only); Cargo.toml declares no license",
@@ -3803,11 +3813,11 @@
   "summary": {
     "assets": 14,
     "non_rust_components": 7,
-    "rust_packages": 359,
+    "rust_packages": 360,
     "third_party_packages": 273,
     "unknown_licenses": 0,
     "vendored_sources": 7,
-    "workspace_packages": 86
+    "workspace_packages": 87
   },
   "unknown_licenses": [],
   "vendored_sources": [

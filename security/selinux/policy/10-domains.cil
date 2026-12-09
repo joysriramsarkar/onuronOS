@@ -52,11 +52,11 @@
 (typetransition init_t nilkeyd_exec_t process nilkeyd_t)
 
 (allow init_t init_t (process (transition)))
-(allow init_t nild_t (process (transition)))
-(allow init_t inputd_t (process (transition)))
-(allow init_t netd_t (process (transition)))
-(allow init_t powerd_t (process (transition)))
-(allow init_t nilkeyd_t (process (transition)))
+(allow init_t nild_t (process (transition noatsecure rlimitinh siginh)))
+(allow init_t inputd_t (process (transition noatsecure rlimitinh siginh)))
+(allow init_t netd_t (process (transition noatsecure rlimitinh siginh)))
+(allow init_t powerd_t (process (transition noatsecure rlimitinh siginh)))
+(allow init_t nilkeyd_t (process (transition noatsecure rlimitinh siginh)))
 
 ;; Source domain may read and execute the labelled binary...
 (allow init_t init_exec_t (file (read open getattr execute map)))
@@ -78,6 +78,12 @@
 ;; Threads and children are created with clone/fork; readiness and restart
 ;; handling use signals. No domain may ptrace another (permission not declared).
 (allow domain self (process (fork transition sigchld sigkill signal getsched setsched)))
+(allow domain pipe_t (fifo_file (read write open getattr)))
+
+;; tmpfs/ext4 inodes created after the policy exists get the filesystem label;
+;; the kernel checks that the inode label is associated with the filesystem.
+(allow tmpfs_t self (filesystem (associate)))
+(allow fs_t self (filesystem (associate)))
 
 ;; --- runtime state shared by every daemon ----------------------------------
 ;; nilsd::notify_ready writes <ready>/<service>; first_listener_or_bind
@@ -86,7 +92,10 @@
 (allow domain nilos_run_t (dir (read write getattr search add_name remove_name create)))
 (allow domain nilos_run_t (file (read write open getattr setattr create unlink rename)))
 (allow socket_server nilos_run_t (sock_file (create read write open getattr setattr unlink rename)))
-(allow socket_server self (unix_stream_socket (create bind listen accept read write getattr setattr)))
+;; tmpfs has fs_use_trans, so a socket created inside a labeled directory is
+;; still tmpfs_t until an fscreate label is set; allow the bind for now.
+(allow socket_server tmpfs_t (sock_file (create read write open getattr setattr unlink rename)))
+(allow socket_server self (unix_stream_socket (create bind listen accept connect read write getattr setattr)))
 
 ;; --- PID 1 (nilinit) --------------------------------------------------------
 ;; mount_early_fs / mount_data_partition mount these filesystems; nilinit
@@ -111,7 +120,7 @@
 ;; Executing /usr/bin/nilinstall on a live-installer boot, and reading the
 ;; immutable initramfs tree.
 (allow init_t rootfs_t (dir (read getattr search)))
-(allow init_t rootfs_t (file (read open getattr execute map)))
+(allow init_t rootfs_t (file (read open getattr execute map execute_no_trans)))
 (allow init_t rootfs_t (lnk_file (read getattr)))
 
 ;; /data skeleton, recovery boot counter, /data mount attempts.
@@ -131,4 +140,74 @@
 ;; Loading the policy itself and switching to enforcing happen while PID 1 is
 ;; still the kernel SID; the explicit rules keep the intent visible.
 (allow kernel_t self (security (load_policy setenforce)))
+
+;; After the policy is loaded the kernel gives PID 1 the kernel SID. It binds
+;; itself to init_t through /proc/self/attr/current, which is the step that
+;; makes the exec transitions below reachable at all.
+(allow kernel_t init_t (process (setcurrent dyntransition)))
+(allow kernel_t self (file (read open getattr write)))
+(allow kernel_t self (dir (search getattr read)))
+(allow kernel_t rootfs_t (dir (search getattr read)))
+(allow kernel_t device_t (dir (search getattr read)))
+(allow kernel_t device_t (chr_file (read write open getattr ioctl)))
+(allow kernel_t proc_t (dir (search getattr read)))
+(allow kernel_t proc_t (file (read open getattr)))
+(allow kernel_t proc_t (lnk_file (read getattr)))
+(allow kernel_t security_t (dir (search getattr read)))
+(allow kernel_t security_t (file (read open getattr write)))
+(allow kernel_t security_t (security (load_policy setenforce)))
+;; The console descriptor is opened by the kernel before any policy exists, so
+;; its file SID stays rootfs_t even after the inode is relabeled. PID 1's log
+;; path therefore needs write on the inherited rootfs chr_file specifically.
+(allow kernel_t self (process (setcurrent dyntransition)))
 (allow init_t self (security (load_policy setenforce)))
+(allow init_t rootfs_t (chr_file (read write open getattr ioctl)))
+(allow init_t device_t (dir (search getattr read)))
+(allow init_t device_t (chr_file (read write open getattr ioctl)))
+(allow init_t security_t (dir (search getattr read)))
+(allow init_t security_t (file (read open getattr write)))
+(allow init_t security_t (security (load_policy setenforce)))
+
+;; Inherited descriptors (the console opened before the policy existed) and the
+;; /proc/self entries PID 1 reads back after binding to init_t.
+(allow init_t kernel_t (fd (use)))
+(allow init_t self (fd (use)))
+;; Services inherit the console descriptors from PID 1 (opened before the
+;; policy existed), so every domain needs use on the kernel SID's fd.
+(allow domain kernel_t (fd (use)))
+(allow domain init_t (fd (use)))
+(allow domain unlabeled_t (chr_file (read write open getattr)))
+(allow domain console_t (chr_file (read write open getattr ioctl)))
+(allow domain kmsg_t (chr_file (write open getattr)))
+(allow domain devnull_t (chr_file (read write open getattr)))
+(allow domain device_t (chr_file (read write open getattr ioctl)))
+(allow domain rootfs_t (dir (search getattr read)))
+(allow domain tmpfs_t (dir (search getattr read)))
+(allow domain tmpfs_t (dir (read write getattr search add_name remove_name create)))
+(allow domain tmpfs_t (file (read write open getattr setattr create unlink rename append)))
+(allow domain device_t (dir (search getattr read)))
+(allow init_t domain (unix_stream_socket (connectto)))
+;; SoftBus (nilbus) binds a QUIC UDP socket; netd and others use unix sockets.
+(allow domain node_t (node (bind connect sendto recvfrom)))
+(allow domain netif_t (netif (ingress egress)))
+(allow domain self (udp_socket (create bind connect read write getattr setattr shutdown sendto recvfrom name_bind node_bind getopt setopt)))
+(allow domain self (tcp_socket (create bind connect listen accept read write getattr setattr shutdown name_bind)))
+(allow domain self (netlink_socket (create bind connect read write getattr setattr sendto recvfrom)))
+(allow domain self (netlink_route_socket (create bind connect read write getattr setattr sendto recvfrom nlmsg_read nlmsg_write)))
+(allow domain nilos_etc_t (dir (search getattr read)))
+(allow domain nilos_etc_t (file (read open getattr)))
+(allow domain self (unix_stream_socket (connectto getopt setopt)))
+;; Sockets created before a label exists are unlabeled until bound; the bind
+;; path for SoftBus's QUIC listener hits that window.
+(allow init_t unlabeled_t (udp_socket (create bind connect read write getattr setattr shutdown sendto recvfrom name_bind node_bind getopt setopt)))
+(allow init_t node_t (node (bind connect sendto recvfrom name_bind)))
+(allow domain self (capability (net_bind_service net_raw)))
+(allow init_t self (dir (search getattr read)))
+(allow init_t self (file (read open getattr write)))
+(allow init_t proc_t (lnk_file (read getattr)))
+(allow init_t sysfs_t (dir (search getattr read)))
+(allow init_t sysfs_t (lnk_file (read getattr)))
+(allow init_t sysfs_t (file (read open getattr write)))
+(allow init_t unlabeled_t (dir (search getattr read)))
+(allow init_t unlabeled_t (file (read open getattr write)))
+(allow kernel_t sysfs_t (dir (search getattr read)))

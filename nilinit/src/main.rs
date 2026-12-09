@@ -332,10 +332,78 @@ fn check_live_install() {
     }
 }
 
+/// Applies the shipped file contexts with `nilselinux` before any policy exists.
+///
+/// Returns the reason on any failure; the caller refuses to continue. A missing
+/// labeler or contexts file is a hard error: the image says it has an enforcing
+/// policy, so it must also have the means to label for it.
+fn label_rootfs_before_policy() -> Result<(), String> {
+    const LABELER: &str = "/usr/bin/nilselinux";
+    const CONTEXTS: &str = "/etc/selinux/targeted/file_contexts";
+    if !std::path::Path::new(CONTEXTS).exists() {
+        return Err(format!(
+            "file contexts missing at {CONTEXTS}: refusing to load a policy without labels"
+        ));
+    }
+    let output = Command::new(LABELER)
+        .args([
+            "label",
+            "--root",
+            "/",
+            "--contexts",
+            CONTEXTS,
+            "--default",
+            "system_u:object_r:rootfs_t",
+        ])
+        .output()
+        .map_err(|e| format!("could not run {LABELER}: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(format!(
+            "{LABELER} exited {}: {} {}",
+            output.status,
+            stdout.trim(),
+            stderr.trim()
+        ));
+    }
+    log_ok(&format!(
+        "SELinux file contexts applied before policy load: {}",
+        stdout.trim()
+    ));
+    Ok(())
+}
+
+/// Binds PID 1 to `init_t` after the policy is loaded.
+///
+/// The kernel assigns the kernel SID to processes that already existed when the
+/// policy was loaded, so without this step PID 1 would stay `kernel_t` (which
+/// has no service-exec rules) even though an init_t exists in the policy. A
+/// non-MLS policy has no sensitivity in its canonical strings, hence no `:s0`.
+fn bind_to_init_domain() -> Result<(), String> {
+    const WANT: &str = "system_u:system_r:init_t";
+    {
+        let mut current = OpenOptions::new()
+            .write(true)
+            .open("/proc/self/attr/current")
+            .map_err(|e| format!("open /proc/self/attr/current: {e}"))?;
+        current
+            .write_all(WANT.as_bytes())
+            .map_err(|e| format!("write context: {e}"))?;
+    }
+    let got = fs::read_to_string("/proc/self/attr/current")
+        .map_err(|e| format!("read back /proc/self/attr/current: {e}"))?;
+    // The kernel returns the context NUL-terminated inside the proc file.
+    let got = got.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+    if got != WANT {
+        return Err(format!("kernel reports {got:?}, expected {WANT}"));
+    }
+    Ok(())
+}
+
 fn load_selinux() {
     let policy_path = "/etc/selinux/targeted/policy/policy.33";
     let selinux_load_path = "/sys/fs/selinux/load";
-
     if !std::path::Path::new(selinux_load_path).exists() {
         log_info("SELinux filesystem not present at /sys/fs/selinux/load (kernel disabled or not mounted)");
         return;
@@ -373,12 +441,38 @@ fn load_selinux() {
         }
     };
 
+    // Labels must exist before the policy becomes active: the kernel applies
+    // the policy to the inode the moment it is loaded, and a domain transition
+    // can only fire on a correctly labeled binary. At this point no policy is
+    // loaded yet, so `setxattr(security.selinux)` is a kernel-capability
+    // operation rather than a policy decision. A mislabeled enforcing boot is
+    // worse than a refused one, so any labeling failure stops the boot.
+    if let Err(reason) = label_rootfs_before_policy() {
+        kmsg(&format!(
+            "\\x1b[1;31m[ FATAL ]\\x1b[0m SELinux labeling failed: {reason} (refusing to load a policy over unlabeled files)"
+        ));
+        loop {
+            thread::sleep(Duration::from_secs(60));
+        }
+    }
+
     match OpenOptions::new().write(true).open(selinux_load_path) {
         Ok(mut f) => match f.write_all(&policy) {
             Ok(_) => {
                 log_ok(
                     "SELinux binary policy successfully committed to kernel (/sys/fs/selinux/load)",
                 );
+                // The kernel gives PID 1 the kernel SID at load time. Bind it to
+                // init_t before enforcing, or no exec transition can ever fire.
+                if let Err(e) = bind_to_init_domain() {
+                    kmsg(&format!(
+                        "\\x1b[1;31m[ FATAL ]\\x1b[0m could not bind PID 1 to init_t: {e} (refusing to boot as kernel_t)"
+                    ));
+                    loop {
+                        thread::sleep(Duration::from_secs(60));
+                    }
+                }
+                log_ok("PID 1 context bound to system_u:system_r:init_t");
                 let mut verified_enforcing = false;
                 let enforce_path = "/sys/fs/selinux/enforce";
                 if let Ok(mut enforce_file) = OpenOptions::new().write(true).open(enforce_path) {

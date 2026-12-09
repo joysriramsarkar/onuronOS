@@ -1,0 +1,11 @@
+[package]
+name = "nilselinux"
+version = "0.1.0"
+edition = "2021"
+description = "OnuronOS SELinux labeling and status tool (boot-time, pre-policy)"
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
