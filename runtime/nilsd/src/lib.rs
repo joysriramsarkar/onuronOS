@@ -116,11 +116,36 @@ pub fn notify_ready(service_name: &str, sock_path: Option<&str>) -> std::io::Res
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let content = format!(
-        "pid={}\nsocket={}\ntimestamp_secs={}\n",
-        pid, sock, timestamp
+        "pid={}\nsocket={}\ntimestamp_secs={}\nselinux={}\n",
+        pid,
+        sock,
+        timestamp,
+        selinux_context()
     );
     std::fs::write(&ready_file, content)?;
     Ok(())
+}
+
+/// The SELinux context this process is actually running in, or `unknown`.
+///
+/// A service reports its own label rather than letting the supervisor read
+/// `/proc/<pid>/attr/current`: that read needs `ptrace` permission over the
+/// service's domain, which would undo the confinement this value is meant to
+/// prove. Reading `/proc/self/attr/current` needs no extra permission.
+pub fn selinux_context() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        for path in ["/proc/thread-self/attr/current", "/proc/self/attr/current"] {
+            if let Ok(raw) = std::fs::read(path) {
+                let ctx = String::from_utf8_lossy(&raw);
+                let ctx = ctx.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+                if !ctx.is_empty() {
+                    return ctx.to_string();
+                }
+            }
+        }
+    }
+    "unknown".to_string()
 }
 
 #[cfg(test)]
@@ -165,6 +190,10 @@ mod tests {
         assert!(
             content.contains("timestamp_secs="),
             "Marker must contain timestamp"
+        );
+        assert!(
+            content.contains("selinux="),
+            "Marker must record the domain the service actually runs in"
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);

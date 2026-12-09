@@ -7,6 +7,8 @@ boot actually did:
   * `nilselinux` applied the policy's file contexts before the policy existed;
   * nilinit loaded `policy.33` and read `enforce=1` back;
   * the supervised services were started;
+  * every confined service reported the domain it is actually running in
+    (`--require-domains`), so a silent fallback to `init_t` fails;
   * every AVC denial is listed by (source, target, class, permissions).
 
 It never treats "the code exists" as proof. A boot that labels nothing, fails
@@ -60,6 +62,34 @@ AVC = re.compile(
     r".*?scontext=(\S+)\s+tcontext=(\S+)\s+tclass=(\S+)"
 )
 LABEL_LINE = re.compile(r"labeled=(\d+)\s+unchanged=(\d+)\s+unmatched=(\d+)\s+failed=(\d+)")
+# A service reporting the SELinux context it is running in:
+#   [ SELINUX ] SELinux service domain: nild=system_u:system_r:nild_t:s0
+DOMAIN_LINE = re.compile(r"SELinux service domain:\s*([A-Za-z0-9_.-]+)=(\S+)")
+# Services nilinit starts eagerly and that write a readiness marker. Each must
+# report its own domain; a service that silently stayed in init_t would print
+# `init_t` here and fail the gate.
+EXPECTED_DOMAINS = {
+    "nild": "nild_t",
+    "nilkeyd": "nilkeyd_t",
+    "nilbus": "nilbus_t",
+    "netd": "netd_t",
+    "audiod": "audiod_t",
+    "powerd": "powerd_t",
+    "nilshell": "nilshell_t",
+    # Socket-activated, started by `onuron.start_services=` in the test boot
+    # because a lazy service never runs during a boot and its domain would be a
+    # claim rather than an observation.
+    "camerad": "camerad_t",
+    "telephonyd": "telephonyd_t",
+    "btd": "btd_t",
+}
+
+
+def context_type(context):
+    """`system_u:system_r:nild_t:s0` -> `nild_t` (non-MLS: 3 fields)."""
+    parts = context.split(":")
+    return parts[2] if len(parts) >= 3 else context
+
 
 
 def parse_serial(text):
@@ -70,6 +100,7 @@ def parse_serial(text):
         "selinuxfs_absent": False,
         "boot_complete": False,
         "avcs": [],
+        "domains": {},
     }
     for line in text.splitlines():
         match = LABEL_LINE.search(line)
@@ -88,6 +119,9 @@ def parse_serial(text):
             result["selinuxfs_absent"] = True
         if "boot completed" in line.lower():
             result["boot_complete"] = True
+        domain = DOMAIN_LINE.search(line)
+        if domain:
+            result["domains"][domain.group(1)] = domain.group(2)
         avc = AVC.search(line)
         if avc:
             perms = avc.group(1).split()
@@ -115,7 +149,8 @@ def summarise_avcs(avcs):
 def run_qemu(qemu, kernel, image, timeout):
     cmd = [
         qemu, "-m", "1024", "-kernel", kernel, "-initrd", image,
-        "-append", "console=ttyS0 panic=1 selinux=1 audit=1 root=/dev/ram0 rootfstype=tmpfs",
+        "-append", "console=ttyS0 panic=1 selinux=1 audit=1 root=/dev/ram0 rootfstype=tmpfs"
+        " onuron.selinux_report=1 onuron.start_services=camerad,telephonyd,btd",
         "-nographic", "-no-reboot", "-cpu", "max",
     ]
     print("==> booting:", " ".join(cmd[:8]), "...")
@@ -160,6 +195,8 @@ def main(argv=None):
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--require-zero-avc", action="store_true",
                         help="fail on any AVC denial (the enforcing gate)")
+    parser.add_argument("--require-domains", action="store_true",
+                        help="fail unless every core service self-reports its own domain")
     parser.add_argument("--log", help="write the serial log here")
     options = parser.parse_args(argv)
 
@@ -206,6 +243,19 @@ def main(argv=None):
     if options.require_zero_avc and avcs:
         failures.append(f"{len(avcs)} AVC denial(s)")
 
+    domains = parsed["domains"]
+    if options.require_domains:
+        if not domains:
+            failures.append("no service self-reported a SELinux domain")
+        for service, expected in sorted(EXPECTED_DOMAINS.items()):
+            reported = domains.get(service)
+            if reported is None:
+                failures.append(f"{service} reported no SELinux domain")
+            elif context_type(reported) != expected:
+                failures.append(
+                    f"{service} runs as {context_type(reported)}, expected {expected}"
+                )
+
     print()
     print("SELinux enforcing boot")
     if parsed["labels"]:
@@ -220,6 +270,16 @@ def main(argv=None):
     print(f"  AVC denials {len(avcs)}")
     for (source, target, cls, perms), count in summarise_avcs(avcs):
         print(f"    {count:4d}x {source} -> {target} : {cls} {{ {' '.join(perms)} }}")
+    if domains:
+        print(f"  domains     {len(domains)} service(s) self-reported")
+        for service, reported in sorted(domains.items()):
+            mark = ""
+            expected = EXPECTED_DOMAINS.get(service)
+            if expected and context_type(reported) != expected:
+                mark = f"  <-- expected {expected}"
+            print(f"    {service:<12} {reported}{mark}")
+    else:
+        print("  domains     NOT REPORTED")
 
     if failures:
         print()
@@ -229,6 +289,8 @@ def main(argv=None):
     print()
     print("[OK] enforcing boot proven with zero unexpected AVC denials"
           if options.require_zero_avc else "[OK] enforcing boot proven")
+    if options.require_domains:
+        print("[OK] every expected service reported its own SELinux domain")
     return EXIT_OK
 
 

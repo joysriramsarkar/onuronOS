@@ -19,6 +19,7 @@
 /data/config(/.*)?	system_u:object_r:nilos_data_t
 /data/system(/.*)?	system_u:object_r:nilos_data_t
 /data/contacts(/.*)?	system_u:object_r:nilos_user_data_t
+/data/telephony(/.*)?	system_u:object_r:telephony_data_t
 /data	system_u:object_r:nilos_data_t
 /init	system_u:object_r:init_exec_t
 /dev/kmsg	system_u:object_r:kmsg_t
@@ -26,12 +27,15 @@
 /dev/ttyS0	system_u:object_r:console_t
 /sbin/init	system_u:object_r:init_exec_t
 /dev/console	system_u:object_r:console_t
+/usr/bin/btd	system_u:object_r:btd_exec_t
 /usr/bin/netd	system_u:object_r:netd_exec_t
 /usr/bin/nild	system_u:object_r:nild_exec_t
 /usr/bin/audiod	system_u:object_r:audiod_exec_t
 /usr/bin/inputd	system_u:object_r:inputd_exec_t
 /usr/bin/nilbus	system_u:object_r:nilbus_exec_t
 /usr/bin/powerd	system_u:object_r:powerd_exec_t
+/usr/bin/camerad	system_u:object_r:camerad_exec_t
 /usr/bin/nilinit	system_u:object_r:init_exec_t
 /usr/bin/nilkeyd	system_u:object_r:nilkeyd_exec_t
 /usr/bin/nilshell	system_u:object_r:nilshell_exec_t
+/usr/bin/telephonyd	system_u:object_r:telephonyd_exec_t

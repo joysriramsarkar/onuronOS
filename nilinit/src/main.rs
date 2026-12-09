@@ -743,6 +743,120 @@ fn start_soak_if_requested() {
     }
 }
 
+/// `onuron.start_services=<name>[,<name>...]` is a QEMU/bring-up test hook: it
+/// starts a socket-activated service eagerly so a boot actually exercises its
+/// exec transition and domain.
+///
+/// It starts the service the way a plain spawn does (no activation fd), because
+/// the activated listener is currently created by PID 1 and carries `init_t`;
+/// handing that descriptor to a confined service is denied by design until the
+/// activation sockets get per-service labels (see ADR-0041). Product boots stay
+/// lazy -- a socket-activated service must not run because a test wanted to see
+/// its label.
+fn start_services_on_request(
+    supervisor: &mut Supervisor,
+    activator: &SocketActivationManager,
+    config: &Config,
+) {
+    let Ok(cmdline) = fs::read_to_string("/proc/cmdline") else {
+        return;
+    };
+    let mut requested: Vec<&str> = Vec::new();
+    for token in cmdline.split_ascii_whitespace() {
+        if let Some(rest) = token.strip_prefix("onuron.start_services=") {
+            requested.extend(rest.split(',').filter(|name| !name.is_empty()));
+        }
+    }
+    if requested.is_empty() {
+        return;
+    }
+    for name in &requested {
+        let Some(spec) = config.services.iter().find(|s| s.name == *name) else {
+            log_warn(&format!("onuron.start_services: unknown service '{name}'"));
+            continue;
+        };
+        if supervisor.is_running(name) {
+            continue;
+        }
+        if !activator.is_registered(name) {
+            log_warn(&format!(
+                "onuron.start_services: '{name}' is not a socket-activated service"
+            ));
+            continue;
+        }
+        log_info(&format!("Starting '{name}' now (test hook)"));
+        supervisor.spawn_with_fd(
+            &ServiceSpec {
+                name: spec.name.clone(),
+                exec: spec.exec.clone(),
+                restart: spec.restart.clone(),
+            },
+            None,
+        );
+    }
+
+    // Wait (bounded) for each requested service to write its readiness marker,
+    // so the domain report that follows describes the services we started.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let ready_dir = std::path::Path::new("/run/onuron/ready");
+    while Instant::now() < deadline {
+        if requested.iter().all(|name| ready_dir.join(name).exists()) {
+            break;
+        }
+        supervisor.tick();
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `onuron.selinux_report=1` asks the readiness markers to be read back and
+/// logged as `SELinux service domain: <name>=<context>`.
+///
+/// Each service writes the context it is *actually running in* into its own
+/// `/run/onuron/ready/<name>` marker (`nilsd::notify_ready`). PID 1 only reads
+/// the marker, so proving a domain transition never requires `ptrace` over the
+/// domain being checked -- a permission that would undo the confinement.
+fn report_service_domains() {
+    let Ok(cmdline) = fs::read_to_string("/proc/cmdline") else {
+        return;
+    };
+    if !cmdline
+        .split_ascii_whitespace()
+        .any(|t| t == "onuron.selinux_report=1")
+    {
+        return;
+    }
+    let ready_dir = std::path::Path::new("/run/onuron/ready");
+    let Ok(entries) = fs::read_dir(ready_dir) else {
+        log_warn(&format!(
+            "SELinux domain report requested but {} is unreadable",
+            ready_dir.display()
+        ));
+        return;
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    let mut reported = 0usize;
+    for name in names {
+        let Ok(content) = fs::read_to_string(ready_dir.join(&name)) else {
+            continue;
+        };
+        let Some(context) = content
+            .lines()
+            .find_map(|line| line.strip_prefix("selinux="))
+        else {
+            continue;
+        };
+        log_ok(&format!("SELinux service domain: {name}={context}"));
+        reported += 1;
+    }
+    if reported == 0 {
+        log_warn("SELinux domain report requested, but no service reported a domain");
+    }
+}
+
 fn main() {
     // Lock down the process umask before anything is created: all daemon IPC
     // sockets are born world-writable by default, which lets an unprivileged
@@ -937,6 +1051,8 @@ fn main() {
             core_services.len(),
             core_services.len()
         ));
+        start_services_on_request(&mut supervisor, &activator, &config);
+        report_service_domains();
         log_ok(&format!(
             "Onuron OS boot completed in {:.2} ms ({} services active, core services verified healthy)",
             boot_start.elapsed().as_secs_f64() * 1000.0,

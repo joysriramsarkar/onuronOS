@@ -15,6 +15,9 @@
 (type audiod_t)
 (type nilbus_t)
 (type nilshell_t)
+(type camerad_t)
+(type telephonyd_t)
+(type btd_t)
 
 ;; --- executable types -------------------------------------------------------
 (type init_exec_t)
@@ -26,6 +29,9 @@
 (type audiod_exec_t)
 (type nilbus_exec_t)
 (type nilshell_exec_t)
+(type camerad_exec_t)
+(type telephonyd_exec_t)
+(type btd_exec_t)
 
 (roletype system_r init_t)
 (roletype system_r nild_t)
@@ -36,6 +42,9 @@
 (roletype system_r audiod_t)
 (roletype system_r nilbus_t)
 (roletype system_r nilshell_t)
+(roletype system_r camerad_t)
+(roletype system_r telephonyd_t)
+(roletype system_r btd_t)
 
 (roletype object_r init_exec_t)
 (roletype object_r nild_exec_t)
@@ -46,14 +55,18 @@
 (roletype object_r audiod_exec_t)
 (roletype object_r nilbus_exec_t)
 (roletype object_r nilshell_exec_t)
+(roletype object_r camerad_exec_t)
+(roletype object_r telephonyd_exec_t)
+(roletype object_r btd_exec_t)
 
-(typeattributeset domain (init_t nild_t inputd_t netd_t powerd_t nilkeyd_t audiod_t nilbus_t nilshell_t))
+(typeattributeset domain (init_t nild_t inputd_t netd_t powerd_t nilkeyd_t audiod_t nilbus_t nilshell_t camerad_t telephonyd_t btd_t))
 
 ;; Daemons that bind a Unix socket (readiness + IPC). nild only writes a
 ;; readiness marker, so it is deliberately absent.
 (typeattribute socket_server)
 (typeattributeset socket_server
-  (init_t inputd_t netd_t powerd_t nilkeyd_t audiod_t nilbus_t nilshell_t))
+  (init_t inputd_t netd_t powerd_t nilkeyd_t audiod_t nilbus_t nilshell_t
+   camerad_t telephonyd_t btd_t))
 
 ;; --- exec transitions -------------------------------------------------------
 (typetransition init_t init_exec_t process init_t)
@@ -65,6 +78,9 @@
 (typetransition init_t audiod_exec_t process audiod_t)
 (typetransition init_t nilbus_exec_t process nilbus_t)
 (typetransition init_t nilshell_exec_t process nilshell_t)
+(typetransition init_t camerad_exec_t process camerad_t)
+(typetransition init_t telephonyd_exec_t process telephonyd_t)
+(typetransition init_t btd_exec_t process btd_t)
 
 (allow init_t init_t (process (transition)))
 (allow init_t nild_t (process (transition noatsecure rlimitinh siginh)))
@@ -75,6 +91,9 @@
 (allow init_t audiod_t (process (transition noatsecure rlimitinh siginh)))
 (allow init_t nilbus_t (process (transition noatsecure rlimitinh siginh)))
 (allow init_t nilshell_t (process (transition noatsecure rlimitinh siginh)))
+(allow init_t camerad_t (process (transition noatsecure rlimitinh siginh)))
+(allow init_t telephonyd_t (process (transition noatsecure rlimitinh siginh)))
+(allow init_t btd_t (process (transition noatsecure rlimitinh siginh)))
 
 ;; Source domain may read and execute the labelled binary...
 (allow init_t init_exec_t (file (read open getattr execute map)))
@@ -86,6 +105,9 @@
 (allow init_t audiod_exec_t (file (read open getattr execute map)))
 (allow init_t nilbus_exec_t (file (read open getattr execute map)))
 (allow init_t nilshell_exec_t (file (read open getattr execute map)))
+(allow init_t camerad_exec_t (file (read open getattr execute map)))
+(allow init_t telephonyd_exec_t (file (read open getattr execute map)))
+(allow init_t btd_exec_t (file (read open getattr execute map)))
 
 ;; ...and the resulting domain must declare the binary its entrypoint.
 (allow init_t init_exec_t (file (entrypoint)))
@@ -97,6 +119,9 @@
 (allow audiod_t audiod_exec_t (file (entrypoint read open getattr execute map)))
 (allow nilbus_t nilbus_exec_t (file (entrypoint read open getattr execute map)))
 (allow nilshell_t nilshell_exec_t (file (entrypoint read open getattr execute map)))
+(allow camerad_t camerad_exec_t (file (entrypoint read open getattr execute map)))
+(allow telephonyd_t telephonyd_exec_t (file (entrypoint read open getattr execute map)))
+(allow btd_t btd_exec_t (file (entrypoint read open getattr execute map)))
 
 ;; --- audiod / nilbus / nilshell ---------------------------------------------
 ;; audiod reads ALSA's procfs view and opens /dev/snd (device_t via the domain

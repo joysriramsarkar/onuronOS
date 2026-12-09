@@ -264,16 +264,18 @@ fn main() {
     println!("=========================================================");
 
     let manager = Arc::new(Mutex::new(BluetoothManager::new()));
-    println!(
-        "[btd] Adapter: {} ({}) | Initial State: {}",
-        manager.lock().unwrap().adapter_name,
-        manager.lock().unwrap().address,
-        if manager.lock().unwrap().enabled {
-            "ENABLED"
-        } else {
-            "DISABLED"
-        }
-    );
+    {
+        // One guard: two `manager.lock()` calls inside one `println!` would
+        // deadlock, because the first temporary guard lives until the end of
+        // the statement.
+        let guard = manager.lock().unwrap();
+        println!(
+            "[btd] Adapter: {} ({}) | Initial State: {}",
+            guard.adapter_name,
+            guard.address,
+            if guard.enabled { "ENABLED" } else { "DISABLED" }
+        );
+    }
 
     #[cfg(unix)]
     {
@@ -287,6 +289,7 @@ fn main() {
         match UnixListener::bind(&sock_path) {
             Ok(listener) => {
                 println!("[btd] Listening for IPC at {}", sock_path.display());
+                let _ = nilsd::notify_ready("btd", Some(BT_SOCK_PATH));
                 let mgr = Arc::clone(&manager);
                 thread::spawn(move || {
                     let policy = nilsd::auth::load_default_policy();

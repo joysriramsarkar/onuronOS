@@ -19,6 +19,9 @@
 (filecon "/usr/bin/audiod" any (system_u object_r audiod_exec_t ((s0) (s0))))
 (filecon "/usr/bin/nilbus" any (system_u object_r nilbus_exec_t ((s0) (s0))))
 (filecon "/usr/bin/nilshell" any (system_u object_r nilshell_exec_t ((s0) (s0))))
+(filecon "/usr/bin/camerad" any (system_u object_r camerad_exec_t ((s0) (s0))))
+(filecon "/usr/bin/telephonyd" any (system_u object_r telephonyd_exec_t ((s0) (s0))))
+(filecon "/usr/bin/btd" any (system_u object_r btd_exec_t ((s0) (s0))))
 
 ;; --- runtime state ----------------------------------------------------------
 (filecon "/run/nilos(/.*)?" any (system_u object_r nilos_run_t ((s0) (s0))))
@@ -46,6 +49,9 @@
 (filecon "/data/config(/.*)?" any (system_u object_r nilos_data_t ((s0) (s0))))
 (filecon "/data/logs(/.*)?" any (system_u object_r nilos_data_t ((s0) (s0))))
 (filecon "/data/.fscrypt" any (system_u object_r nilos_data_t ((s0) (s0))))
+;; Cell-broadcast alert store owned by telephonyd; a separate type so the
+;; telephony domain does not need write access to the rest of /data/nilos.
+(filecon "/data/telephony(/.*)?" any (system_u object_r telephony_data_t ((s0) (s0))))
 
 ;; --- configuration ----------------------------------------------------------
 (filecon "/etc/nilos(/.*)?" any (system_u object_r nilos_etc_t ((s0) (s0))))

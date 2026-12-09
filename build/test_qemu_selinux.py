@@ -82,6 +82,28 @@ audit: type=1400 audit(1.2:3): avc:  denied  { read open } for pid=12 comm="nild
         self.assertTrue(parsed["selinuxfs_absent"])
         self.assertFalse(parsed["policy_loaded"])
 
+    def test_parses_service_self_reported_domains(self):
+        serial = (
+            "[  OK  ] SELinux service domain: nild=system_u:system_r:nild_t:s0\n"
+            "[  OK  ] SELinux service domain: nilshell=system_u:system_r:nilshell_t\n"
+            "some unrelated line\n"
+        )
+        parsed = harness.parse_serial(serial)
+        self.assertEqual(parsed["domains"]["nild"], "system_u:system_r:nild_t:s0")
+        self.assertEqual(
+            harness.context_type(parsed["domains"]["nild"]), "nild_t"
+        )
+        self.assertEqual(
+            harness.context_type(parsed["domains"]["nilshell"]), "nilshell_t"
+        )
+
+    def test_expected_domains_are_the_confined_core_services(self):
+        # A service stuck in init_t must never satisfy its expectation.
+        self.assertNotIn("init_t", harness.EXPECTED_DOMAINS.values())
+        for service, domain in harness.EXPECTED_DOMAINS.items():
+            self.assertEqual(domain, f"{service}_t")
+
+
 
 if __name__ == "__main__":
     unittest.main()
