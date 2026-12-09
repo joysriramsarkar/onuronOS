@@ -125,6 +125,21 @@ audit: type=1400 audit(1.2:3): avc:  denied  { read open } for pid=12 comm="nild
             harness.SHELL_CLIENT_EXPECTED, ["power", "net", "bus", "notify"]
         )
 
+    def test_parses_the_app_payload_report(self):
+        serial = (
+            "[app] APP: ctx=system_u:system_r:nilos_app_t\n"
+            "[app] APP: uid=18441 gid=18441\n"
+            "[app] APP: payload=/data/app/org.onuron.appcheck/bin/org.onuron.appcheck\n"
+            "[app] APP: done\n"
+            "APP PROBE: launch=ok\n"
+        )
+        parsed = harness.parse_serial(serial)
+        app = parsed["app"]
+        self.assertEqual(harness.context_type(app["ctx"]), "nilos_app_t")
+        self.assertEqual(app["uid"], "18441")
+        self.assertTrue(app["payload"].startswith("/data/app/"))
+        self.assertEqual(app["launch"], "ok")
+
 
 
 if __name__ == "__main__":

@@ -95,6 +95,13 @@ pub struct LaunchSpec {
     /// the launcher process is not limited. Ignored by the non-Linux
     /// passthrough.
     pub memory_limit_bytes: Option<u64>,
+    /// SELinux context the app must run in (`system_u:system_r:nilos_app_t`).
+    ///
+    /// Applied with `setexeccon` after the privilege drop and before the
+    /// seccomp filter, so the transition happens on `execve`. A strict launch
+    /// refuses to continue when the context cannot be set: an app that asked to
+    /// be confined must not run unconfined because a write failed.
+    pub selinux_context: Option<String>,
 }
 
 /// Launch a command through the sandbox with the given spec.
@@ -108,7 +115,7 @@ pub fn launch(spec: &LaunchSpec, cmd: &str, args: &[String]) -> std::io::Result<
         permissions: spec.permissions.clone(),
         strict_permissions: spec.strict_permissions,
         hide_sysfs: true,
-        selinux_context: None,
+        selinux_context: spec.selinux_context.clone(),
         memory_limit_bytes: spec.memory_limit_bytes,
         mediate_paths: spec.mediate_paths,
         read_only_paths: spec.read_only_paths.clone(),
@@ -132,7 +139,7 @@ pub fn launch_background(
         permissions: spec.permissions.clone(),
         strict_permissions: spec.strict_permissions,
         hide_sysfs: true,
-        selinux_context: None,
+        selinux_context: spec.selinux_context.clone(),
         memory_limit_bytes: spec.memory_limit_bytes,
         mediate_paths: spec.mediate_paths,
         read_only_paths: spec.read_only_paths.clone(),
@@ -347,6 +354,7 @@ mod tests {
             mediate_paths: false,
             read_only_paths: Vec::new(),
             memory_limit_bytes: None,
+            selinux_context: None,
         };
         let err = launch_installed(&root, &spec, &[]).unwrap_err();
         assert!(err.contains("no installed executable"), "{err}");

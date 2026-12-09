@@ -839,6 +839,33 @@ fn activate_on_request(
     }
 }
 
+/// `onuron.app_probe=1` is a QEMU/bring-up hook: it runs the native app
+/// end-to-end probe (sign -> .nilax -> nilpkg install -> nilrt launch in the
+/// app SELinux domain) and waits for it, so the boot log carries the app's own
+/// report instead of a claim that the path works.
+fn run_app_probe_if_requested() {
+    let Ok(cmdline) = fs::read_to_string("/proc/cmdline") else {
+        return;
+    };
+    if !cmdline
+        .split_ascii_whitespace()
+        .any(|t| t == "onuron.app_probe=1")
+    {
+        return;
+    }
+    match Command::new("/usr/bin/nilapp-probe").spawn() {
+        Ok(mut child) => {
+            log_info("Native app probe started (sign, install, launch)");
+            match child.wait() {
+                Ok(status) if status.success() => log_ok("Native app probe finished"),
+                Ok(status) => log_warn(&format!("Native app probe failed: {status}")),
+                Err(e) => log_warn(&format!("Native app probe could not be waited for: {e}")),
+            }
+        }
+        Err(e) => log_warn(&format!("native app probe could not start: {e}")),
+    }
+}
+
 /// `onuron.selinux_report=1` asks the readiness markers to be read back and
 /// logged as `SELinux service domain: <name>=<context>`.
 ///
@@ -1091,6 +1118,7 @@ fn main() {
         ));
         activate_on_request(&mut supervisor, &activator, &config);
         report_service_domains();
+        run_app_probe_if_requested();
         log_ok(&format!(
             "Onuron OS boot completed in {:.2} ms ({} services active, core services verified healthy)",
             boot_start.elapsed().as_secs_f64() * 1000.0,

@@ -731,9 +731,11 @@ where
     let mut command = Command::new(cmd);
     command
         .args(args)
-        .stdin(std::process::Stdio::inherit())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
+        // An app never inherits the console: it is a device node and apps may
+        // not open devices. Pipe the app's stdio instead and relay it here.
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .env_clear()
         .env("NIL_APP_ID", &config.app_id)
         .env("NIL_DATA_DIR", &config.data_dir)
@@ -764,6 +766,9 @@ where
             format!("[nilrt:sandbox] failed to start {}: {e}", config.app_id),
         )
     })?;
+
+    // Close our copy of the child's stdin so it sees EOF, not a pipe held open.
+    drop(child.stdin.take());
 
     // Receive the notification listener before running any of the app's work.
     // A strict launch that cannot get one is killed and reported: continuing
@@ -853,6 +858,27 @@ where
         let _ = crate::cgroup::cleanup_app_cgroup(&cg);
     }
     println!("[nilrt:sandbox] {} exited with {status}", config.app_id);
+    // Relay what the app wrote. Read after the wait, so no reader thread is
+    // needed; the pipe buffer (64 KiB) holds an app's log lines.
+    for pipe in [
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read>),
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read>),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let reader = std::io::BufReader::new(pipe);
+        use std::io::BufRead;
+        for line in reader.lines().map_while(Result::ok) {
+            println!("[app] {line}");
+        }
+    }
     Ok(status)
 }
 

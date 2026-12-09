@@ -78,6 +78,7 @@ fn reduced_memory_limit_is_reported_not_fatal() {
         mediate_paths: false,
         read_only_paths: Vec::new(),
         memory_limit_bytes: Some(256 * 1024 * 1024),
+        selinux_context: None,
     };
     lifecycle::launch(&spec, &probe.to_string_lossy(), &args).expect("launch with memory limit");
 

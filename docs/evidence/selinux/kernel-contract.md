@@ -158,23 +158,41 @@ requires all four. The notification client is the interesting one: `post()`
 writes the local store even when the daemon is unreachable, so the probe uses
 `post_reporting()`, which says whether the socket write actually happened.
 
+A native app runs in its own domain. `tools/nilapp-probe` builds a signed
+`.nilax` from the shipped `appcheck` payload (development key generated under
+`/run`, never committed), installs it with `nilpkg`, and launches the installed
+copy through `nilrt` with `LaunchSpec::selinux_context`:
+
+```
+[app] APP: ctx=system_u:system_r:nilos_app_t
+[app] APP: uid=18441 gid=18441
+[app] APP: payload=/data/app/org.onuron.appcheck/bin/org.onuron.appcheck
+[OK] a .nilax app installed and ran in nilos_app_t with an isolated uid
+```
+
+The app domain is not a member of the service `domain` attribute, so it has no
+service baseline: only its payload (execute/entrypoint), its own `/proc` entries,
+the stdio pipes `nilrt` hands it, and read/execute of the installed tree.
+
 What this proves: the image labels itself before loading the policy, loads
 `policy.33`, binds PID 1 to `init_t`, switches to enforcing, starts the
 supervised set, and completes the boot without an AVC denial **for this
 policy**, with all 33 supervised services observed in their own domains, working
-IPC on all nine activation sockets, and a confined client reaching four daemons.
+IPC on all nine activation sockets, a confined client reaching four daemons, and
+a signed native app running confined from its installed payload.
 
-What it does not prove: a confined *app* payload talking to these services (the
-shell is the only confined client covered), MCS/per-app categories, a device
-root filesystem, or any physical hardware. The 271 "unmatched" files received
-the explicit default `rootfs_t` label rather than a per-path type. Data
+What it does not prove: an app talking to a service socket (the sandbox rootfs
+has no `/run` view and the IPC policy authorises uids 0/1000, not the per-app
+uid — a broker/permission decision, not a label), MCS/per-app categories, a
+device root filesystem, or any physical hardware. The 271 "unmatched" files
+received the explicit default `rootfs_t` label rather than a per-path type. Data
 directories are per-owner types for six daemons, but `authd`, `crashd`, `logd`
 and `ntpd` share `nilos_data_t` for `/data/system` and `/data/logs`.
 
 ## What remains
 
-- A confined app (`.nilax`) payload talking to the service sockets, and a
-  per-app `connectto` matrix.
+- An app→service broker: a permission the app is granted, a per-app uid the
+  service accepts, and the socket visible inside the sandbox.
 - Per-app MCS categories.
 - Offline labeling or restorecon for a persistent device root filesystem.
 - An enforcing boot on a physical OnePlus 6T (no device has run this).

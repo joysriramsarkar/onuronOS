@@ -83,6 +83,12 @@ IPC_EXPECTED = [
 # client-side peer rules.
 SHELL_CLIENT_LINE = re.compile(r"SHELL IPC:\s*([a-z]+)=(\S+)")
 SHELL_CLIENT_EXPECTED = ["power", "net", "bus", "notify"]
+# The native app payload's own report (`apps/appcheck`, installed as a .nilax
+# and launched by nilrt in `nilos_app_t`).
+APP_CTX = re.compile(r"APP: ctx=(\S+)")
+APP_UID = re.compile(r"APP: uid=(\d+) gid=(\d+)")
+APP_PAYLOAD = re.compile(r"APP: payload=(\S+)")
+APP_PROBE = re.compile(r"APP PROBE: ([a-z]+)=(\S+)")
 # Services nilinit starts eagerly and that write a readiness marker. Each must
 # report its own domain; a service that silently stayed in init_t would print
 # `init_t` here and fail the gate.
@@ -145,6 +151,7 @@ def parse_serial(text):
         "domains": {},
         "ipc": {},
         "clients": {},
+        "app": {},
     }
     for line in text.splitlines():
         match = LABEL_LINE.search(line)
@@ -172,6 +179,17 @@ def parse_serial(text):
         client = SHELL_CLIENT_LINE.search(line)
         if client:
             result["clients"][client.group(1)] = client.group(2)
+        for key, pattern in (
+            ("ctx", APP_CTX),
+            ("uid", APP_UID),
+            ("payload", APP_PAYLOAD),
+        ):
+            found = pattern.search(line)
+            if found:
+                result["app"][key] = found.group(1)
+        probe_line = APP_PROBE.search(line)
+        if probe_line:
+            result["app"][probe_line.group(1)] = probe_line.group(2)
         avc = AVC.search(line)
         if avc:
             perms = avc.group(1).split()
@@ -200,7 +218,7 @@ def run_qemu(qemu, kernel, image, timeout, post_boot=3.0):
     cmd = [
         qemu, "-m", "1024", "-kernel", kernel, "-initrd", image,
         "-append", "console=ttyS0 panic=1 selinux=1 audit=1 root=/dev/ram0 rootfstype=tmpfs"
-        " onuron.selinux_report=1 onuron.shell_ipc_probe=1"
+        " onuron.selinux_report=1 onuron.shell_ipc_probe=1 onuron.app_probe=1"
         " onuron.activate=inputd,camerad,telephonyd,btd,nilttsd,nilupd,notifyd,nilimed,nilandroidd",
         "-nographic", "-no-reboot", "-cpu", "max",
     ]
@@ -257,6 +275,8 @@ def main(argv=None):
                         help="fail unless every core service self-reports its own domain")
     parser.add_argument("--require-ipc", action="store_true",
                         help="fail unless nilipcprobe gets a Pong from every confined service socket")
+    parser.add_argument("--require-app", action="store_true",
+                        help="fail unless a .nilax app installs and runs in the app SELinux domain")
     parser.add_argument("--log", help="write the serial log here")
     options = parser.parse_args(argv)
 
@@ -344,6 +364,11 @@ def main(argv=None):
             print(f"    {name:<8} {verdict}")
     else:
         print("  clients     NOT PROBED")
+    app = parsed["app"]
+    if app:
+        print("  app         " + " ".join(f"{k}={v}" for k, v in sorted(app.items())))
+    else:
+        print("  app         NOT PROBED")
     if options.require_ipc:
         for path in IPC_EXPECTED:
             verdict = ipc.get(path)
@@ -357,6 +382,24 @@ def main(argv=None):
                 failures.append(f"the shell did not report its {name} client call")
             elif verdict != "ok":
                 failures.append(f"shell {name} client failed: {verdict}")
+
+    app = parsed["app"]
+    if options.require_app:
+        context = app.get("ctx")
+        if context is None:
+            failures.append("the app payload did not report its SELinux context")
+        elif context_type(context) != "nilos_app_t":
+            failures.append(f"the app ran as {context_type(context)}, expected nilos_app_t")
+        uid = app.get("uid")
+        if uid is None:
+            failures.append("the app payload did not report its uid")
+        elif not (10_000 <= int(uid) < 30_000):
+            failures.append(f"the app uid {uid} is outside the isolated range")
+        payload = app.get("payload") or ""
+        if not payload.startswith("/data/app/"):
+            failures.append(f"the app did not execute the installed payload: {payload}")
+        if app.get("launch") != "ok":
+            failures.append(f"the app launch did not succeed: {app.get('launch')}")
     if domains:
         print(f"  domains     {len(domains)} service(s) self-reported")
         for service, reported in sorted(domains.items()):
@@ -381,6 +424,8 @@ def main(argv=None):
     if options.require_ipc:
         print("[OK] every confined service socket answered a Ping with a Pong")
         print("[OK] the shell reached powerd, netd, nilbus and notifyd through its own clients")
+    if options.require_app:
+        print("[OK] a .nilax app installed and ran in nilos_app_t with an isolated uid")
     return EXIT_OK
 
 

@@ -76,6 +76,13 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:cargo/appcheck@0.1.0",
+      "name": "appcheck",
+      "purl": "pkg:cargo/appcheck@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
       "bom-ref": "pkg:cargo/argon2@0.5.3",
       "hashes": [
         {
@@ -1570,6 +1577,13 @@
       "bom-ref": "pkg:cargo/nilandroidd@0.1.0",
       "name": "nilandroidd",
       "purl": "pkg:cargo/nilandroidd@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/nilapp-probe@0.1.0",
+      "name": "nilapp-probe",
+      "purl": "pkg:cargo/nilapp-probe@0.1.0",
       "type": "library",
       "version": "0.1.0"
     },

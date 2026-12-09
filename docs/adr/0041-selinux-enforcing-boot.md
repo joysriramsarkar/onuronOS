@@ -6,11 +6,12 @@ Accepted. The **kernel contract is proven** (`build/selinux-probe.py`:
 `selinuxfs` mounts, `policy.33` loads, `enforce=1`, `security.selinux` xattrs on
 rootfs and tmpfs), and the **product QEMU initramfs boots enforcing with zero
 AVC denials** (`build/qemu-selinux-test.py --require-zero-avc --require-domains
---require-ipc`: `enforce=1`, 0 denials, **all 33 supervised services reporting
-their own domain**, 9 activation sockets answering a framed Ping with a Pong,
-and the shell's four client paths succeeding). Every supervised daemon -- the
-seven core services, the nine socket-activated ones and the rest -- runs
-confined; none inherits `init_t`. No physical device has booted it.
+--require-ipc --require-app`: `enforce=1`, 0 denials, **all 33 supervised
+services reporting their own domain**, 9 activation sockets answering a framed
+Ping with a Pong, the shell's four client paths succeeding, and a signed
+`.nilax` installing and running as `nilos_app_t` with an isolated uid). Every
+supervised daemon runs confined; none inherits `init_t`. No physical device has
+booted it.
 
 ## Context
 
@@ -216,7 +217,52 @@ Two service entries were wrong and are fixed:
 All 33 write a readiness marker, so the gate's `--require-domains` covers every
 service instead of only the core.
 
-### 11. What the first SELinux runs found
+### 12. A native app runs in its own domain
+
+An installed `.nilax` payload runs as `nilos_app_t`, not as the service it talks
+to and not as `init_t`:
+
+```
+[app] APP: ctx=system_u:system_r:nilos_app_t
+[app] APP: uid=18441 gid=18441
+[app] APP: payload=/data/app/org.onuron.appcheck/bin/org.onuron.appcheck
+[OK] a .nilax app installed and ran in nilos_app_t with an isolated uid
+```
+
+`tools/nilapp-probe` (a boot hook) does the whole chain in the guest: generate a
+development key under `/run`, pack `appcheck` into a signed `.nilax`, install it
+with `nilpkg`, then launch the installed copy through `nilrt` with
+`LaunchSpec::selinux_context`. `nilrt` writes `/proc/self/attr/exec` after the
+privilege drop, so the transition happens on `execve`; a strict launch refuses
+to continue if the context cannot be set.
+
+Four facts this forced:
+
+- **`no_new_privs` changes the transition rule.** The sandbox always sets
+  `PR_SET_NO_NEW_PRIVS`, and an exec that changes SID under NNP (or on a nosuid
+  mount) requires the `nnp_nosuid_transition` policy capability plus
+  `process2 { nnp_transition nosuid_transition }`. Without it the kernel returns
+  **EPERM with no AVC at all** — the failure looks like a broken launcher.
+- **An app must not inherit the console.** `/dev/console` and `/dev/null` are
+  `device_t` (devtmpfs inodes created before the policy loaded keep the
+  filesystem SID; `genfscon` does not relabel existing inodes), and the policy
+  neverallows an app opening a device. `nilrt` now gives the app pipes and
+  relays them with an `[app]` prefix; reading the pipes after the wait avoids a
+  reader thread.
+- **Install-time DAC matters as much as labels.** PID 1 runs with `umask 077`,
+  so the directories `nilpkg` created were `0700 root` and the app could not
+  read its own payload. `nilpkg` now sets `0755` on the app root and stage tree.
+- **The app's files need the app's label on any filesystem.** Installing with
+  `fscreate` set to `nilos_app_data_t` gives the payload the same type on the
+  diskless QEMU tmpfs as on an xattr `/data`; the kernel then requires
+  `filesystem { associate }` for that type on the filesystem.
+
+Still not covered: an app talking to a service socket (the sandbox rootfs has no
+`/run` view and the IPC policy authorises uids 0/1000, not the per-app uid —
+that is a broker/permission design decision, not a label), and MCS/per-app
+categories.
+
+### 13. What the first SELinux runs found
 
 - **A socket-activated service does not run at boot at all.** `camerad`,
   `telephonyd`, `btd`, `nilupd`, `notifyd`, `nilimed`, `nilttsd`, `nilandroidd`
@@ -251,12 +297,15 @@ service instead of only the core.
   own domain (33 of 33 report their context), nine activation sockets answering
   a framed Ping/Pong, and four shell client calls succeeding. "Zero AVC" now
   covers the whole supervised set, not a subset.
-- What is still not covered: a confined *app* payload (`.nilax`) talking to a
-  service, MCS/per-app categories, a device root filesystem, and any physical
-  hardware. Data directories are per-owner types for the daemons that own one
-  (`nilupd_data_t`, `backup_data_t`, `nilstore_data_t`, `perf_data_t`,
-  `android_data_t`, `tts_cache_t`), but `authd`/`crashd`/`logd`/`ntpd` share
-  `nilos_data_t` for `/data/system` and `/data/logs`.
+- What is still not covered: a confined *app* talking to a service socket (the
+  sandbox has no `/run` view and the IPC policy authorises uids 0/1000, not the
+  per-app uid), MCS/per-app categories, a device root filesystem, and any
+  physical hardware. The app domain itself is proven: a signed `.nilax` installs
+  and runs in `nilos_app_t` with its own uid. Data directories are per-owner
+  types for the daemons that own one (`nilupd_data_t`, `backup_data_t`,
+  `nilstore_data_t`, `perf_data_t`, `android_data_t`, `tts_cache_t`), but
+  `authd`/`crashd`/`logd`/`ntpd` share `nilos_data_t` for `/data/system` and
+  `/data/logs`.
 - `rootfstype=tmpfs` is required for the QEMU initramfs: the default `rootfs`
   (ramfs) does not support `security.selinux` xattrs, so labeling cannot work
   there. A device root filesystem (ext4) uses `fs_use_xattr` and needs an
