@@ -114,14 +114,10 @@
 (sid kernel)
 (sid security)
 (sid unlabeled)
-(sid node)
-(sid netif)
-(sidorder (kernel security unlabeled node netif))
+(sidorder (kernel security unlabeled))
 (sidcontext kernel (system_u system_r kernel_t ((s0) (s0))))
 (sidcontext security (system_u object_r security_t ((s0) (s0))))
 (sidcontext unlabeled (system_u object_r unlabeled_t ((s0) (s0))))
-(sidcontext node (system_u object_r node_t ((s0) (s0))))
-(sidcontext netif (system_u object_r netif_t ((s0) (s0))))
 
 ;; ---------------------------------------------------------------------------
 ;; Core types.

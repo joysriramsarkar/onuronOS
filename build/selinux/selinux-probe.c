@@ -68,7 +68,7 @@ static int write_all(int fd, const char *buf, size_t len) {
 /// policy is loaded, so the result measures the kernel/filesystem, not our
 /// policy.
 static int xattr_roundtrip(const char *path, const char *key) {
-    const char *ctx = "u:object_r:nilos_etc_t:s0";
+    const char *ctx = "system_u:object_r:nilos_etc_t";
     // setxattr needs an existing inode; create a regular file first.
     int created = open(path, O_CREAT | O_RDWR, 0600);
     if (created >= 0)
@@ -120,7 +120,7 @@ static int xattr_works(void) {
         }
         xattr_roundtrip("/xattr-ro", "xattr_rootfs_0555");
         mkdir("/xattr-dir", 0555);
-        const char *ctx = "u:object_r:nilos_etc_t:s0";
+        const char *ctx = "system_u:object_r:nilos_etc_t";
         if (setxattr("/xattr-dir", "security.selinux", ctx, strlen(ctx) + 1, 0) != 0) {
             char detail[128];
             snprintf(detail, sizeof(detail), "setxattr errno=%d:%s", errno,
@@ -168,7 +168,7 @@ int main(void) {
     // same thing here; otherwise the probe cannot print after enforce.
     mkdir("/dev", 0755);
     {
-        const char *console = "u:object_r:console_t";
+        const char *console = "system_u:object_r:console_t";
         setxattr("/dev/console", "security.selinux", console, strlen(console) + 1, 0);
     }
 
