@@ -298,16 +298,19 @@ Tasks:
       6.6.110 from `build/selinux/build-selinux-kernel.sh`, `tools/nilselinux`
       labels 334 paths before load, PID 1 binds `kernel_t`→`init_t`, and
       `build/qemu-selinux-test.py --require-zero-avc` reports `enforce=1`,
-      24 services active, core healthy, **0 AVC denials**. Caveat: most
-      daemons still run in `init_t` because they have no domain (P1-2.2b).
+      24 services active, core healthy, **0 AVC denials**. All seven core
+      services and `inputd` are confined; the rest still run as `init_t`
+      (P1-2.2b).
 - [x] P1-2.2a Domains for `init_t`, `nild_t`, `inputd_t`, `netd_t`, `powerd_t`,
       `nilkeyd_t` with only source-derived grants, exec transitions and
-      `file_contexts` (34 entries); `nilos_app_t` exists with zero grants and
+      `file_contexts` (37 entries); `nilos_app_t` exists with zero grants and
       neverallow rules forbid app→init, raw device/input and `/data` writes.
-- [ ] P1-2.2b Domains for the remaining supervised daemons (`audiod`, `camerad`,
+- [ ] P1-2.2b Domains for the remaining supervised daemons (`camerad`,
       `telephonyd`, `btd`, `nilupd`, `thermald`, `nilwdt`, `notifyd`,
-      `nilimed`, `nilttsd`, `nilandroidd`, `nilshell`, `nilpkg`, `nilbus`,
-      SoftBus, backup/DNS/media) and socket peer-label rules.
+      `nilimed`, `nilttsd`, `nilandroidd`, `nilpkg`, backup/DNS/media) and
+      socket peer-label rules. Done so far: `audiod_t`, `nilbus_t`,
+      `nilshell_t` (all core services are now confined and the enforcing boot
+      still has zero AVCs).
 - [ ] P1-2.3 Wire the SELinux QEMU harness to CI and fail on AVC denials for
       supervised services (`build/qemu-selinux-test.py --require-zero-avc`;
       the kernel build is the slow prerequisite).

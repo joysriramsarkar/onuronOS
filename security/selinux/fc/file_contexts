@@ -28,7 +28,10 @@
 /dev/console	system_u:object_r:console_t
 /usr/bin/netd	system_u:object_r:netd_exec_t
 /usr/bin/nild	system_u:object_r:nild_exec_t
+/usr/bin/audiod	system_u:object_r:audiod_exec_t
 /usr/bin/inputd	system_u:object_r:inputd_exec_t
+/usr/bin/nilbus	system_u:object_r:nilbus_exec_t
 /usr/bin/powerd	system_u:object_r:powerd_exec_t
 /usr/bin/nilinit	system_u:object_r:init_exec_t
 /usr/bin/nilkeyd	system_u:object_r:nilkeyd_exec_t
+/usr/bin/nilshell	system_u:object_r:nilshell_exec_t
