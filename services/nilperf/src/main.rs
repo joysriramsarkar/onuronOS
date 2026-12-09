@@ -251,6 +251,7 @@ fn handle_frame(profiler: &Mutex<PerfProfiler>, frame: &Frame) -> Frame {
 }
 
 fn main() {
+    let _ = nilsd::notify_ready("nilperf", None);
     println!("\x1b[1;32m[nilperf]\x1b[0m Launch Latency & Frame Pacing Profiler active.");
     let profiler = Arc::new(Mutex::new(PerfProfiler::default()));
 

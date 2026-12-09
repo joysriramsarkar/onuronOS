@@ -812,25 +812,27 @@ SDM845 phone: the DTB, partition layout and bootloader policy are per-device.
 `security/selinux/policy/*.cil` compiles with `secilc` into `policy.33`
 (`build.sh --check` prints the size and hash; it is deterministic). The policy
 has a real `classorder`, `system_u`/`system_r`/`object_r`, `kernel`/`security`/
-`unlabeled` SIDs, `fsuse`/`genfscon` for the mounted filesystems, and domains
-for `init`, `nild`, `inputd`, `netd`, `powerd`, `nilkeyd`, `audiod`, `nilbus`,
-`nilshell`, `camerad`, `telephonyd` and `btd` with exec transitions and
-generated `file_contexts`. Rules:
+`unlabeled` SIDs, `fsuse`/`genfscon` for the mounted filesystems, and a domain +
+exec type + transition + `file_context` + readiness marker for **every** service
+in `etc/nilos/services.toml` (all 33). Rules:
 
 - Grants are source-derived, not AVC-derived. The **kernel contract is proven**
   (`build/selinux-probe.py` with a `build/selinux/build-selinux-kernel.sh`
   kernel: `selinuxfs` mount, `policy.33` load, PID 1 → `init_t`, `enforce=1`,
   rootfs+tmpfs `security.selinux` xattr), and the **QEMU initramfs boots
   enforcing with zero AVCs** (`build/qemu-selinux-test.py --require-zero-avc
-  --require-domains --require-ipc`: 336 labels, `enforce=1`, 24 services, core
-  healthy, 11 services reporting their own domain, Ping/Pong on all four
-  confined activation sockets). Do not extend that to a physical device or to
-  full per-service confinement: 13 reporting services still run as `init_t`,
-  several daemons write no readiness marker, and only PID 1 is authorised as an
-  IPC client. The pinned Alpine kernel has no SELinux
-  (`selinuxfs_mount=FAIL errno=19`), and the QEMU root must be
-  `rootfstype=tmpfs` because the default ramfs root cannot store
-  `security.selinux` xattrs.
+  --require-domains --require-ipc`: 336 labels, `enforce=1`, 33 services, core
+  healthy, all 33 reporting their own domain, Ping/Pong on all nine activation
+  sockets, four shell client calls). Do not extend that to a physical device, to
+  MCS/per-app categories or to a confined app payload: those are unproven. The
+  pinned Alpine kernel has no SELinux (`selinuxfs_mount=FAIL errno=19`), and the
+  QEMU root must be `rootfstype=tmpfs` because the default ramfs root cannot
+  store `security.selinux` xattrs.
+- **A new service needs all four pieces.** `build/test_selinux_policy.py` fails
+  if a `services.toml` entry has no `<name>_t`, no `<name>_exec_t`, no exec
+  transition or no `/usr/bin/<binary>` context — and if a socket-activated one
+  has no `socket_label`. Add them when adding a daemon; `init_t` inheritance is
+  a silent failure, not a default.
 - **A domain is observed, not assumed.** Each service writes the context it is
   really running in into its readiness marker (`nilsd::notify_ready`,
   `selinux=`), and `onuron.selinux_report=1` makes nilinit log
@@ -872,6 +874,16 @@ generated `file_contexts`. Rules:
   guard lives to the end of the statement, so the second lock deadlocked. A
   never-started socket-activated daemon can carry a startup deadlock for a long
   time — the boot gate that starts it is what found this.
+- **`services.toml` is the supervision contract, and it can lie.**
+  `nilupd` was listed as `/usr/bin/nilupd` with no argument, so it printed help
+  and exited, and its entry named `/run/nilos/update.sock` while the code binds
+  `/run/onuron/update.sock`; `nilttsd` advertised a socket it never bound;
+  `notifyd` answered only the legacy line protocol. A service entry that starts
+  the wrong command line or names the wrong socket is a silent boot failure, so
+  compare `exec`/`socket_activation` with the source when touching either. The
+  packager takes the **first token** of `exec` as the shipped binary
+  (`load_supervised_bins`), which is what lets `exec = "/usr/bin/nilupd daemon"`
+  work.
 - Boot order is label → load → setcon → enforce, all fail-closed in `nilinit`.
   Labeling (`tools/nilselinux`) must run **before** the policy exists; after
   load the kernel gives PID 1 `kernel_t`, so `nilinit` writes

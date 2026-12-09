@@ -73,12 +73,16 @@ IPC_EXPECTED = [
     "/run/nilos/telephony.sock",
     "/run/nilos/bt.sock",
     "/run/nilos/tts.sock",
+    "/run/nilos/ime.sock",
+    "/run/nilos/notify.sock",
+    "/run/nilos/android.sock",
+    "/run/onuron/update.sock",
 ]
 # The shell is a confined client: `onuron.shell_ipc_probe=1` makes it call the
 # client libraries it really uses, and these are the outcomes that prove the
 # client-side peer rules.
 SHELL_CLIENT_LINE = re.compile(r"SHELL IPC:\s*([a-z]+)=(\S+)")
-SHELL_CLIENT_EXPECTED = ["power", "net", "bus"]
+SHELL_CLIENT_EXPECTED = ["power", "net", "bus", "notify"]
 # Services nilinit starts eagerly and that write a readiness marker. Each must
 # report its own domain; a service that silently stayed in init_t would print
 # `init_t` here and fail the gate.
@@ -90,6 +94,24 @@ EXPECTED_DOMAINS = {
     "audiod": "audiod_t",
     "powerd": "powerd_t",
     "nilshell": "nilshell_t",
+    # Eagerly started second-wave domains: the boot itself exercises these.
+    "thermald": "thermald_t",
+    "nilwdt": "nilwdt_t",
+    "authd": "authd_t",
+    "alarmd": "alarmd_t",
+    "clipd": "clipd_t",
+    "crashd": "crashd_t",
+    "logd": "logd_t",
+    "userd": "userd_t",
+    "vpnd": "vpnd_t",
+    "ntpd": "ntpd_t",
+    "nilperf": "nilperf_t",
+    "backupd": "backupd_t",
+    "dnsd": "dnsd_t",
+    "mediad": "mediad_t",
+    "nilsr": "nilsr_t",
+    "nilstore": "nilstore_t",
+    "niltrace": "niltrace_t",
     # Socket-activated: started by `onuron.activate=` in the test boot, because
     # a lazy service never runs during a boot and its domain would be a claim
     # rather than an observation.
@@ -97,6 +119,11 @@ EXPECTED_DOMAINS = {
     "camerad": "camerad_t",
     "telephonyd": "telephonyd_t",
     "btd": "btd_t",
+    "nilupd": "nilupd_t",
+    "notifyd": "notifyd_t",
+    "nilimed": "nilimed_t",
+    "nilttsd": "nilttsd_t",
+    "nilandroidd": "nilandroidd_t",
 }
 
 
@@ -174,7 +201,7 @@ def run_qemu(qemu, kernel, image, timeout, post_boot=3.0):
         qemu, "-m", "1024", "-kernel", kernel, "-initrd", image,
         "-append", "console=ttyS0 panic=1 selinux=1 audit=1 root=/dev/ram0 rootfstype=tmpfs"
         " onuron.selinux_report=1 onuron.shell_ipc_probe=1"
-        " onuron.activate=inputd,camerad,telephonyd,btd,nilttsd",
+        " onuron.activate=inputd,camerad,telephonyd,btd,nilttsd,nilupd,notifyd,nilimed,nilandroidd",
         "-nographic", "-no-reboot", "-cpu", "max",
     ]
     print("==> booting:", " ".join(cmd[:8]), "...")
@@ -353,7 +380,7 @@ def main(argv=None):
         print("[OK] every expected service reported its own SELinux domain")
     if options.require_ipc:
         print("[OK] every confined service socket answered a Ping with a Pong")
-        print("[OK] the shell reached powerd, netd and nilbus through its own clients")
+        print("[OK] the shell reached powerd, netd, nilbus and notifyd through its own clients")
     return EXIT_OK
 
 

@@ -79,6 +79,7 @@ fn main() {
 
     #[cfg(unix)]
     if let Ok(listener) = nilsd::first_listener_or_bind("/run/nilos/ime.sock") {
+        let _ = nilsd::notify_ready("nilimed", Some("/run/nilos/ime.sock"));
         let policy = nilsd::auth::load_default_policy();
         for stream in listener.incoming() {
             if let Ok(mut s) = stream {

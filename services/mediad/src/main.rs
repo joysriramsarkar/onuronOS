@@ -321,6 +321,7 @@ impl MediaService {
 }
 
 fn main() {
+    let _ = nilsd::notify_ready("mediad", None);
     println!("[mediad] Media Indexer & Scanner Daemon starting...");
     let index_path = PathBuf::from(MEDIA_INDEX_PATH);
     let service = Arc::new(MediaService::new(index_path));

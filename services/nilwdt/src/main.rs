@@ -154,6 +154,7 @@ impl WatchdogFeeder {
 }
 
 fn main() {
+    let _ = nilsd::notify_ready("nilwdt", None);
     println!("\x1b[1;36m[nilwdt]\x1b[0m Onuron OS Hardware Watchdog Feeder Initializing...");
 
     let config = WatchdogConfig::from_env();

@@ -1718,6 +1718,7 @@ name = "notifyd"
 version = "0.1.0"
 dependencies = [
  "nilnotify",
+ "nilprotocol",
  "nilsd",
 ]
 

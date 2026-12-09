@@ -262,6 +262,7 @@ impl VpnService {
 }
 
 fn main() {
+    let _ = nilsd::notify_ready("vpnd", None);
     println!("[vpnd] WireGuard VPN Network Daemon starting...");
     let service = VpnService::new();
 

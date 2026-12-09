@@ -1,0 +1,92 @@
+;; policy/45-service-access.cil — Source-derived access for the second-wave
+;; service domains declared in 15-service-domains.cil.
+;;
+;; The shared domain baseline already grants read-only /proc, /sys, /dev, /run,
+;; /etc and the console. Everything here is an additional capability that the
+;; service's own source performs.
+
+;; --- nilupd -----------------------------------------------------------------
+;; `run_daemon` recovers an interrupted update and serves /run/onuron/update.sock;
+;; the install root is /data/onuron/system (services/nilupd/src/lib.rs).
+(allow nilupd_t nilupd_data_t (dir (read write getattr search add_name remove_name create rmdir)))
+(allow nilupd_t nilupd_data_t (file (read write open getattr setattr create unlink rename)))
+
+;; --- thermald ---------------------------------------------------------------
+;; Reads /sys/class/thermal and writes scaling_max_freq to throttle.
+(allow thermald_t sysfs_t (file (read write open getattr)))
+
+;; --- nilwdt -----------------------------------------------------------------
+;; Opens /dev/watchdog (device_t via the baseline) and issues WDIOC_* ioctls.
+(allow nilwdt_t device_t (dir (read getattr search)))
+
+;; --- notifyd ----------------------------------------------------------------
+(allow notifyd_t notifyd_sock_t (unix_stream_socket (accept read write getattr getopt setopt)))
+
+;; --- nilimed ----------------------------------------------------------------
+(allow nilimed_t nilimed_sock_t (unix_stream_socket (accept read write getattr getopt setopt)))
+
+;; --- nilttsd ----------------------------------------------------------------
+(allow nilttsd_t tts_sock_t (unix_stream_socket (accept read write getattr getopt setopt)))
+(allow nilttsd_t tts_cache_t (dir (read write getattr search add_name remove_name create rmdir)))
+(allow nilttsd_t tts_cache_t (file (read write open getattr setattr create unlink rename)))
+
+;; --- nilandroidd ------------------------------------------------------------
+;; Container layout lives under /data/android; binder/ashmem are device_t nodes.
+(allow nilandroidd_t nilandroidd_sock_t (unix_stream_socket (accept read write getattr getopt setopt)))
+(allow nilandroidd_t android_data_t (dir (read write getattr search add_name remove_name create rmdir)))
+(allow nilandroidd_t android_data_t (file (read write open getattr setattr create unlink rename)))
+
+;; --- authd ------------------------------------------------------------------
+(allow authd_t nilos_data_t (dir (read write getattr search add_name remove_name create rmdir)))
+(allow authd_t nilos_data_t (file (read write open getattr setattr create unlink rename)))
+
+;; --- alarmd -----------------------------------------------------------------
+;; Writes the RTC wakealarm.
+(allow alarmd_t sysfs_t (dir (read getattr search)))
+(allow alarmd_t sysfs_t (lnk_file (read getattr)))
+(allow alarmd_t sysfs_t (file (read write open getattr)))
+
+;; --- clipd ------------------------------------------------------------------
+;; Binds /run/nilos/clip.sock; no filesystem access of its own.
+;; --- crashd -----------------------------------------------------------------
+(allow crashd_t nilos_data_t (dir (read write getattr search add_name remove_name create rmdir)))
+(allow crashd_t nilos_data_t (file (read write open getattr setattr create unlink rename)))
+
+;; --- logd -------------------------------------------------------------------
+(allow logd_t nilos_data_t (dir (read write getattr search add_name remove_name create rmdir)))
+(allow logd_t nilos_data_t (file (read write open getattr setattr create unlink rename)))
+
+;; --- userd ------------------------------------------------------------------
+;; Serves /run/nilos/user.sock; no filesystem access beyond the baseline.
+;; --- vpnd -------------------------------------------------------------------
+(allow vpnd_t nilos_user_data_t (dir (read write getattr search add_name remove_name create rmdir)))
+(allow vpnd_t nilos_user_data_t (file (read write open getattr setattr create unlink rename)))
+
+;; --- ntpd -------------------------------------------------------------------
+(allow ntpd_t nilos_data_t (dir (read write getattr search add_name remove_name create rmdir)))
+(allow ntpd_t nilos_data_t (file (read write open getattr setattr create unlink rename)))
+
+;; --- nilperf ----------------------------------------------------------------
+(allow nilperf_t perf_data_t (dir (read write getattr search add_name remove_name create rmdir)))
+(allow nilperf_t perf_data_t (file (read write open getattr setattr create unlink rename)))
+
+;; --- backupd ----------------------------------------------------------------
+(allow backupd_t backup_data_t (dir (read write getattr search add_name remove_name create rmdir)))
+(allow backupd_t backup_data_t (file (read write open getattr setattr create unlink rename)))
+
+;; --- dnsd -------------------------------------------------------------------
+;; Reads /etc/hosts through the rootfs baseline and binds its own socket.
+;; --- mediad -----------------------------------------------------------------
+(allow mediad_t nilos_user_data_t (dir (read write getattr search add_name remove_name create rmdir)))
+(allow mediad_t nilos_user_data_t (file (read write open getattr setattr create unlink rename)))
+
+;; --- nilsr ------------------------------------------------------------------
+;; Binds /run/nilos/sr.sock; no filesystem access beyond the baseline.
+;; --- nilstore ---------------------------------------------------------------
+(allow nilstore_t nilstore_data_t (dir (read write getattr search add_name remove_name create rmdir)))
+(allow nilstore_t nilstore_data_t (file (read write open getattr setattr create unlink rename)))
+
+;; --- niltrace ---------------------------------------------------------------
+;; Writes /data/perf profiles; reads the tracing filesystem when it is mounted.
+(allow niltrace_t perf_data_t (dir (read write getattr search add_name remove_name create rmdir)))
+(allow niltrace_t perf_data_t (file (read write open getattr setattr create unlink rename)))

@@ -144,6 +144,24 @@ class PackagingConsistencyTests(unittest.TestCase):
             f"'not available'): {missing}",
         )
 
+    def test_exec_with_arguments_resolves_to_the_binary(self):
+        # "/usr/bin/nilupd daemon" supervises `nilupd`, not a binary called
+        # "nilupd daemon"; the packager must look at the first token.
+        import tempfile
+
+        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as handle:
+            handle.write(
+                '[[services]]\nname = "x"\nexec = "/usr/bin/nilupd daemon"\n'
+                'restart = "always"\n'
+            )
+            path = handle.name
+        try:
+            self.assertEqual(mkinitramfs.load_supervised_bins(path), ["nilupd"])
+        finally:
+            import os
+
+            os.unlink(path)
+
     def test_shipped_set_is_supervised_services_plus_required_tools(self):
         supervised = set(mkinitramfs.load_supervised_bins())
         tools = set(mkinitramfs.REQUIRED_NON_SERVICE_BINS)

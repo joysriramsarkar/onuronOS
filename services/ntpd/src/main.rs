@@ -156,6 +156,7 @@ pub fn save_clock_sync(record: &ClockSyncRecord, path: &Path) -> std::io::Result
 }
 
 fn main() {
+    let _ = nilsd::notify_ready("ntpd", None);
     println!("[ntpd] SNTP Lightweight Time Synchronization Daemon starting...");
     let offset_path = PathBuf::from(CLOCK_OFFSET_PATH);
 

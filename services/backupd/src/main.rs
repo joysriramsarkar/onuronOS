@@ -479,6 +479,7 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
 }
 
 fn main() {
+    let _ = nilsd::notify_ready("backupd", None);
     println!("[backupd] Authenticated Encrypted Backup & Restore Daemon starting...");
     let service = Arc::new(BackupService::new());
 

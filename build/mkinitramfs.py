@@ -164,7 +164,9 @@ def load_supervised_bins(services_path=None):
             f"{path} declares no exec entries; refusing to package an image "
             "nilinit has nothing to supervise"
         )
-    return sorted({os.path.basename(exec_path) for exec_path in execs})
+    # `exec` may carry arguments ("/usr/bin/nilupd daemon"); the shipped binary
+    # is the first token, not the whole command line.
+    return sorted({os.path.basename(exec_path.split()[0]) for exec_path in execs})
 
 
 def release_dirs(arch, allow_host_fallback=False):

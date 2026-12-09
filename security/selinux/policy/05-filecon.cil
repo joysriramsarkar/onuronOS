@@ -22,6 +22,28 @@
 (filecon "/usr/bin/camerad" any (system_u object_r camerad_exec_t ((s0) (s0))))
 (filecon "/usr/bin/telephonyd" any (system_u object_r telephonyd_exec_t ((s0) (s0))))
 (filecon "/usr/bin/btd" any (system_u object_r btd_exec_t ((s0) (s0))))
+(filecon "/usr/bin/nilupd" any (system_u object_r nilupd_exec_t ((s0) (s0))))
+(filecon "/usr/bin/thermald" any (system_u object_r thermald_exec_t ((s0) (s0))))
+(filecon "/usr/bin/nilwdt" any (system_u object_r nilwdt_exec_t ((s0) (s0))))
+(filecon "/usr/bin/notifyd" any (system_u object_r notifyd_exec_t ((s0) (s0))))
+(filecon "/usr/bin/nilimed" any (system_u object_r nilimed_exec_t ((s0) (s0))))
+(filecon "/usr/bin/nilttsd" any (system_u object_r nilttsd_exec_t ((s0) (s0))))
+(filecon "/usr/bin/nilandroidd" any (system_u object_r nilandroidd_exec_t ((s0) (s0))))
+(filecon "/usr/bin/authd" any (system_u object_r authd_exec_t ((s0) (s0))))
+(filecon "/usr/bin/alarmd" any (system_u object_r alarmd_exec_t ((s0) (s0))))
+(filecon "/usr/bin/clipd" any (system_u object_r clipd_exec_t ((s0) (s0))))
+(filecon "/usr/bin/crashd" any (system_u object_r crashd_exec_t ((s0) (s0))))
+(filecon "/usr/bin/logd" any (system_u object_r logd_exec_t ((s0) (s0))))
+(filecon "/usr/bin/userd" any (system_u object_r userd_exec_t ((s0) (s0))))
+(filecon "/usr/bin/vpnd" any (system_u object_r vpnd_exec_t ((s0) (s0))))
+(filecon "/usr/bin/ntpd" any (system_u object_r ntpd_exec_t ((s0) (s0))))
+(filecon "/usr/bin/nilperf" any (system_u object_r nilperf_exec_t ((s0) (s0))))
+(filecon "/usr/bin/backupd" any (system_u object_r backupd_exec_t ((s0) (s0))))
+(filecon "/usr/bin/dnsd" any (system_u object_r dnsd_exec_t ((s0) (s0))))
+(filecon "/usr/bin/mediad" any (system_u object_r mediad_exec_t ((s0) (s0))))
+(filecon "/usr/bin/nilsr" any (system_u object_r nilsr_exec_t ((s0) (s0))))
+(filecon "/usr/bin/nilstore" any (system_u object_r nilstore_exec_t ((s0) (s0))))
+(filecon "/usr/bin/niltrace" any (system_u object_r niltrace_exec_t ((s0) (s0))))
 
 ;; --- runtime state ----------------------------------------------------------
 (filecon "/run/nilos(/.*)?" any (system_u object_r nilos_run_t ((s0) (s0))))
@@ -52,6 +74,12 @@
 ;; Cell-broadcast alert store owned by telephonyd; a separate type so the
 ;; telephony domain does not need write access to the rest of /data/nilos.
 (filecon "/data/telephony(/.*)?" any (system_u object_r telephony_data_t ((s0) (s0))))
+(filecon "/data/onuron(/.*)?" any (system_u object_r nilupd_data_t ((s0) (s0))))
+(filecon "/data/backup(/.*)?" any (system_u object_r backup_data_t ((s0) (s0))))
+(filecon "/data/chunks(/.*)?" any (system_u object_r nilstore_data_t ((s0) (s0))))
+(filecon "/data/perf(/.*)?" any (system_u object_r perf_data_t ((s0) (s0))))
+(filecon "/data/android(/.*)?" any (system_u object_r android_data_t ((s0) (s0))))
+(filecon "/data/audio(/.*)?" any (system_u object_r tts_cache_t ((s0) (s0))))
 
 ;; --- configuration ----------------------------------------------------------
 (filecon "/etc/nilos(/.*)?" any (system_u object_r nilos_etc_t ((s0) (s0))))

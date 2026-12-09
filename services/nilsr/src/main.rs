@@ -363,6 +363,7 @@ impl ScreenReaderService {
 }
 
 fn main() {
+    let _ = nilsd::notify_ready("nilsr", None);
     println!("[nilsr] Accessibility Screen Reader service starting...");
     let sr = Arc::new(ScreenReaderService::new());
 

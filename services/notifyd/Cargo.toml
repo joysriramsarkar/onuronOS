@@ -6,3 +6,4 @@ edition = "2021"
 [dependencies]
 nilsd = { path = "../../runtime/nilsd" }
 nilnotify = { path = "../../runtime/nilnotify" }
+nilprotocol = { path = "../../protocol" }

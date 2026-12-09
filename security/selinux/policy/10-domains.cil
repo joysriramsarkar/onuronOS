@@ -148,16 +148,29 @@
 (allow init_t camerad_sock_t (unix_stream_socket (create bind listen getattr getopt)))
 (allow init_t telephonyd_sock_t (unix_stream_socket (create bind listen getattr getopt)))
 (allow init_t btd_sock_t (unix_stream_socket (create bind listen getattr getopt)))
+(allow init_t nilupd_sock_t (unix_stream_socket (create bind listen getattr getopt)))
+(allow init_t nilimed_sock_t (unix_stream_socket (create bind listen getattr getopt)))
+(allow init_t tts_sock_t (unix_stream_socket (create bind listen getattr getopt)))
+(allow init_t nilandroidd_sock_t (unix_stream_socket (create bind listen getattr getopt)))
 
 (allow inputd_t inputd_sock_t (unix_stream_socket (accept read write getattr getopt setopt)))
 (allow camerad_t camerad_sock_t (unix_stream_socket (accept read write getattr getopt setopt)))
 (allow telephonyd_t telephonyd_sock_t (unix_stream_socket (accept read write getattr getopt setopt)))
 (allow btd_t btd_sock_t (unix_stream_socket (accept read write getattr getopt setopt)))
+(allow nilupd_t nilupd_sock_t (unix_stream_socket (accept read write getattr getopt setopt)))
+(allow nilandroidd_t nilandroidd_sock_t (unix_stream_socket (accept read write getattr getopt setopt)))
 
 (allow init_t inputd_sock_t (unix_stream_socket (connectto)))
 (allow init_t camerad_sock_t (unix_stream_socket (connectto)))
 (allow init_t telephonyd_sock_t (unix_stream_socket (connectto)))
 (allow init_t btd_sock_t (unix_stream_socket (connectto)))
+(allow init_t nilupd_sock_t (unix_stream_socket (connectto)))
+(allow init_t nilimed_sock_t (unix_stream_socket (connectto)))
+(allow init_t tts_sock_t (unix_stream_socket (connectto)))
+(allow init_t nilandroidd_sock_t (unix_stream_socket (connectto)))
+(allow nilshell_t tts_sock_t (unix_stream_socket (connectto)))
+(allow nilshell_t nilimed_sock_t (unix_stream_socket (connectto)))
+(allow nilshell_t nilandroidd_sock_t (unix_stream_socket (connectto)))
 
 ;; --- client-side peer rules -------------------------------------------------
 ;; The shell is a real client of these daemons (shell/src/main.rs uses the
@@ -166,10 +179,11 @@
 (allow nilshell_t powerd_t (unix_stream_socket (connectto)))
 (allow nilshell_t netd_t (unix_stream_socket (connectto)))
 (allow nilshell_t nilbus_t (unix_stream_socket (connectto)))
-;; notifyd still runs as init_t, so its listener is labelled notifyd_sock_t and
-;; the client needs only that socket, not every init_t socket.
+;; notifyd's listener is labelled notifyd_sock_t; the daemon now has its own
+;; domain, so the accept is notifyd_t's, not init_t's.
 (allow init_t notifyd_sock_t (unix_stream_socket (create bind listen getattr getopt)))
-(allow init_t notifyd_sock_t (unix_stream_socket (accept read write getattr getopt setopt)))
+(allow init_t notifyd_sock_t (unix_stream_socket (connectto)))
+(allow notifyd_t notifyd_sock_t (unix_stream_socket (accept read write getattr getopt setopt)))
 (allow nilshell_t notifyd_sock_t (unix_stream_socket (connectto)))
 
 ;; --- per-domain process rules ----------------------------------------------

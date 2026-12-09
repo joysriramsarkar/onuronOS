@@ -82,48 +82,69 @@ on the kernel above with `rootfstype=tmpfs` (the default ramfs root has no
 ```
 $ python3 build/qemu-selinux-test.py --kernel ~/kbuild/selinux/bzImage \
       --require-zero-avc --require-domains --require-ipc
-  labels      labeled=336 unchanged=0 unmatched=293 failed=0
+  labels      labeled=336 unchanged=0 unmatched=271 failed=0
   policy      loaded
   enforce     1
   userspace   reached
   AVC denials 0
-  ipc         5 probe(s)
-    PONG                     /run/nilos/bt.sock
-    PONG                     /run/nilos/camera.sock
-    PONG                     /run/nilos/input.sock
-    PONG                     /run/nilos/telephony.sock
-    PONG                     /run/nilos/tts.sock
-  clients     3 shell client call(s)
+  ipc         9 probe(s)
+    PONG  android.sock · bt.sock · camera.sock · ime.sock · input.sock
+    PONG  notify.sock · telephony.sock · tts.sock · update.sock
+  clients     4 shell client call(s)
     bus      ok
     net      ok
+    notify   ok
     power    ok
-  domains     26 service(s) self-reported
+  domains     33 service(s) self-reported
+    alarmd       system_u:system_r:alarmd_t
     audiod       system_u:system_r:audiod_t
+    authd        system_u:system_r:authd_t
+    backupd      system_u:system_r:backupd_t
     btd          system_u:system_r:btd_t
     camerad      system_u:system_r:camerad_t
+    clipd        system_u:system_r:clipd_t
+    crashd       system_u:system_r:crashd_t
+    dnsd         system_u:system_r:dnsd_t
     inputd       system_u:system_r:inputd_t
+    logd         system_u:system_r:logd_t
+    mediad       system_u:system_r:mediad_t
     netd         system_u:system_r:netd_t
+    nilandroidd  system_u:system_r:nilandroidd_t
     nilbus       system_u:system_r:nilbus_t
     nild         system_u:system_r:nild_t
+    nilimed      system_u:system_r:nilimed_t
     nilkeyd      system_u:system_r:nilkeyd_t
+    nilperf      system_u:system_r:nilperf_t
     nilshell     system_u:system_r:nilshell_t
+    nilsr        system_u:system_r:nilsr_t
+    nilstore     system_u:system_r:nilstore_t
+    niltrace     system_u:system_r:niltrace_t
+    nilttsd      system_u:system_r:nilttsd_t
+    nilupd       system_u:system_r:nilupd_t
+    nilwdt       system_u:system_r:nilwdt_t
+    notifyd      system_u:system_r:notifyd_t
+    ntpd         system_u:system_r:ntpd_t
     powerd       system_u:system_r:powerd_t
     telephonyd   system_u:system_r:telephonyd_t
-    ...          (15 more services reported init_t)
-[   OK   ] Onuron OS boot completed in 12575 ms
-           (24 services active, core services verified healthy)
+    thermald     system_u:system_r:thermald_t
+    userd        system_u:system_r:userd_t
+    vpnd         system_u:system_r:vpnd_t
+[   OK   ] Onuron OS boot completed in 4036 ms
+           (33 services active, core services verified healthy)
 [OK] enforcing boot proven with zero unexpected AVC denials
 [OK] every expected service reported its own SELinux domain
 [OK] every confined service socket answered a Ping with a Pong
-[OK] the shell reached powerd, netd and nilbus through its own clients
+[OK] the shell reached powerd, netd, nilbus and notifyd through its own clients
 ```
 
 Each service writes the context it is running in into its readiness marker
 (`nilsd::notify_ready`, `selinux=`), and the harness compares the reported
 domain with the expected one. PID 1 never reads `/proc/<pid>/attr/current`, so
 proving the transition does not require `ptrace` over the domain being checked.
+All 33 supervised services report, so a daemon that forgets its marker (or its
+domain) fails the gate instead of quietly running as `init_t`.
 
-The four socket-activated services are reached through the real activation path:
+The nine socket-activated services are reached through the real activation path:
 PID 1 binds their listeners with the service's socket type (`setsockcreate`
 before `bind`, `socket_label` in `services.toml`), the boot hook runs
 `nilipcprobe` against each, and the probe requires a framed `Ping`/`Pong` answer.
@@ -132,34 +153,29 @@ That exercises `connectto`, `accept`, `read` and `write` across domains.
 The shell is the first *confined client*: `nilshell_t` may `connectto` exactly
 `powerd_t`, `netd_t`, `nilbus_t` and the labelled `notifyd_sock_t`, and
 `onuron.shell_ipc_probe=1` makes it call the real client libraries with the
-strict accessors and print `SHELL IPC: power|net|bus=ok`. The gate requires all
-three. `nilttsd` now serves the socket it advertises (`Ping`, status, and a
-`Speak` request that returns phonemes and a cached WAV path); before this it
-bound nothing and a client hung forever.
+strict accessors and print `SHELL IPC: power|net|bus|notify=ok`. The gate
+requires all four. The notification client is the interesting one: `post()`
+writes the local store even when the daemon is unreachable, so the probe uses
+`post_reporting()`, which says whether the socket write actually happened.
 
 What this proves: the image labels itself before loading the policy, loads
 `policy.33`, binds PID 1 to `init_t`, switches to enforcing, starts the
 supervised set, and completes the boot without an AVC denial **for this
-policy**, with 11 services observed in their own domains, working IPC on the
-five activation sockets, and a confined client reaching its daemons.
+policy**, with all 33 supervised services observed in their own domains, working
+IPC on all nine activation sockets, and a confined client reaching four daemons.
 
-What it does not prove: full per-service confinement (15 reporting services ran
-as `init_t`; several eager daemons do not write a readiness marker and are not
-in the report at all), a confined *app* domain talking to these services (the
-shell is the only confined client covered), the shell's notification connect
-(fire-and-forget, so it is granted but not asserted), a device root filesystem,
-MCS categories, or any physical hardware. The 293 "unmatched" files received the
-explicit default `rootfs_t` label rather than a per-path type.
+What it does not prove: a confined *app* payload talking to these services (the
+shell is the only confined client covered), MCS/per-app categories, a device
+root filesystem, or any physical hardware. The 271 "unmatched" files received
+the explicit default `rootfs_t` label rather than a per-path type. Data
+directories are per-owner types for six daemons, but `authd`, `crashd`, `logd`
+and `ntpd` share `nilos_data_t` for `/data/system` and `/data/logs`.
 
 ## What remains
 
-- A domain for each remaining supervised daemon (11 are confined and observed;
-  the rest still run as `init_t`).
-- Peer rules for a confined `nilsr`/`nilpkg`/app client, and asserting the
-  shell's notification path instead of only granting it.
-- `nilttsd` advertises `/run/nilos/tts.sock` but never binds or accepts; fix it
-  or drop the entry, then include it in the probe.
-- Per-app MCS categories and a domain for `nilpkg`/`nilupd`/media/Android.
+- A confined app (`.nilax`) payload talking to the service sockets, and a
+  per-app `connectto` matrix.
+- Per-app MCS categories.
 - Offline labeling or restorecon for a persistent device root filesystem.
 - An enforcing boot on a physical OnePlus 6T (no device has run this).
 

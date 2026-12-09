@@ -112,20 +112,38 @@ impl NotificationClient {
         title: impl Into<String>,
         body: impl Into<String>,
     ) -> Result<NotificationItem, String> {
+        Self::post_reporting(app, title, body).1
+    }
+
+    /// Like `post`, but also says whether `notifyd` actually received the line.
+    ///
+    /// The daemon and the local store are two paths: `post` writes the store
+    /// even when the socket is absent or denied, so its `Ok` cannot prove the
+    /// IPC path works. A caller that must know (a boot check, a test) uses the
+    /// flag; a UI keeps using `post`.
+    pub fn post_reporting(
+        app: impl Into<String>,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) -> (bool, Result<NotificationItem, String>) {
         let app_s = app.into();
         let title_s = title.into();
         let body_s = body.into();
 
+        let mut delivered = false;
         #[cfg(unix)]
         {
             use std::os::unix::net::UnixStream;
             if let Ok(mut stream) = UnixStream::connect("/run/nilos/notify.sock") {
                 let wire = format!("{}|{}|{}\n", app_s, title_s, body_s);
-                let _ = stream.write_all(wire.as_bytes());
+                delivered = stream.write_all(wire.as_bytes()).is_ok();
             }
         }
 
-        Self::post_to(&Self::default_store_path(), app_s, title_s, body_s)
+        (
+            delivered,
+            Self::post_to(&Self::default_store_path(), app_s, title_s, body_s),
+        )
     }
 }
 
