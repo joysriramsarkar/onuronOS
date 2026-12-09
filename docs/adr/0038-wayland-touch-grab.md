@@ -176,6 +176,9 @@ remain green.
 
 ## Limits
 
+- **The real source is ADR-0040.** This ADR defines the injection model only;
+  the `services/inputd` bridge that calls it, and the geometry contract it uses,
+  live there.
 - **No physical panel or touchscreen has run this.** No real finger, controller
   or evdev report has reached `inject_touch`. The claim is "a client that binds
   `wl_touch` receives correctly serialled, framed, surface-local events".

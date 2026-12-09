@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 ash = "0.37"
 raw-window-handle = "0.5"
+nilprotocol = { path = "../../protocol" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
