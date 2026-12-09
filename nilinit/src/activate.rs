@@ -3,30 +3,91 @@ use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
 
+/// Label the next socket this process creates (`/proc/self/attr/sockcreate`),
+/// or clear the label with `None`.
+///
+/// A listener created by PID 1 carries PID 1's SID unless it is labelled at
+/// creation. Handing an `init_t` socket to a confined daemon makes its
+/// `accept()` a cross-domain operation that SELinux denies, so the socket type
+/// is part of the activation contract, not a cosmetic label.
+#[cfg(unix)]
+fn set_socket_label(label: Option<&str>) -> std::io::Result<()> {
+    use std::io::Write;
+    let value = match label {
+        Some(ctx) => format!("{ctx}\0"),
+        None => "\0".to_string(),
+    };
+    // `fs::write` opens with O_CREAT|O_TRUNC, and the truncate on a procfs
+    // attribute makes the kernel take the `CAP_DAC_OVERRIDE` path (an audit
+    // denial for PID 1). libselinux opens it write-only, so do the same.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/proc/self/attr/sockcreate")?;
+    file.write_all(value.as_bytes())
+}
+
+#[cfg(not(unix))]
+fn set_socket_label(_label: Option<&str>) -> std::io::Result<()> {
+    Ok(())
+}
+
 pub struct SocketActivationManager {
     #[cfg(unix)]
     listeners: HashMap<String, UnixListener>,
     #[cfg(not(unix))]
     listeners: HashMap<String, ()>,
+    #[cfg(unix)]
+    paths: HashMap<String, String>,
 }
 
 impl SocketActivationManager {
     pub fn new() -> Self {
         Self {
             listeners: HashMap::new(),
+            #[cfg(unix)]
+            paths: HashMap::new(),
         }
     }
 
-    pub fn register(&mut self, service_name: &str, socket_path: &str) -> std::io::Result<()> {
+    pub fn register(
+        &mut self,
+        service_name: &str,
+        socket_path: &str,
+        socket_label: Option<&str>,
+    ) -> std::io::Result<()> {
         #[cfg(unix)]
         {
             let _ = std::fs::remove_file(socket_path);
-            let listener = UnixListener::bind(socket_path)?;
+            if let Some(label) = socket_label {
+                // A failed label is reported, not swallowed: the daemon would
+                // otherwise inherit an `init_t` listener and deny on accept.
+                set_socket_label(Some(label)).map_err(|e| {
+                    std::io::Error::new(
+                        e.kind(),
+                        format!("sockcreate {label} for {service_name}: {e}"),
+                    )
+                })?;
+            }
+            let bound = UnixListener::bind(socket_path);
+            // Always clear, even when the bind failed, or every socket created
+            // later in this process would inherit the service's label.
+            if socket_label.is_some() {
+                if let Err(e) = set_socket_label(None) {
+                    eprintln!(
+                        "[nilinit:activate] could not clear sockcreate for {}: {}",
+                        service_name, e
+                    );
+                }
+            }
+            let listener = bound?;
             listener.set_nonblocking(true)?;
+            self.paths
+                .insert(service_name.to_string(), socket_path.to_string());
             self.listeners.insert(service_name.to_string(), listener);
         }
         #[cfg(not(unix))]
         {
+            let _ = socket_label;
             self.listeners.insert(service_name.to_string(), ());
         }
         println!(
@@ -34,6 +95,18 @@ impl SocketActivationManager {
             service_name, socket_path
         );
         Ok(())
+    }
+
+    pub fn path(&self, service_name: &str) -> Option<&str> {
+        #[cfg(unix)]
+        {
+            self.paths.get(service_name).map(|s| s.as_str())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = service_name;
+            None
+        }
     }
 
     pub fn check_pending(&self) -> Vec<String> {

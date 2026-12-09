@@ -1,0 +1,9 @@
+[package]
+name = "nilipcprobe"
+version = "0.1.0"
+edition = "2021"
+description = "OnuronOS IPC probe: connect to a service socket, send Ping, require Pong"
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+nilprotocol = { path = "../../protocol" }

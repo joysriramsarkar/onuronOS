@@ -10,8 +10,8 @@ It is an inventory, not legal advice. It does not decide whether any combination
 
 | Item | Count |
 |---|---|
-| Rust packages (workspace + transitive) | 360 |
-| — workspace-owned | 87 |
+| Rust packages (workspace + transitive) | 361 |
+| — workspace-owned | 88 |
 | — third-party | 273 |
 | Non-Rust components | 7 |
 | Bundled assets | 14 |
@@ -275,6 +275,7 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | nilhal | 0.2.0 | AGPL-3.0-only | yes | — | — |
 | nilimed | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilinit | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| nilipcprobe | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | nilkeyd | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nillang | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilmsg | 0.1.0 | AGPL-3.0-only | yes | — | — |

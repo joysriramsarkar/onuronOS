@@ -81,16 +81,22 @@ on the kernel above with `rootfstype=tmpfs` (the default ramfs root has no
 
 ```
 $ python3 build/qemu-selinux-test.py --kernel ~/kbuild/selinux/bzImage \
-      --require-zero-avc --require-domains
-  labels      labeled=334 unchanged=0 unmatched=291 failed=0
+      --require-zero-avc --require-domains --require-ipc
+  labels      labeled=336 unchanged=0 unmatched=293 failed=0
   policy      loaded
   enforce     1
   userspace   reached
   AVC denials 0
-  domains     23 service(s) self-reported
+  ipc         4 probe(s)
+    PONG                     /run/nilos/bt.sock
+    PONG                     /run/nilos/camera.sock
+    PONG                     /run/nilos/input.sock
+    PONG                     /run/nilos/telephony.sock
+  domains     24 service(s) self-reported
     audiod       system_u:system_r:audiod_t
     btd          system_u:system_r:btd_t
     camerad      system_u:system_r:camerad_t
+    inputd       system_u:system_r:inputd_t
     netd         system_u:system_r:netd_t
     nilbus       system_u:system_r:nilbus_t
     nild         system_u:system_r:nild_t
@@ -99,10 +105,11 @@ $ python3 build/qemu-selinux-test.py --kernel ~/kbuild/selinux/bzImage \
     powerd       system_u:system_r:powerd_t
     telephonyd   system_u:system_r:telephonyd_t
     ...          (13 more services reported init_t)
-[   OK   ] Onuron OS boot completed in 12009 ms
+[   OK   ] Onuron OS boot completed in 12575 ms
            (24 services active, core services verified healthy)
 [OK] enforcing boot proven with zero unexpected AVC denials
 [OK] every expected service reported its own SELinux domain
+[OK] every confined service socket answered a Ping with a Pong
 ```
 
 Each service writes the context it is running in into its readiness marker
@@ -110,26 +117,34 @@ Each service writes the context it is running in into its readiness marker
 domain with the expected one. PID 1 never reads `/proc/<pid>/attr/current`, so
 proving the transition does not require `ptrace` over the domain being checked.
 
+The four socket-activated services are reached through the real activation path:
+PID 1 binds their listeners with the service's socket type (`setsockcreate`
+before `bind`, `socket_label` in `services.toml`), the boot hook runs
+`nilipcprobe` against each, and the probe requires a framed `Ping`/`Pong` answer.
+That exercises `connectto`, `accept`, `read` and `write` across domains.
+
 What this proves: the image labels itself before loading the policy, loads
 `policy.33`, binds PID 1 to `init_t`, switches to enforcing, starts the
 supervised set, and completes the boot without an AVC denial **for this
-policy**, with 10 services observed in their own domains rather than assumed.
+policy**, with 11 services observed in their own domains and working IPC on the
+four confined activation sockets.
 
 What it does not prove: full per-service confinement (13 reporting services ran
 as `init_t`; several eager daemons do not write a readiness marker and are not
-in the report at all), socket activation under SELinux (the activated listener
-is `init_t`-labeled; the boot gate starts those services through a test hook),
-cross-domain IPC (no `connectto`/`accept` peer rules exist), a device root
-filesystem, MCS categories, or any physical hardware. The 291 "unmatched" files
-received the explicit default `rootfs_t` label rather than a per-path type.
+in the report at all), a confined *client* such as `nilshell_t` talking to these
+sockets (the probe runs as `init_t`), `nilttsd`'s advertised socket (it never
+serves), a device root filesystem, MCS categories, or any physical hardware. The
+293 "unmatched" files received the explicit default `rootfs_t` label rather than
+a per-path type.
 
 ## What remains
 
-- A domain for each remaining supervised daemon (10 are confined and observed;
+- A domain for each remaining supervised daemon (11 are confined and observed;
   the rest still run as `init_t`).
-- Per-service socket labels (`setsockcreate` before `bind`) plus explicit
-  accept/connect peer rules, and `LISTEN_FDS` handling in `camerad`, `btd` and
-  `nilandroidd`; today the activated listener carries `init_t`.
+- Client-side peer rules: let `nilshell_t` (and later app domains) connect to
+  the service sockets it is actually authorised to use, instead of only PID 1.
+- `nilttsd` advertises `/run/nilos/tts.sock` but never binds or accepts; fix it
+  or drop the entry, then include it in the probe.
 - Per-app MCS categories and a domain for `nilpkg`/`nilupd`/media/Android.
 - Offline labeling or restorecon for a persistent device root filesystem.
 - An enforcing boot on a physical OnePlus 6T (no device has run this).

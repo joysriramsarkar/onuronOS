@@ -822,11 +822,12 @@ generated `file_contexts`. Rules:
   kernel: `selinuxfs` mount, `policy.33` load, PID 1 → `init_t`, `enforce=1`,
   rootfs+tmpfs `security.selinux` xattr), and the **QEMU initramfs boots
   enforcing with zero AVCs** (`build/qemu-selinux-test.py --require-zero-avc
-  --require-domains`: 334 labels, `enforce=1`, 24 services, core healthy, 10
-  services reporting their own domain). Do not extend that to a physical device
-  or to full per-service confinement: 13 reporting services still run as
-  `init_t`, several daemons write no readiness marker, and socket activation and
-  cross-domain IPC are unproven. The pinned Alpine kernel has no SELinux
+  --require-domains --require-ipc`: 336 labels, `enforce=1`, 24 services, core
+  healthy, 11 services reporting their own domain, Ping/Pong on all four
+  confined activation sockets). Do not extend that to a physical device or to
+  full per-service confinement: 13 reporting services still run as `init_t`,
+  several daemons write no readiness marker, and only PID 1 is authorised as an
+  IPC client. The pinned Alpine kernel has no SELinux
   (`selinuxfs_mount=FAIL errno=19`), and the QEMU root must be
   `rootfstype=tmpfs` because the default ramfs root cannot store
   `security.selinux` xattrs.
@@ -837,17 +838,26 @@ generated `file_contexts`. Rules:
   reading `/proc/<pid>/attr/current` (that needs `ptrace` over the domain being
   checked) or by pointing at a zero-AVC boot: executing an unlabeled binary from
   `init_t` is allowed and silent. Socket-activated services never run during a
-  boot, so the gate starts them with `onuron.start_services=<names>`; that hook
-  starts them *without* the activation fd, because the listener PID 1 binds
-  carries `init_t` (`avc: denied { read write } ... tcontext=init_t
-  tclass=unix_stream_socket`). Per-service socket labels and accept/connect peer
-  rules are the open task; `camerad`, `btd` and `nilandroidd` also still ignore
-  `LISTEN_FDS` and rebind, which drops the first activation connection.
+  boot, so the gate connects to them with `onuron.activate=<names>` and a real
+  client (`tools/nilipcprobe`) that requires a framed Ping/Pong.
+- **An activation listener is labelled when it is created.** PID 1 writes
+  `/proc/self/attr/sockcreate` before `bind` (type comes from `socket_label` in
+  `etc/nilos/services.toml`) and clears it afterwards; unlabelled, the socket is
+  `init_t` and the daemon's `accept()` is a cross-domain denial. The policy
+  grants create/bind/connectto to PID 1, accept/read/write to the owning domain,
+  and nothing else. Write the attribute with a plain write-only open
+  (`OpenOptions`), never `fs::write`: `O_CREAT|O_TRUNC` on a procfs attribute
+  makes the kernel take the `CAP_DAC_OVERRIDE` path and logs a `dac_override`
+  denial for PID 1. A socket-activated daemon must use
+  `nilsd::first_listener_or_bind()`; a plain `bind()` unlinks PID 1's listener
+  and drops the connection that triggered activation.
 - **One mutex guard per `println!`.** `btd` hung in its first real start because
   `manager.lock().unwrap()` appeared twice in one `println!`; the temporary
   guard lives to the end of the statement, so the second lock deadlocked. A
   never-started socket-activated daemon can carry a startup deadlock for a long
-  time — the boot gate that starts it is what found this.
+  time — the boot gate that starts it is what found this. `nilttsd` still
+  advertises `/run/nilos/tts.sock` without ever binding; that is a known defect,
+  not a working service.
 - Boot order is label → load → setcon → enforce, all fail-closed in `nilinit`.
   Labeling (`tools/nilselinux`) must run **before** the policy exists; after
   load the kernel gives PID 1 `kernel_t`, so `nilinit` writes

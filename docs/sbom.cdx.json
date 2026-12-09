@@ -1637,6 +1637,13 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:cargo/nilipcprobe@0.1.0",
+      "name": "nilipcprobe",
+      "purl": "pkg:cargo/nilipcprobe@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
       "bom-ref": "pkg:cargo/nilkeyd@0.1.0",
       "name": "nilkeyd",
       "purl": "pkg:cargo/nilkeyd@0.1.0",

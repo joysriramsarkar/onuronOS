@@ -684,20 +684,11 @@ pub fn handle_client_frame(manager: &mut TelephonyManager, frame: &Frame) -> Fra
 
 #[cfg(unix)]
 fn run_unix_socket_server(manager: Arc<Mutex<TelephonyManager>>, sock_path: PathBuf) {
-    use std::os::unix::net::UnixListener;
-
-    if sock_path.exists() {
-        let _ = fs::remove_file(&sock_path);
-    }
-    if let Some(parent) = sock_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-
-    let listener = match UnixListener::bind(&sock_path) {
+    let listener = match nilsd::first_listener_or_bind(&sock_path.to_string_lossy()) {
         Ok(l) => l,
         Err(e) => {
             eprintln!(
-                "[telephonyd] Failed to bind Unix socket {}: {}",
+                "[telephonyd] [ FAIL ] cannot listen on {}: {}",
                 sock_path.display(),
                 e
             );
@@ -709,6 +700,7 @@ fn run_unix_socket_server(manager: Arc<Mutex<TelephonyManager>>, sock_path: Path
         "[telephonyd] Listening for IPC connections on {}",
         sock_path.display()
     );
+    let _ = nilsd::notify_ready("telephonyd", Some(TELEPHONY_SOCK_PATH));
 
     let policy = nilsd::auth::load_default_policy();
     for stream in listener.incoming() {

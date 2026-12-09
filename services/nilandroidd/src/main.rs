@@ -18,8 +18,6 @@ use isolation::ContainerProfile;
 use nilprotocol::{Frame, MessageType};
 #[cfg(unix)]
 use std::io::{Read, Write};
-#[cfg(unix)]
-use std::os::unix::net::UnixListener;
 use std::sync::{Arc, Mutex};
 
 /// OnuronOS extension message types for the Android bridge (outside the
@@ -129,53 +127,56 @@ fn main() {
 
     #[cfg(unix)]
     {
-        let _ = std::fs::remove_file("/run/nilos/android.sock");
-        if let Ok(listener) = UnixListener::bind("/run/nilos/android.sock") {
-            println!(
-                "\x1b[1;32m[nilandroidd] [  OK  ]\x1b[0m Listening on /run/nilos/android.sock"
-            );
-            let _ = nilsd::notify_ready("nilandroidd", Some("/run/nilos/android.sock"));
-            let policy = nilsd::auth::load_default_policy();
-            for stream in listener.incoming() {
-                if let Ok(mut s) = stream {
-                    // C1: the Android bridge is restricted by IPC policy.
-                    if !nilsd::auth::authorize_stream(&policy, "nilandroidd", &s) {
-                        continue;
-                    }
-                    let mgr = Arc::clone(&manager);
-                    std::thread::spawn(move || {
-                        let mut buf = [0u8; 4096];
-                        while let Ok(n) = s.read(&mut buf) {
-                            if n == 0 {
-                                break;
-                            }
-                            let resp = if n >= 4 && buf[..4] == nilprotocol::PROTOCOL_MAGIC {
-                                let mut cursor = std::io::Cursor::new(&buf[..n]);
-                                match Frame::read_from(&mut cursor) {
-                                    Ok(frame) => handle_ipc_request(&frame, &mgr),
-                                    Err(e) => Frame::new(
-                                        MessageType::ErrorResponse,
-                                        0,
-                                        format!("frame parse error: {e}").into_bytes(),
-                                    ),
-                                }
-                            } else {
-                                // Legacy line protocol retained for the
-                                // nilandroid-client compatibility path.
-                                let cmd = String::from_utf8_lossy(&buf[..n]).trim().to_string();
-                                handle_legacy_line(&cmd, &mgr)
-                            };
-                            if resp.write_to(&mut s).is_err() {
-                                break;
-                            }
+        match nilsd::first_listener_or_bind("/run/nilos/android.sock") {
+            Ok(listener) => {
+                println!(
+                    "\x1b[1;32m[nilandroidd] [  OK  ]\x1b[0m Listening on /run/nilos/android.sock"
+                );
+                let _ = nilsd::notify_ready("nilandroidd", Some("/run/nilos/android.sock"));
+                let policy = nilsd::auth::load_default_policy();
+                for stream in listener.incoming() {
+                    if let Ok(mut s) = stream {
+                        // C1: the Android bridge is restricted by IPC policy.
+                        if !nilsd::auth::authorize_stream(&policy, "nilandroidd", &s) {
+                            continue;
                         }
-                    });
+                        let mgr = Arc::clone(&manager);
+                        std::thread::spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            while let Ok(n) = s.read(&mut buf) {
+                                if n == 0 {
+                                    break;
+                                }
+                                let resp = if n >= 4 && buf[..4] == nilprotocol::PROTOCOL_MAGIC {
+                                    let mut cursor = std::io::Cursor::new(&buf[..n]);
+                                    match Frame::read_from(&mut cursor) {
+                                        Ok(frame) => handle_ipc_request(&frame, &mgr),
+                                        Err(e) => Frame::new(
+                                            MessageType::ErrorResponse,
+                                            0,
+                                            format!("frame parse error: {e}").into_bytes(),
+                                        ),
+                                    }
+                                } else {
+                                    // Legacy line protocol retained for the
+                                    // nilandroid-client compatibility path.
+                                    let cmd = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+                                    handle_legacy_line(&cmd, &mgr)
+                                };
+                                if resp.write_to(&mut s).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
                 }
             }
-        } else {
-            eprintln!(
-                "\x1b[1;31m[nilandroidd] [ FAIL ]\x1b[0m Cannot bind /run/nilos/android.sock"
-            );
+            Err(e) => {
+                eprintln!(
+                    "\x1b[1;31m[nilandroidd] [ FAIL ]\x1b[0m Cannot listen on /run/nilos/android.sock: {}",
+                    e
+                );
+            }
         }
     }
     #[cfg(not(unix))]

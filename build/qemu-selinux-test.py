@@ -65,6 +65,14 @@ LABEL_LINE = re.compile(r"labeled=(\d+)\s+unchanged=(\d+)\s+unmatched=(\d+)\s+fa
 # A service reporting the SELinux context it is running in:
 #   [ SELINUX ] SELinux service domain: nild=system_u:system_r:nild_t:s0
 DOMAIN_LINE = re.compile(r"SELinux service domain:\s*([A-Za-z0-9_.-]+)=(\S+)")
+# `nilipcprobe` proves a client can actually use the service socket.
+IPC_LINE = re.compile(r"IPC:\s*(\S+)\s+(PONG|FAIL\b.*)")
+IPC_EXPECTED = [
+    "/run/nilos/input.sock",
+    "/run/nilos/camera.sock",
+    "/run/nilos/telephony.sock",
+    "/run/nilos/bt.sock",
+]
 # Services nilinit starts eagerly and that write a readiness marker. Each must
 # report its own domain; a service that silently stayed in init_t would print
 # `init_t` here and fail the gate.
@@ -76,9 +84,10 @@ EXPECTED_DOMAINS = {
     "audiod": "audiod_t",
     "powerd": "powerd_t",
     "nilshell": "nilshell_t",
-    # Socket-activated, started by `onuron.start_services=` in the test boot
-    # because a lazy service never runs during a boot and its domain would be a
-    # claim rather than an observation.
+    # Socket-activated: started by `onuron.activate=` in the test boot, because
+    # a lazy service never runs during a boot and its domain would be a claim
+    # rather than an observation.
+    "inputd": "inputd_t",
     "camerad": "camerad_t",
     "telephonyd": "telephonyd_t",
     "btd": "btd_t",
@@ -101,6 +110,7 @@ def parse_serial(text):
         "boot_complete": False,
         "avcs": [],
         "domains": {},
+        "ipc": {},
     }
     for line in text.splitlines():
         match = LABEL_LINE.search(line)
@@ -122,6 +132,9 @@ def parse_serial(text):
         domain = DOMAIN_LINE.search(line)
         if domain:
             result["domains"][domain.group(1)] = domain.group(2)
+        ipc = IPC_LINE.search(line)
+        if ipc:
+            result["ipc"][ipc.group(1)] = ipc.group(2)
         avc = AVC.search(line)
         if avc:
             perms = avc.group(1).split()
@@ -150,7 +163,7 @@ def run_qemu(qemu, kernel, image, timeout):
     cmd = [
         qemu, "-m", "1024", "-kernel", kernel, "-initrd", image,
         "-append", "console=ttyS0 panic=1 selinux=1 audit=1 root=/dev/ram0 rootfstype=tmpfs"
-        " onuron.selinux_report=1 onuron.start_services=camerad,telephonyd,btd",
+        " onuron.selinux_report=1 onuron.activate=inputd,camerad,telephonyd,btd",
         "-nographic", "-no-reboot", "-cpu", "max",
     ]
     print("==> booting:", " ".join(cmd[:8]), "...")
@@ -197,6 +210,8 @@ def main(argv=None):
                         help="fail on any AVC denial (the enforcing gate)")
     parser.add_argument("--require-domains", action="store_true",
                         help="fail unless every core service self-reports its own domain")
+    parser.add_argument("--require-ipc", action="store_true",
+                        help="fail unless nilipcprobe gets a Pong from every confined service socket")
     parser.add_argument("--log", help="write the serial log here")
     options = parser.parse_args(argv)
 
@@ -270,6 +285,20 @@ def main(argv=None):
     print(f"  AVC denials {len(avcs)}")
     for (source, target, cls, perms), count in summarise_avcs(avcs):
         print(f"    {count:4d}x {source} -> {target} : {cls} {{ {' '.join(perms)} }}")
+    ipc = parsed["ipc"]
+    if ipc:
+        print(f"  ipc         {len(ipc)} probe(s)")
+        for path, verdict in sorted(ipc.items()):
+            print(f"    {verdict:<24} {path}")
+    else:
+        print("  ipc         NOT PROBED")
+    if options.require_ipc:
+        for path in IPC_EXPECTED:
+            verdict = ipc.get(path)
+            if verdict is None:
+                failures.append(f"no IPC probe result for {path}")
+            elif verdict != "PONG":
+                failures.append(f"IPC probe failed for {path}: {verdict}")
     if domains:
         print(f"  domains     {len(domains)} service(s) self-reported")
         for service, reported in sorted(domains.items()):
@@ -291,6 +320,8 @@ def main(argv=None):
           if options.require_zero_avc else "[OK] enforcing boot proven")
     if options.require_domains:
         print("[OK] every expected service reported its own SELinux domain")
+    if options.require_ipc:
+        print("[OK] every confined service socket answered a Ping with a Pong")
     return EXIT_OK
 
 

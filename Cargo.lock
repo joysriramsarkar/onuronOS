@@ -1387,6 +1387,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nilipcprobe"
+version = "0.1.0"
+dependencies = [
+ "nilprotocol",
+]
+
+[[package]]
 name = "nilkeyd"
 version = "0.1.0"
 dependencies = [
