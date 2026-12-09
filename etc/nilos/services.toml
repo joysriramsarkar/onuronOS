@@ -76,9 +76,10 @@ socket_label = "system_u:object_r:btd_sock_t"
 
 [[services]]
 name = "nilupd"
-exec = "/usr/bin/nilupd"
+exec = "/usr/bin/nilupd daemon"
 restart = "always"
-socket_activation = "/run/nilos/update.sock"
+socket_activation = "/run/onuron/update.sock"
+socket_label = "system_u:object_r:nilupd_sock_t"
 
 [[services]]
 name = "thermald"
@@ -101,16 +102,19 @@ socket_label = "system_u:object_r:notifyd_sock_t"
 name = "nilimed"
 exec = "/usr/bin/nilimed"
 socket_activation = "/run/nilos/ime.sock"
+socket_label = "system_u:object_r:nilimed_sock_t"
 
 [[services]]
 name = "nilttsd"
 exec = "/usr/bin/nilttsd"
 socket_activation = "/run/nilos/tts.sock"
+socket_label = "system_u:object_r:tts_sock_t"
 
 [[services]]
 name = "nilandroidd"
 exec = "/usr/bin/nilandroidd"
 socket_activation = "/run/nilos/android.sock"
+socket_label = "system_u:object_r:nilandroidd_sock_t"
 
 # Shipped daemons that previously had no start path. Each main() is a real
 # supervisor loop; a binary that is shipped but never started is dead weight,

@@ -1,5 +1,12 @@
 // services/notifyd/src/main.rs — Notification Broker
+//
+// IPC on /run/nilos/notify.sock. Two clients exist:
+//   * the canonical framed protocol (`nilprotocol`: Ping/status), used by probes
+//     and by anything that expects the same wire format as every other service;
+//   * the legacy `app|title|body\n` line the notification client still writes.
+// The first four bytes decide which one a connection speaks.
 use nilnotify::{NotificationClient, NotificationItem};
+use nilprotocol::{Frame, MessageType};
 #[cfg(unix)]
 use std::io::{Read, Write};
 use std::path::Path;
@@ -19,6 +26,43 @@ pub fn process_notification_message(store_path: &Path, raw: &str) -> Option<Noti
     NotificationClient::post_to(store_path, app, title, body).ok()
 }
 
+/// Answer the canonical framed protocol. Posting a notification stays on the
+/// legacy line protocol; a framed request is a liveness/status check, and an
+/// unknown type is an explicit error rather than a closed socket.
+fn handle_framed(frame: &Frame) -> Frame {
+    match MessageType::from(frame.message_type) {
+        MessageType::Ping => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
+        MessageType::ServiceStatusRequest => {
+            let status = nilprotocol::ServiceStatusPayload {
+                service_name: "notifyd".to_string(),
+                is_ready: true,
+                is_simulated: false,
+                backend_name: "notification store".to_string(),
+                uptime_secs: 0,
+                request_count: 0,
+                last_error: None,
+            };
+            Frame::with_json(
+                MessageType::ServiceStatusResponse,
+                frame.request_id,
+                &status,
+            )
+            .unwrap_or_else(|e| {
+                Frame::new(
+                    MessageType::ErrorResponse,
+                    frame.request_id,
+                    e.to_string().into_bytes(),
+                )
+            })
+        }
+        _ => Frame::new(
+            MessageType::ErrorResponse,
+            frame.request_id,
+            b"unsupported message type".to_vec(),
+        ),
+    }
+}
+
 fn main() {
     println!("[notifyd] Notification Broker starting...");
     let _ = nilsd::notify_ready("notifyd", Some("/run/nilos/notify.sock"));
@@ -34,18 +78,39 @@ fn main() {
                     if !nilsd::auth::authorize_stream(&policy, "notifyd", &s) {
                         continue;
                     }
-                    let mut buf = [0u8; 1024];
-                    if let Ok(n) = s.read(&mut buf) {
-                        let msg = String::from_utf8_lossy(&buf[..n]);
-                        if let Some(item) = process_notification_message(&store_path, &msg) {
-                            println!(
-                                "[NOTIFY BANNER] [{}] {}: {}",
-                                item.app, item.title, item.body
-                            );
-                            let _ = s.write_all(b"OK\n");
-                        } else {
-                            let _ = s.write_all(b"ERR empty\n");
+                    let mut head = [0u8; 4];
+                    let Ok(n) = s.read(&mut head) else {
+                        continue;
+                    };
+                    if n == 0 {
+                        continue;
+                    }
+                    if n == 4 && head == nilprotocol::PROTOCOL_MAGIC {
+                        let mut wire = std::io::Cursor::new(head.to_vec()).chain(&mut s);
+                        match Frame::read_from(&mut wire) {
+                            Ok(frame) => {
+                                let response = handle_framed(&frame);
+                                let _ = nilprotocol::write_frame(&mut s, &response);
+                            }
+                            Err(e) => eprintln!("[notifyd] malformed frame: {e}"),
                         }
+                        continue;
+                    }
+                    // Legacy line protocol (the client writes `app|title|body`).
+                    let mut buf = vec![0u8; 1024];
+                    let used = head[..n].to_vec();
+                    let extra = s.read(&mut buf).unwrap_or(0);
+                    let mut msg = used;
+                    msg.extend_from_slice(&buf[..extra]);
+                    let msg = String::from_utf8_lossy(&msg);
+                    if let Some(item) = process_notification_message(&store_path, &msg) {
+                        println!(
+                            "[NOTIFY BANNER] [{}] {}: {}",
+                            item.app, item.title, item.body
+                        );
+                        let _ = s.write_all(b"OK\n");
+                    } else {
+                        let _ = s.write_all(b"ERR empty\n");
                     }
                 }
             }
@@ -63,6 +128,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn framed_ping_returns_pong() {
+        let ping = Frame::new(MessageType::Ping, 3, Vec::new());
+        let pong = handle_framed(&ping);
+        assert_eq!(MessageType::from(pong.message_type), MessageType::Pong);
+        assert_eq!(pong.request_id, 3);
+    }
+
+    #[test]
+    fn framed_unknown_type_is_an_error_not_a_silent_close() {
+        let frame = Frame::new(MessageType::from(0x0DFF), 1, Vec::new());
+        let reply = handle_framed(&frame);
+        assert_eq!(
+            MessageType::from(reply.message_type),
+            MessageType::ErrorResponse
+        );
+    }
 
     #[test]
     fn test_process_notification_message_formats() {

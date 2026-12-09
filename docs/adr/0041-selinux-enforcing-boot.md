@@ -6,14 +6,11 @@ Accepted. The **kernel contract is proven** (`build/selinux-probe.py`:
 `selinuxfs` mounts, `policy.33` loads, `enforce=1`, `security.selinux` xattrs on
 rootfs and tmpfs), and the **product QEMU initramfs boots enforcing with zero
 AVC denials** (`build/qemu-selinux-test.py --require-zero-avc --require-domains
---require-ipc`: `enforce=1`, 0 denials, 11 services reporting their own domain,
-and all four confined service sockets answering a framed Ping with a Pong). The
-confined set is the seven core services (`nild`, `nilkeyd`, `nilbus`, `netd`,
-`audiod`, `powerd`, `nilshell`) plus `inputd`, `camerad`, `telephonyd` and `btd`.
-The last four are socket-activated: the boot gate starts them through the real
-activation path, whose listener is labelled with the service's socket type. The
-other supervised daemons still run as `init_t` and the boot log says so. No
-physical device has booted it.
+--require-ipc`: `enforce=1`, 0 denials, **all 33 supervised services reporting
+their own domain**, 9 activation sockets answering a framed Ping with a Pong,
+and the shell's four client paths succeeding). Every supervised daemon -- the
+seven core services, the nine socket-activated ones and the rest -- runs
+confined; none inherits `init_t`. No physical device has booted it.
 
 ## Context
 
@@ -197,7 +194,29 @@ was already running.
   reachable" for a daemon that was about to bind. The probe waits (bounded) and
   reports the last error instead of guessing.
 
-### 10. What the first SELinux runs found
+### 10. The set is complete: one domain per supervised service
+
+All 33 services in `etc/nilos/services.toml` now have a domain, an exec type, a
+`typetransition` and a `file_context`. `15-service-domains.cil` holds the
+second wave and `45-service-access.cil` their source-derived grants; a policy
+test fails if a service entry has any of the four missing, so a new daemon
+cannot quietly inherit `init_t`.
+
+Two service entries were wrong and are fixed:
+
+- `nilupd` was supervised as `/usr/bin/nilupd` with no argument, so it printed
+  help and exited (restart loop), and the entry named
+  `/run/nilos/update.sock` while `run_daemon` binds
+  `/run/onuron/update.sock`. It now runs as `nilupd daemon` on the socket the
+  code uses.
+- `notifyd` answered only the legacy `app|title|body` line, so a canonical
+  framed client (the probe) failed to read a reply. It now answers
+  `Ping`/status frames and keeps the legacy line for the notification client.
+
+All 33 write a readiness marker, so the gate's `--require-domains` covers every
+service instead of only the core.
+
+### 11. What the first SELinux runs found
 
 - **A socket-activated service does not run at boot at all.** `camerad`,
   `telephonyd`, `btd`, `nilupd`, `notifyd`, `nilimed`, `nilttsd`, `nilandroidd`
@@ -228,17 +247,16 @@ was already running.
 
 - "SELinux is enforcing" now has both a probe log and a boot log. A compiling
   policy, a shipped binary or a green unit test is still not enough.
-- The green boot is an initramfs boot. Eleven services report their own domain
-  (the seven core services plus `inputd`, `camerad`, `telephonyd`, `btd`); the
-  rest report `init_t`, and the boot log lists them. "Zero AVC" proves the policy
-  and boot path for what actually ran, not full per-service confinement.
-- Socket activation and socket peer rules are exercised by the boot gate for the
-  five confined/activation sockets (labelled listener, `connectto`, `accept`,
-  framed Ping/Pong) and for the shell's client path to `powerd`, `netd` and
-  `nilbus` (`SHELL IPC: ...=ok`). The shell's notification connect is
-  source-derived but not asserted (the client is fire-and-forget), a confined
-  app domain talking to the other daemons is not covered, and the unconfined
-  activated daemons still run as `init_t`.
+- The green boot is an initramfs boot with **every** supervised service in its
+  own domain (33 of 33 report their context), nine activation sockets answering
+  a framed Ping/Pong, and four shell client calls succeeding. "Zero AVC" now
+  covers the whole supervised set, not a subset.
+- What is still not covered: a confined *app* payload (`.nilax`) talking to a
+  service, MCS/per-app categories, a device root filesystem, and any physical
+  hardware. Data directories are per-owner types for the daemons that own one
+  (`nilupd_data_t`, `backup_data_t`, `nilstore_data_t`, `perf_data_t`,
+  `android_data_t`, `tts_cache_t`), but `authd`/`crashd`/`logd`/`ntpd` share
+  `nilos_data_t` for `/data/system` and `/data/logs`.
 - `rootfstype=tmpfs` is required for the QEMU initramfs: the default `rootfs`
   (ramfs) does not support `security.selinux` xattrs, so labeling cannot work
   there. A device root filesystem (ext4) uses `fs_use_xattr` and needs an
@@ -247,6 +265,5 @@ was already running.
   the harness skips with instructions when it is absent, and the SELinux
   workflow uses `--require-ready`/`--require-zero-avc` where the kernel exists.
 - Remaining, explicitly not claimed: a device rootfs labeled on disk, per-app
-  MCS categories, a domain for every shipped service (package manager, update,
-  media and the Android bridge still run as `init_t`), a confined *client*
-  domain authorised to talk to each service socket, and any hardware validation.
+  MCS categories, a confined app payload talking to the service sockets, and any
+  hardware validation.

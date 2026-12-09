@@ -501,6 +501,7 @@ impl NilTraceService {
 }
 
 fn main() {
+    let _ = nilsd::notify_ready("niltrace", None);
     println!("[niltrace] ftrace to Chrome JSON Profiler daemon starting...");
     let service = Arc::new(NilTraceService::new());
 

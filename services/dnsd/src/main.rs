@@ -378,6 +378,7 @@ fn now_secs() -> u64 {
 }
 
 fn main() {
+    let _ = nilsd::notify_ready("dnsd", None);
     println!("[dnsd] DNS-over-TLS Secure Resolver & Local Cache Daemon starting...");
     let service = Arc::new(DnsService::new());
 

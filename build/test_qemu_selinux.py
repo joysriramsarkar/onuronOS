@@ -122,7 +122,7 @@ audit: type=1400 audit(1.2:3): avc:  denied  { read open } for pid=12 comm="nild
         self.assertEqual(parsed["clients"]["power"], "ok")
         self.assertTrue(parsed["clients"]["net"].startswith("fail"))
         self.assertEqual(
-            harness.SHELL_CLIENT_EXPECTED, ["power", "net", "bus"]
+            harness.SHELL_CLIENT_EXPECTED, ["power", "net", "bus", "notify"]
         )
 
 

@@ -108,6 +108,7 @@ fn apply_throttle() {
 }
 
 fn main() {
+    let _ = nilsd::notify_ready("thermald", None);
     println!("\x1b[1;36m[thermald]\x1b[0m Thermal Throttling & Power Capping active.");
     loop {
         thread::sleep(Duration::from_secs(30));

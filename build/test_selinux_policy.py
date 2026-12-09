@@ -221,6 +221,34 @@ class SelinuxPolicyTests(unittest.TestCase):
             )
         self.assertGreater(checked, 0, "no confined socket-activated service found")
 
+    def test_every_supervised_service_has_a_domain_and_a_context(self):
+        """A daemon without a domain inherits init_t; without a filecon the
+        transition cannot fire. Both are silent, so assert both here."""
+        services_toml = os.path.join(TOP, "etc", "nilos", "services.toml")
+        with open(services_toml, encoding="utf-8") as f:
+            entries = re.split(r"^\[\[services\]\]", f.read(), flags=re.M)[1:]
+        fc_path = os.path.join(SELINUX, "fc", "file_contexts")
+        with open(fc_path, encoding="utf-8") as f:
+            contexts = f.read()
+        missing = []
+        for entry in entries:
+            name = re.search(r'^name\s*=\s*"([^"]+)"', entry, flags=re.M)
+            if not name:
+                continue
+            svc = name.group(1)
+            exec_line = re.search(r'^exec\s*=\s*"([^"]+)"', entry, flags=re.M)
+            binary = os.path.basename(exec_line.group(1).split()[0]) if exec_line else svc
+            if f"(type {svc}_t)" not in self.text:
+                missing.append(f"{svc}: no domain type {svc}_t")
+            if f"(type {svc}_exec_t)" not in self.text:
+                missing.append(f"{svc}: no exec type {svc}_exec_t")
+            transition = f"(typetransition init_t {svc}_exec_t process {svc}_t)"
+            if transition not in self.text:
+                missing.append(f"{svc}: no exec transition")
+            if f"/usr/bin/{binary}" not in contexts:
+                missing.append(f"{svc}: no file context for /usr/bin/{binary}")
+        self.assertEqual(missing, [], "services with an incomplete domain: " + "; ".join(missing))
+
 
 if __name__ == "__main__":
     unittest.main()

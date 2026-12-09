@@ -2542,13 +2542,17 @@ fn shell_ipc_probe_if_requested() {
         Ok(()) => println!("SHELL IPC: bus=ok"),
         Err(e) => println!("SHELL IPC: bus=fail {e}"),
     }
-    // The notification client is fire-and-forget (it ignores a connect failure
-    // and still writes the local store), so there is no result to print; the
-    // call still exercises `connectto` and a denial would be logged as an AVC.
-    let _ = nilnotify::NotificationClient::post(
+    // The notification client writes a local store even when the daemon is
+    // unreachable, so the store's `Ok` proves nothing about the socket: ask the
+    // client which path actually delivered.
+    let (delivered, _) = nilnotify::NotificationClient::post_reporting(
         "boot-check",
         "selinux ipc probe",
         "notification path exercised",
+    );
+    println!(
+        "SHELL IPC: notify={}",
+        if delivered { "ok" } else { "fail" }
     );
 }
 

@@ -1336,6 +1336,7 @@ pub fn run_daemon() -> ! {
                 }
             };
             println!("\x1b[1;32m[nilupd] [  OK  ]\x1b[0m IPC Server listening on /run/onuron/update.sock");
+            let _ = nilsd::notify_ready("nilupd", Some("/run/onuron/update.sock"));
 
             let policy = nilsd::auth::load_default_policy();
             for stream in listener.incoming() {

@@ -230,6 +230,7 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
 }
 
 fn main() {
+    let _ = nilsd::notify_ready("nilstore", None);
     let store = std::sync::Arc::new(ChunkStore::default());
     println!(
         "[nilstore] 4KiB Content-Addressed Delta Chunk Server active. Cached chunks: {}",
