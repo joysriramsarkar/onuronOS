@@ -496,13 +496,10 @@ impl Framed {
         };
         match MessageType::from(frame.message_type) {
             MessageType::InputEventsBatch => frame.parse_json().map(Some).map_err(to_io),
-            MessageType::ErrorResponse => Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!(
-                    "inputd refused a poll: {}",
-                    String::from_utf8_lossy(&frame.payload)
-                ),
-            )),
+            MessageType::ErrorResponse => Err(io::Error::other(format!(
+                "inputd refused a poll: {}",
+                String::from_utf8_lossy(&frame.payload)
+            ))),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("expected InputEventsBatch, got {other:?}"),
@@ -561,7 +558,7 @@ impl Framed {
 }
 
 fn to_io(error: nilprotocol::IpcError) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, error.to_string())
+    io::Error::other(error.to_string())
 }
 
 /// Sleep for `total`, waking early when `stop` is set (so a backoff of up to

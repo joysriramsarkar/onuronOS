@@ -422,62 +422,6 @@ pub fn write_frame<W: Write>(writer: &mut W, frame: &Frame) -> Result<(), IpcErr
     Ok(())
 }
 
-// ─── Peer Identity & Credentials ─────────────────────────────────────────────
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PeerCredentials {
-    pub pid: i32,
-    pub uid: u32,
-    pub gid: u32,
-}
-
-#[cfg(unix)]
-pub fn get_peer_credentials(
-    stream: &std::os::unix::net::UnixStream,
-) -> io::Result<PeerCredentials> {
-    use std::os::unix::io::AsRawFd;
-
-    #[cfg(target_os = "linux")]
-    {
-        let fd = stream.as_raw_fd();
-        let mut ucred = libc::ucred {
-            pid: 0,
-            uid: 0,
-            gid: 0,
-        };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-
-        let ret = unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                &mut ucred as *mut _ as *mut libc::c_void,
-                &mut len,
-            )
-        };
-
-        if ret == 0 {
-            Ok(PeerCredentials {
-                pid: ucred.pid as i32,
-                uid: ucred.uid,
-                gid: ucred.gid,
-            })
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        Ok(PeerCredentials {
-            pid: 1000,
-            uid: 1000,
-            gid: 1000,
-        })
-    }
-}
-
 // ─── Standard Payloads ────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

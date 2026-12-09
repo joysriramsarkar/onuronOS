@@ -10,9 +10,9 @@ It is an inventory, not legal advice. It does not decide whether any combination
 
 | Item | Count |
 |---|---|
-| Rust packages (workspace + transitive) | 351 |
+| Rust packages (workspace + transitive) | 359 |
 | — workspace-owned | 86 |
-| — third-party | 265 |
+| — third-party | 273 |
 | Non-Rust components | 7 |
 | Bundled assets | 14 |
 | Vendored project C sources | 7 |
@@ -130,6 +130,7 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 |---|---|---|---|---|---|
 | a11y | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | no | — | https://github.com/oyvindln/adler2 |
+| aead | 0.5.2 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/traits |
 | alap | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | alarmd | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | allocator-api2 | 0.2.21 | MIT OR Apache-2.0 | no | — | https://github.com/zakarumych/allocator-api2 |
@@ -166,6 +167,9 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | cfg-if | 1.0.4 | MIT OR Apache-2.0 | no | — | https://github.com/rust-lang/cfg-if |
 | cfg_aliases | 0.2.2 | MIT | no | — | https://github.com/katharostech/cfg_aliases |
 | chacha20 | 0.10.2 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/stream-ciphers |
+| chacha20 | 0.9.1 | Apache-2.0 OR MIT | no | — | https://github.com/RustCrypto/stream-ciphers |
+| chacha20poly1305 | 0.10.1 | Apache-2.0 OR MIT | no | — | https://github.com/RustCrypto/AEADs/tree/master/chacha20poly1305 |
+| cipher | 0.4.4 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/traits |
 | clipd | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | clockwidget | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | concurrent-queue | 2.5.0 | Apache-2.0 OR MIT | no | — | https://github.com/smol-rs/concurrent-queue |
@@ -229,6 +233,7 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | idna_adapter | 1.2.2 | Apache-2.0 OR MIT | no | — | https://github.com/hsivonen/idna_adapter |
 | if-addrs | 0.13.4 | MIT OR BSD-3-Clause | no | — | https://github.com/messense/if-addrs |
 | indexmap | 2.14.1 | Apache-2.0 OR MIT | no | — | https://github.com/indexmap-rs/indexmap |
+| inout | 0.1.4 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/utils |
 | inputd | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | instant | 0.1.13 | BSD-3-Clause | no | — | https://github.com/sebcrozet/instant |
 | itoa | 1.0.18 | MIT OR Apache-2.0 | no | — | https://github.com/dtolnay/itoa |
@@ -302,6 +307,7 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | num-conv | 0.2.2 | MIT OR Apache-2.0 | no | — | https://github.com/jhpratt/num-conv |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 | no | — | https://github.com/matklad/once_cell |
 | oobe | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| opaque-debug | 0.3.1 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/utils |
 | orbclient | 0.3.55 | MIT | no | — | https://gitlab.redox-os.org/redox-os/orbclient |
 | parking_lot | 0.12.5 | MIT OR Apache-2.0 | no | — | https://github.com/Amanieu/parking_lot |
 | parking_lot_core | 0.9.12 | MIT OR Apache-2.0 | no | — | https://github.com/Amanieu/parking_lot |
@@ -312,6 +318,7 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | pkg-config | 0.3.34 | MIT OR Apache-2.0 | no | — | https://github.com/rust-lang/pkg-config-rs |
 | plain | 0.2.3 | MIT/Apache-2.0 | no | — | https://github.com/randomites/plain |
 | polling | 2.8.0 | Apache-2.0 OR MIT | no | — | https://github.com/smol-rs/polling |
+| poly1305 | 0.8.0 | Apache-2.0 OR MIT | no | — | https://github.com/RustCrypto/universal-hashes |
 | potential_utf | 0.1.6 | Unicode-3.0 | no | — | https://github.com/unicode-org/icu4x |
 | powerd | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | powerfmt | 0.2.0 | MIT OR Apache-2.0 | no | — | https://github.com/jhpratt/powerfmt |
@@ -348,9 +355,9 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | sdl2-sys | 0.38.0 | MIT AND Zlib | no | — | https://github.com/rust-sdl2/rust-sdl2 |
 | security | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | semver | 1.0.28 | MIT OR Apache-2.0 | no | — | https://github.com/dtolnay/semver |
-| serde | 1.0.229 | MIT OR Apache-2.0 | no | — | https://github.com/serde-rs/serde |
-| serde_core | 1.0.229 | MIT OR Apache-2.0 | no | — | https://github.com/serde-rs/serde |
-| serde_derive | 1.0.229 | MIT OR Apache-2.0 | no | — | https://github.com/serde-rs/serde |
+| serde | 1.0.230 | MIT OR Apache-2.0 | no | — | https://github.com/serde-rs/serde |
+| serde_core | 1.0.230 | MIT OR Apache-2.0 | no | — | https://github.com/serde-rs/serde |
+| serde_derive | 1.0.230 | MIT OR Apache-2.0 | no | — | https://github.com/serde-rs/serde |
 | serde_json | 1.0.157 | MIT OR Apache-2.0 | no | — | https://github.com/serde-rs/json |
 | serde_spanned | 0.6.9 | MIT OR Apache-2.0 | no | — | https://github.com/toml-rs/toml |
 | settings | 0.1.0 | AGPL-3.0-only | yes | — | — |
@@ -400,6 +407,7 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | unicode-ident | 1.0.24 | (MIT OR Apache-2.0) AND Unicode-3.0 | no | — | https://github.com/dtolnay/unicode-ident |
 | unicode-properties | 0.1.4 | MIT/Apache-2.0 | no | — | https://github.com/unicode-rs/unicode-properties |
 | unicode-script | 0.5.8 | MIT OR Apache-2.0 | no | — | https://github.com/unicode-rs/unicode-script |
+| universal-hash | 0.5.1 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/traits |
 | untrusted | 0.9.0 | ISC | no | — | https://github.com/briansmith/untrusted |
 | ureq | 2.12.1 | MIT OR Apache-2.0 | no | — | https://github.com/algesten/ureq |
 | url | 2.5.9 | MIT OR Apache-2.0 | no | — | https://github.com/servo/rust-url |
