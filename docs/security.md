@@ -94,7 +94,7 @@ All `.nilax` packages must be cryptographically signed by an enrolled developer 
 - **Digest**: SHA-256 integrity hash computed over package payload bytes.
 - **Digital Signature**: Ed25519 public-key signature over canonical manifest metadata.
 - **Enforcement**: Any package with an invalid signature, mismatched hash, or missing signature is rejected at install time.
-- **Private key at rest**: `nilpkg keygen` wraps the Ed25519 signing key with Argon2id (m=19456 KiB, t=2, p=1) and an Encrypt-then-MAC HMAC-SHA256 tag (`enc3$argon2id$…`). Legacy `enc2$` (PBKDF2-HMAC-SHA256) and `enc1$` records still decrypt. Old and tampered records are rejected, and out-of-range parameters are refused before the KDF runs.
+- **Private key at rest**: `nilpkg keygen` wraps the Ed25519 signing key under Argon2id (m=19456 KiB, t=2, p=1) and a standard ChaCha20-Poly1305 AEAD (`enc4$chacha20poly1305$m=…$<salt>$<nonce>$<ciphertext+tag>`), with the record header (parameters, salt, nonce) bound as associated data. Earlier records still decrypt read-only: `enc3$` (hand-rolled HMAC-SHA256 encrypt-then-MAC), `enc2$` (PBKDF2-HMAC-SHA256) and `enc1$`. Nothing migrates automatically — `nilpkg keys rotate` is the explicit rewrite path and verifies every re-encrypted key. Wrong passphrases, tampered headers/ciphertext, malformed fields and out-of-range parameters are all rejected, and the parameter bounds are enforced before the KDF runs. See ADR-0036.
 
 ### Device PIN record
 

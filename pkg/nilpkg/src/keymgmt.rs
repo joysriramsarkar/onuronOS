@@ -3,19 +3,40 @@
 // `keygen` writes the private key encrypted with a passphrase-derived key
 // instead of in cleartext. `trust` and `revoke` manage the trust store.
 //
-// `enc3$` uses Argon2id (m=19456 KiB, t=2, p=1 by default; parameters are
-// encoded in the record) to derive independent encryption and MAC keys. It
-// encrypts with an HMAC-SHA256 counter keystream and authenticates
-// `(params || salt || ciphertext)` with a full 32-byte HMAC-SHA256 tag
-// (Encrypt-then-MAC, constant-time verification).
+// `enc4$` is the current format:
 //
-// `enc2$` (PBKDF2-HMAC-SHA256, 100,000 rounds, 16-byte salt) and the older
-// `enc1$` format remain readable so existing publisher keys keep working.
-// `nilpkg keys rotate` re-encrypts every private key in the keystore as
-// `enc3$`, verifies each new record before it replaces the old one, and does
-// not rotate a single key if any of them fails to decrypt.
+//   enc4$chacha20poly1305$m=<kib>,t=<n>,p=<n>$<salt_hex>$<nonce_hex>$<ciphertext_hex>
+//
+// `ciphertext` is the AEAD output and therefore includes the 16-byte Poly1305
+// tag. The 32-byte ChaCha20-Poly1305 key is derived with Argon2id (m=19456 KiB,
+// t=2, p=1 by default; the parameters are encoded in the record and
+// range-checked *before* derivation). A fresh 16-byte salt and a fresh 12-byte
+// nonce are drawn from the OS RNG for every encryption.
+//
+// The AEAD associated data is the exact ASCII prefix of the record up to (not
+// including) the ciphertext:
+//
+//   enc4$chacha20poly1305$m=<kib>,t=<n>,p=<n>$<salt_hex>$<nonce_hex>
+//
+// so KDF parameters, salt and nonce are covered by the tag, not merely parsed.
+// A hostile record cannot relabel those fields and still produce a valid
+// plaintext. Every hex field is canonical lowercase and is re-parsed from the
+// record text that was bound as AAD.
+//
+// `enc3$` (a hand-rolled HMAC-SHA256 counter keystream plus a separate
+// HMAC-SHA256 tag over Argon2id-derived keys), `enc2$` (PBKDF2-HMAC-SHA256,
+// 100,000 rounds, 16-byte salt) and the older `enc1$` format remain *readable*
+// so existing publisher keys keep working. They are decrypt-only: nothing
+// migrates automatically. `nilpkg keys rotate` is the explicit rewrite path; it
+// re-encrypts to `enc4$`, verifies that each new record decrypts to the same
+// key before replacing the old one, and rotates nothing if any key fails.
+//
+// ADR-0036 owns these decisions (and the residual risks: no TEE, PIN/passphrase
+// entropy is the real limit).
 
 use argon2::{Algorithm, Argon2, Params, Version};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -31,10 +52,16 @@ const V2_KDF_ROUNDS: u32 = 100_000;
 const V2_TAG_LEN: usize = 32;
 const V3_TAG_LEN: usize = 32;
 /// Argon2id output that is split into a 32-byte encryption key and a 32-byte
-/// MAC key.
+/// MAC key (legacy `enc3$` only).
 const V3_OUTPUT_LEN: usize = 64;
+/// ChaCha20-Poly1305 nonce length (`enc4$`).
+const V4_NONCE_LEN: usize = 12;
+/// Poly1305 tag length, appended to the ciphertext by the AEAD (`enc4$`).
+const V4_TAG_LEN: usize = 16;
+/// ASCII header of an `enc4$` record before the ciphertext field.
+const V4_PREFIX: &str = "enc4$chacha20poly1305$";
 
-/// Argon2id parameters encoded into every `enc3$` record.
+/// Argon2id parameters encoded into every `enc3$`/`enc4$` record.
 ///
 /// The defaults are the OWASP "memory-constrained device" profile. The bounds
 /// are enforced before deriving, so a tampered record cannot make `keygen`
@@ -106,7 +133,74 @@ impl Argon2idParams {
             .ok()?;
         Some(out)
     }
+
+    /// Derive the single 32-byte ChaCha20-Poly1305 key used by `enc4$`.
+    fn derive_aead_key(self, passphrase: &str, salt: &[u8]) -> Option<[u8; KEY_LEN]> {
+        let params = Params::new(self.m_kib, self.t_cost, self.p_cost, Some(KEY_LEN)).ok()?;
+        let mut out = [0u8; KEY_LEN];
+        Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+            .hash_password_into(passphrase.as_bytes(), salt, &mut out)
+            .ok()?;
+        Some(out)
+    }
 }
+
+/// Why a private-key record could not be opened.
+///
+/// The variants deliberately distinguish "this build does not understand the
+/// record" and "the record is structurally invalid / out of bounds" from
+/// "authentication failed". The latter is the only variant a wrong passphrase
+/// and a tampered-but-well-formed `enc4$` record share: an AEAD cannot tell them
+/// apart, and pretending otherwise would leak information about the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyError {
+    /// First `$` field is not a record type this build knows.
+    UnknownFormat(String),
+    /// `enc4$` with an algorithm this build does not implement.
+    UnsupportedAlgorithm(String),
+    /// A field is missing, empty, non-canonical, or the wrong length.
+    Malformed(&'static str),
+    /// Argon2id parameters outside the accepted bounds (checked before
+    /// derivation, so a hostile record cannot request a huge allocation).
+    OutOfRangeParameters(String),
+    /// The KDF itself failed (allocation failure, unsupported parameters).
+    KdfFailure,
+    /// AEAD authentication failed: wrong passphrase or a tampered record.
+    AuthenticationFailed,
+    /// A legacy `enc1$`/`enc2$`/`enc3$` record failed structural validation or
+    /// authentication. Never returns a partial plaintext.
+    LegacyRejected,
+}
+
+impl std::fmt::Display for KeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KeyError::UnknownFormat(tag) => write!(f, "unknown key-record format {tag:?}"),
+            KeyError::UnsupportedAlgorithm(alg) => {
+                write!(
+                    f,
+                    "unsupported enc4 algorithm {alg:?} (expected chacha20poly1305)"
+                )
+            }
+            KeyError::Malformed(what) => write!(f, "malformed key record: {what}"),
+            KeyError::OutOfRangeParameters(params) => {
+                write!(f, "Argon2id parameters out of range: {params:?}")
+            }
+            KeyError::KdfFailure => write!(f, "Argon2id key derivation failed"),
+            KeyError::AuthenticationFailed => {
+                write!(
+                    f,
+                    "authentication failed (wrong passphrase or tampered record)"
+                )
+            }
+            KeyError::LegacyRejected => {
+                write!(f, "legacy key record is malformed or failed authentication")
+            }
+        }
+    }
+}
+
+impl std::error::Error for KeyError {}
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     const BLOCK_SIZE: usize = 64;
@@ -280,27 +374,70 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Encrypt a private key with a passphrase. Returns
-/// `enc3$argon2id$<params>$<salt_hex>$<tag_hex>$<ciphertext_hex>`.
+/// Decode *canonical lowercase* hex (`0-9a-f`, even length, non-empty).
 ///
-/// `Err` is only returned if the KDF itself fails; callers must not write an
-/// empty/placeholder record in that case.
+/// `enc4$` binds the record's own header text as AEAD associated data, so the
+/// hex spelling is part of what was authenticated. Accepting an uppercase
+/// spelling would mean two different record strings claim the same bytes; we
+/// reject anything that is not exactly what [`hex_encode`] writes.
+fn hex_decode_canonical(s: &str) -> Option<Vec<u8>> {
+    if s.is_empty() || !s.is_ascii() || !s.len().is_multiple_of(2) {
+        return None;
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    hex_decode(s)
+}
+
+/// Encrypt a private key with a passphrase. Returns
+/// `enc4$chacha20poly1305$m=<kib>,t=<n>,p=<n>$<salt_hex>$<nonce_hex>$<ciphertext_hex>`
+/// (the ciphertext includes the 16-byte Poly1305 tag).
+///
+/// `Err` is only returned if the KDF or the AEAD itself fails; callers must not
+/// write an empty/placeholder record in that case.
 pub fn encrypt_private_key(private_key: &[u8], passphrase: &str) -> Result<String, String> {
+    // Refuse to write a record that `decrypt_private_key` would always reject:
+    // a 48-byte `enc4$` ciphertext encodes exactly a 32-byte plaintext.
+    if private_key.len() != KEY_LEN {
+        return Err(format!(
+            "private key is {} bytes; expected {KEY_LEN}",
+            private_key.len()
+        ));
+    }
     let mut salt = [0u8; SALT_LEN];
     OsRng.fill_bytes(&mut salt);
+    let mut nonce_bytes = [0u8; V4_NONCE_LEN];
+    OsRng.fill_bytes(&mut nonce_bytes);
+
     let params = Argon2idParams::DEFAULT;
-    let encoded = params.encode();
-    let (enc_key, mac_key) = derive_v3_keys(passphrase, &salt, params)
+    let derived = params
+        .derive_aead_key(passphrase, &salt)
         .ok_or_else(|| "Argon2id key derivation failed".to_string())?;
-    let ciphertext = v3_stream_xor(&enc_key, &encoded, &salt, private_key);
-    let tag = v3_mac(&mac_key, &encoded, &salt, &ciphertext);
-    Ok(format!(
-        "enc3$argon2id${}${}${}${}",
-        encoded,
+    let cipher = ChaCha20Poly1305::new_from_slice(&derived)
+        .map_err(|_| "ChaCha20-Poly1305 rejected the derived key".to_string())?;
+
+    // The header is built once and used both as record text and as AAD, so the
+    // bytes that are authenticated are exactly the bytes that are written.
+    let header = format!(
+        "{V4_PREFIX}{}${}${}",
+        params.encode(),
         hex_encode(&salt),
-        hex_encode(&tag),
-        hex_encode(&ciphertext)
-    ))
+        hex_encode(&nonce_bytes)
+    );
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: private_key,
+                aad: header.as_bytes(),
+            },
+        )
+        .map_err(|_| "ChaCha20-Poly1305 encryption failed".to_string())?;
+    Ok(format!("{header}${}", hex_encode(&ciphertext)))
 }
 
 /// Legacy `enc2$` writer, kept so the compatibility test can construct a real
@@ -389,18 +526,120 @@ fn decrypt_v3(
     Some(plaintext)
 }
 
-/// Decrypt a private key (`enc3$`, `enc2$`, or legacy `enc1$`). Returns None if
-/// the format/parameters are wrong, the passphrase is incorrect, or the
-/// ciphertext/tag was tampered with.
-pub fn decrypt_private_key(record: &str, passphrase: &str) -> Option<Vec<u8>> {
-    let parts: Vec<&str> = record.split('$').collect();
-    match parts.as_slice() {
-        ["enc1", salt_hex, tag_hex, ct_hex] => decrypt_v1(salt_hex, tag_hex, ct_hex, passphrase),
-        ["enc2", salt_hex, tag_hex, ct_hex] => decrypt_v2(salt_hex, tag_hex, ct_hex, passphrase),
+/// Decrypt an `enc4$` record (ChaCha20-Poly1305, AEAD).
+///
+/// `header` is the exact ASCII prefix of the record that was bound as AEAD
+/// associated data (everything before the final `$<ciphertext_hex>`).
+fn decrypt_v4(
+    header: &str,
+    param_field: &str,
+    salt_hex: &str,
+    nonce_hex: &str,
+    ct_hex: &str,
+    passphrase: &str,
+) -> Result<Vec<u8>, KeyError> {
+    // Bounds are checked before deriving: Argon2id allocates `m_kib`, so a
+    // hostile record must not be able to ask for gigabytes or a long spin.
+    let params = Argon2idParams::parse(param_field)
+        .ok_or_else(|| KeyError::OutOfRangeParameters(param_field.to_string()))?;
+    // The record must spell its parameters exactly as `encode` writes them.
+    // Otherwise an accepted-but-different spelling would have to be bound as a
+    // different AAD string than the writer used.
+    if params.encode() != param_field {
+        return Err(KeyError::Malformed(
+            "Argon2id parameters are not in canonical `m=..,t=..,p=..` form",
+        ));
+    }
+
+    let salt = hex_decode_canonical(salt_hex)
+        .ok_or(KeyError::Malformed("salt is not canonical lowercase hex"))?;
+    let nonce_bytes = hex_decode_canonical(nonce_hex)
+        .ok_or(KeyError::Malformed("nonce is not canonical lowercase hex"))?;
+    let ciphertext = hex_decode_canonical(ct_hex).ok_or(KeyError::Malformed(
+        "ciphertext is not canonical lowercase hex",
+    ))?;
+
+    if salt.len() != SALT_LEN {
+        return Err(KeyError::Malformed("salt is not 16 bytes"));
+    }
+    if nonce_bytes.len() != V4_NONCE_LEN {
+        return Err(KeyError::Malformed("nonce is not 12 bytes"));
+    }
+    // Ed25519 private keys are exactly 32 bytes, and the AEAD output is the
+    // plaintext plus a 16-byte tag. An exact length check rejects truncation
+    // before the KDF runs.
+    if ciphertext.len() != KEY_LEN + V4_TAG_LEN {
+        return Err(KeyError::Malformed(
+            "ciphertext is not 32 bytes of key plus a 16-byte tag",
+        ));
+    }
+
+    let derived = params
+        .derive_aead_key(passphrase, &salt)
+        .ok_or(KeyError::KdfFailure)?;
+    let cipher = ChaCha20Poly1305::new_from_slice(&derived).map_err(|_| KeyError::KdfFailure)?;
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &ciphertext,
+                aad: header.as_bytes(),
+            },
+        )
+        .map_err(|_| KeyError::AuthenticationFailed)?;
+    if plaintext.len() != KEY_LEN {
+        return Err(KeyError::Malformed("decrypted key is not 32 bytes"));
+    }
+    Ok(plaintext)
+}
+
+/// Decrypt a private key.
+///
+/// Current format: `enc4$` (ChaCha20-Poly1305 with the header bound as AAD).
+/// Legacy formats still open, decrypt-only: `enc3$` (Argon2id + hand-rolled
+/// HMAC-SHA256 stream/tag), `enc2$` (PBKDF2-HMAC-SHA256) and `enc1$`.
+///
+/// Every failure returns `Err`; there is no partial plaintext and no panic on
+/// hostile input. `KeyError::AuthenticationFailed` is the only ambiguity, and
+/// only between "wrong passphrase" and "tampered ciphertext/tag/header", because
+/// an AEAD cannot distinguish those.
+pub fn decrypt_private_key(record: &str, passphrase: &str) -> Result<Vec<u8>, KeyError> {
+    // `keys rotate` already trims; accept a trailing newline from a hand-edited
+    // key file too. The trim never changes bytes bound as AAD, which are all
+    // before the final field.
+    let record = record.trim();
+    let fields: Vec<&str> = record.split('$').collect();
+    match fields.as_slice() {
+        ["enc1", salt_hex, tag_hex, ct_hex] => {
+            decrypt_v1(salt_hex, tag_hex, ct_hex, passphrase).ok_or(KeyError::LegacyRejected)
+        }
+        ["enc2", salt_hex, tag_hex, ct_hex] => {
+            decrypt_v2(salt_hex, tag_hex, ct_hex, passphrase).ok_or(KeyError::LegacyRejected)
+        }
         ["enc3", "argon2id", params, salt_hex, tag_hex, ct_hex] => {
             decrypt_v3(params, salt_hex, tag_hex, ct_hex, passphrase)
+                .ok_or(KeyError::LegacyRejected)
         }
-        _ => None,
+        ["enc4", "chacha20poly1305", params, salt_hex, nonce_hex, ct_hex] => {
+            // Use the record's own bytes as AAD rather than re-formatting the
+            // fields: the exact ASCII prefix is what the writer authenticated.
+            let header = &record[..record.len() - ct_hex.len() - 1];
+            decrypt_v4(header, params, salt_hex, nonce_hex, ct_hex, passphrase)
+        }
+        ["enc4", "chacha20poly1305", ..] => Err(KeyError::Malformed(
+            "enc4 record is not enc4$chacha20poly1305$<params>$<salt>$<nonce>$<ciphertext>",
+        )),
+        ["enc4", algorithm, ..] => Err(KeyError::UnsupportedAlgorithm((*algorithm).to_string())),
+        ["enc4"] => Err(KeyError::Malformed("enc4 record has no algorithm field")),
+        ["enc3", ..] => Err(KeyError::Malformed(
+            "enc3 record is not enc3$argon2id$<params>$<salt>$<tag>$<ciphertext>",
+        )),
+        ["enc1", ..] | ["enc2", ..] => Err(KeyError::Malformed(
+            "legacy record is not enc1$<salt>$<tag>$<ciphertext> or enc2$<salt>$<tag>$<ciphertext>",
+        )),
+        _ => Err(KeyError::UnknownFormat(
+            record.split('$').next().unwrap_or("").to_string(),
+        )),
     }
 }
 
@@ -419,9 +658,9 @@ pub fn write_encrypted_key(path: &Path, record: &str) -> Result<(), String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RotatedKey {
     pub path: PathBuf,
-    /// Record version before the rotation (`enc1` or `enc2`).
+    /// Record version before the rotation (`enc1`, `enc2` or `enc3`).
     pub from: String,
-    /// Record version after the rotation (always `enc3`).
+    /// Record version after the rotation (always `enc4`).
     pub to: String,
 }
 
@@ -430,7 +669,7 @@ pub struct RotatedKey {
 pub struct RotationReport {
     /// Keys that were re-encrypted and atomically replaced.
     pub rotated: Vec<RotatedKey>,
-    /// Keys already in `enc3` with the current parameters (left untouched).
+    /// Keys already in `enc4` with the current parameters (left untouched).
     pub skipped: Vec<PathBuf>,
 }
 
@@ -438,11 +677,11 @@ pub struct RotationReport {
 fn is_encrypted_record(text: &str) -> bool {
     matches!(
         text.split('$').next(),
-        Some("enc1") | Some("enc2") | Some("enc3")
+        Some("enc1") | Some("enc2") | Some("enc3") | Some("enc4")
     )
 }
 
-/// Whether an encrypted record must be rewritten under the current `enc3$`
+/// Whether an encrypted record must be rewritten under the current `enc4$`
 /// policy. `Err` means the record is malformed, so the batch must abort rather
 /// than silently skip a key that can no longer be read.
 fn record_needs_rotation(record: &str) -> Result<bool, String> {
@@ -456,16 +695,34 @@ fn record_needs_rotation(record: &str) -> Result<bool, String> {
             if salt.is_none() || tag.is_none() || ct.is_none() {
                 return Err("malformed enc3 record (bad salt, tag or ciphertext)".into());
             }
-            let params = Argon2idParams::parse(params)
+            Argon2idParams::parse(params)
                 .ok_or_else(|| "bad Argon2id parameters in an enc3 record".to_string())?;
-            Ok(params != Argon2idParams::DEFAULT)
+            // `enc3` is always rewritten, even with the default parameters: the
+            // hand-rolled construction itself is what `enc4` replaces.
+            Ok(true)
         }
-        ["enc1", ..] | ["enc2", ..] | ["enc3", ..] => Err("malformed encrypted key record".into()),
+        ["enc4", "chacha20poly1305", params, salt_hex, nonce_hex, ct_hex] => {
+            let salt = hex_decode_canonical(salt_hex).filter(|v| v.len() == SALT_LEN);
+            let nonce = hex_decode_canonical(nonce_hex).filter(|v| v.len() == V4_NONCE_LEN);
+            let ct = hex_decode_canonical(ct_hex).filter(|v| v.len() == KEY_LEN + V4_TAG_LEN);
+            if salt.is_none() || nonce.is_none() || ct.is_none() {
+                return Err("malformed enc4 record (bad salt, nonce or ciphertext)".into());
+            }
+            let parsed = Argon2idParams::parse(params)
+                .ok_or_else(|| "bad Argon2id parameters in an enc4 record".to_string())?;
+            if parsed.encode() != *params {
+                return Err("non-canonical Argon2id parameters in an enc4 record".into());
+            }
+            Ok(parsed != Argon2idParams::DEFAULT)
+        }
+        ["enc1", ..] | ["enc2", ..] | ["enc3", ..] | ["enc4", ..] => {
+            Err("malformed encrypted key record".into())
+        }
         _ => Err("not an encrypted key record".into()),
     }
 }
 
-/// Re-encrypt every private key in `dir` under the current `enc3$` format.
+/// Re-encrypt every private key in `dir` under the current `enc4$` format.
 ///
 /// Two phases: first decrypt and re-encrypt *every* candidate in memory and
 /// prove the new record decrypts to identical plaintext, then replace the
@@ -475,7 +732,11 @@ fn record_needs_rotation(record: &str) -> Result<bool, String> {
 /// those was verified and remains valid, so there is never a broken key, only
 /// a partially completed batch.
 ///
-/// Idempotent: an `enc3$argon2id$m=19456,t=2,p=1$…` record is left alone.
+/// This is the only migration path: legacy records decrypt in place forever and
+/// are never rewritten by a read.
+///
+/// Idempotent: an `enc4$chacha20poly1305$m=19456,t=2,p=1$…` record is left
+/// alone.
 pub fn rotate_private_keys(dir: &Path, passphrase: &str) -> Result<RotationReport, String> {
     if passphrase.is_empty() {
         return Err("Passphrase cannot be empty".into());
@@ -529,10 +790,9 @@ pub fn rotate_private_keys(dir: &Path, passphrase: &str) -> Result<RotationRepor
             }
         }
         let from = record.split('$').next().unwrap_or("unknown").to_string();
-        let plaintext = decrypt_private_key(&record, passphrase).ok_or_else(|| {
+        let plaintext = decrypt_private_key(&record, passphrase).map_err(|e| {
             format!(
-                "{}: could not decrypt the {from} record (wrong passphrase or a \
-                 corrupt key); no key was rotated",
+                "{}: could not decrypt the {from} record ({e}); no key was rotated",
                 path.display()
             )
         })?;
@@ -544,9 +804,9 @@ pub fn rotate_private_keys(dir: &Path, passphrase: &str) -> Result<RotationRepor
             ));
         }
         let new_record = encrypt_private_key(&plaintext, passphrase)?;
-        let verified = decrypt_private_key(&new_record, passphrase).ok_or_else(|| {
+        let verified = decrypt_private_key(&new_record, passphrase).map_err(|e| {
             format!(
-                "{}: the re-encrypted record did not verify; no key was rotated",
+                "{}: the re-encrypted enc4 record did not verify ({e}); no key was rotated",
                 path.display()
             )
         })?;
@@ -577,7 +837,7 @@ pub fn rotate_private_keys(dir: &Path, passphrase: &str) -> Result<RotationRepor
         report.rotated.push(RotatedKey {
             path,
             from,
-            to: "enc3".to_string(),
+            to: "enc4".to_string(),
         });
     }
     Ok(report)
@@ -622,55 +882,163 @@ pub fn read_passphrase(prompt: &str) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    /// The 32 bytes the fixtures encrypt. This is deliberately **not** key
+    /// material: it is readable text, so no committed test vector can be
+    /// mistaken for (or reused as) a publisher private key.
+    const FIXTURE_PLAINTEXT: [u8; KEY_LEN] = *b"NOT-A-KEY onuronOS fixture bytes";
+    const FIXTURE_PASSPHRASE: &str = "fixture-passphrase";
+
+    // Fixed legacy records produced by the writer *before* `enc4$` existed
+    // (captured from the `enc3$` encryptor and `encrypt_v2` in commit
+    // 99eb2b2). They pin the read-only compatibility path: if a refactor
+    // changes how salt/tag/ciphertext are interpreted, these stop opening.
+    const LEGACY_ENC2: &str = "enc2$24242424242424242424242424242424$21aa2cb2b9144df3bf91da0c5c8ad88a485116d45e5e4b372c9530d8a7d5d75b$f820baf5d124669a261ea91409f163c0570905e6d62aba6d8451d29c8b2e3d5a";
+    const LEGACY_ENC3: &str = "enc3$argon2id$m=19456,t=2,p=1$5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c$624d72d4729e449f144bc2e33dc2ae265757c6a16dc48d0889613fe8b965c97e$8816e2c8b054587bf71041692d6203dbe3e9c5fe1c0d316aa10d95b95db1bee5";
+
+    fn enc4_parts(record: &str) -> Vec<String> {
+        record.split('$').map(str::to_string).collect()
+    }
+
+    fn rebuild(parts: &[String]) -> String {
+        parts.join("$")
+    }
+
+    /// Flip exactly one bit of a hex field.
+    fn flip_bit(field_hex: &str, bit: usize) -> String {
+        let mut bytes = hex_decode(field_hex).expect("field is valid hex");
+        bytes[bit / 8] ^= 1 << (bit % 8);
+        hex_encode(&bytes)
+    }
+
+    // ── Primitive known-answer test ────────────────────────────────────────
+
     #[test]
-    fn encrypt_decrypt_roundtrip() {
-        let private_key = [0x42u8; 32];
-        let unlock = "test-unlock-material";
-        let record = encrypt_private_key(&private_key, unlock).unwrap();
-        assert!(record.starts_with("enc3$argon2id$m=19456,t=2,p=1$"));
+    fn chacha20poly1305_matches_rfc8439_aead_vector() {
+        // RFC 8439 §2.8.2, AEAD_CHACHA20_POLY1305. This is the only test that
+        // would notice a wrong primitive, a wrong nonce layout, or the AAD and
+        // ciphertext being fed to Poly1305 in the wrong order.
+        let plaintext = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let aad: [u8; 12] = [
+            0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
+        ];
+        let key: [u8; 32] = core::array::from_fn(|i| 0x80 + i as u8);
+        let nonce: [u8; V4_NONCE_LEN] = [
+            0x07, 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+        ];
+        let expected_ciphertext = "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116";
+        let expected_tag = "1ae10b594f09e26a7e902ecbd0600691";
+
+        let cipher = ChaCha20Poly1305::new_from_slice(&key).unwrap();
+        let sealed = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let tag_start = sealed.len() - V4_TAG_LEN;
+        assert_eq!(hex_encode(&sealed[..tag_start]), expected_ciphertext);
+        assert_eq!(hex_encode(&sealed[tag_start..]), expected_tag);
+
+        let opened = cipher
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &sealed,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        assert_eq!(opened, plaintext);
+    }
+
+    #[test]
+    fn aad_binds_the_header_bytes_not_just_the_key() {
+        // Same key, same nonce, same ciphertext; only the header passed as AAD
+        // changes. The tag must reject. `decrypt_v4` relies on exactly this
+        // property to authenticate `m/t/p`, the salt and the nonce instead of
+        // merely parsing them.
+        let key = [0x11u8; 32];
+        let nonce = [0x22u8; V4_NONCE_LEN];
+        let salt_hex = "5c".repeat(SALT_LEN);
+        let nonce_hex = "ab".repeat(V4_NONCE_LEN);
+        let header_a = format!("{V4_PREFIX}m=19456,t=2,p=1${salt_hex}${nonce_hex}");
+        let header_b = format!("{V4_PREFIX}m=19457,t=2,p=1${salt_hex}${nonce_hex}");
+
+        let cipher = ChaCha20Poly1305::new_from_slice(&key).unwrap();
+        let sealed = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &FIXTURE_PLAINTEXT,
+                    aad: header_a.as_bytes(),
+                },
+            )
+            .unwrap();
+
         assert!(
-            !record.contains("4242"),
-            "plaintext must not appear in record"
+            cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: &sealed,
+                        aad: header_b.as_bytes(),
+                    },
+                )
+                .is_err(),
+            "a rewritten header must not authenticate"
         );
-        let decrypted = decrypt_private_key(&record, unlock).unwrap();
-        assert_eq!(decrypted, private_key);
+        assert_eq!(
+            cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: &sealed,
+                        aad: header_a.as_bytes(),
+                    },
+                )
+                .unwrap(),
+            FIXTURE_PLAINTEXT
+        );
+    }
+
+    // ── Legacy fixtures (read-only compatibility) ──────────────────────────
+
+    #[test]
+    fn legacy_enc2_fixture_still_decrypts() {
+        assert_eq!(
+            decrypt_private_key(LEGACY_ENC2, FIXTURE_PASSPHRASE).unwrap(),
+            FIXTURE_PLAINTEXT
+        );
+        assert_eq!(
+            decrypt_private_key(LEGACY_ENC2, "wrong").unwrap_err(),
+            KeyError::LegacyRejected
+        );
     }
 
     #[test]
-    fn enc2_records_still_decrypt() {
-        let private_key = [0x91u8; 32];
-        let unlock = "test-unlock-material";
-        let record = encrypt_v2(&private_key, unlock, [0x24u8; SALT_LEN]);
-        assert!(record.starts_with("enc2$"));
-        assert_eq!(decrypt_private_key(&record, unlock).unwrap(), private_key);
-        assert!(decrypt_private_key(&record, "wrong").is_none());
+    fn legacy_enc3_fixture_still_decrypts() {
+        assert_eq!(
+            decrypt_private_key(LEGACY_ENC3, FIXTURE_PASSPHRASE).unwrap(),
+            FIXTURE_PLAINTEXT
+        );
+        assert_eq!(
+            decrypt_private_key(LEGACY_ENC3, "wrong").unwrap_err(),
+            KeyError::LegacyRejected
+        );
     }
 
     #[test]
-    fn enc3_rejects_out_of_range_parameters_fast() {
-        let salt = hex_encode(&[0x11u8; SALT_LEN]);
-        let tag = hex_encode(&[0x22u8; V3_TAG_LEN]);
-        let ct = hex_encode(&[0x33u8; KEY_LEN]);
-        for params in [
-            "",
-            "m=nope,t=2,p=1",
-            "m=4294967295,t=2,p=1",
-            "m=19456,t=4294967295,p=1",
-            "m=19456,t=2,p=4294967295",
-            "m=262144,t=32,p=1",
-            "m=1,t=2,p=1",
-            "m=19456,t=2,p=0",
-            "m=19456,t=2,p=1,extra=1",
-        ] {
-            let record = format!("enc3$argon2id${params}${salt}${tag}${ct}");
-            assert!(
-                decrypt_private_key(&record, "pass").is_none(),
-                "accepted params {params:?}"
-            );
-        }
-        // An unknown KDF name is rejected, never treated as enc3.
-        let record = format!("enc3$scrypt$m=19456,t=2,p=1${salt}${tag}${ct}");
-        assert!(decrypt_private_key(&record, "pass").is_none());
+    fn tampered_legacy_tag_is_rejected() {
+        // enc3$argon2id$params$salt$tag$ciphertext
+        let mut parts: Vec<String> = LEGACY_ENC3.split('$').map(str::to_string).collect();
+        parts[4] = flip_bit(&parts[4], 0);
+        assert_eq!(
+            decrypt_private_key(&rebuild(&parts), FIXTURE_PASSPHRASE).unwrap_err(),
+            KeyError::LegacyRejected
+        );
     }
 
     #[test]
@@ -695,53 +1063,281 @@ mod tests {
     }
 
     #[test]
-    fn tampered_tag_is_rejected() {
-        let private_key = [0x77u8; 32];
-        let record = encrypt_private_key(&private_key, "test-unlock-material").unwrap();
-        let mut parts: Vec<String> = record.split('$').map(|s| s.to_string()).collect();
-        // enc3$argon2id$params$salt$tag$ciphertext
-        let tag_index = 4;
-        let mut tag_chars: Vec<char> = parts[tag_index].chars().collect();
-        tag_chars[0] = if tag_chars[0] == '0' { '1' } else { '0' };
-        parts[tag_index] = tag_chars.into_iter().collect();
-        let tampered = parts.join("$");
-        assert!(decrypt_private_key(&tampered, "pass").is_none());
+    fn enc2_records_still_decrypt() {
+        let private_key = [0x91u8; 32];
+        let unlock = "test-unlock-material";
+        let record = encrypt_v2(&private_key, unlock, [0x24u8; SALT_LEN]);
+        assert!(record.starts_with("enc2$"));
+        assert_eq!(decrypt_private_key(&record, unlock).unwrap(), private_key);
+        assert!(decrypt_private_key(&record, "wrong").is_err());
     }
 
     #[test]
-    fn rfc4231_and_rfc6070_vectors_match() {
-        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
-        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
-        assert_eq!(
-            hex_encode(&mac),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    fn enc3_rejects_out_of_range_parameters_fast() {
+        let salt = hex_encode(&[0x11u8; SALT_LEN]);
+        let tag = hex_encode(&[0x22u8; V3_TAG_LEN]);
+        let ct = hex_encode(&[0x33u8; KEY_LEN]);
+        for params in [
+            "",
+            "m=nope,t=2,p=1",
+            "m=4294967295,t=2,p=1",
+            "m=19456,t=4294967295,p=1",
+            "m=19456,t=2,p=4294967295",
+            "m=262144,t=32,p=1",
+            "m=1,t=2,p=1",
+            "m=19456,t=2,p=0",
+            "m=19456,t=2,p=1,extra=1",
+        ] {
+            let record = format!("enc3$argon2id${params}${salt}${tag}${ct}");
+            assert!(
+                decrypt_private_key(&record, "pass").is_err(),
+                "accepted params {params:?}"
+            );
+        }
+        // An unknown KDF name is rejected, never treated as enc3.
+        let record = format!("enc3$scrypt$m=19456,t=2,p=1${salt}${tag}${ct}");
+        assert!(decrypt_private_key(&record, "pass").is_err());
+    }
+
+    // ── enc4$ (ChaCha20-Poly1305) ──────────────────────────────────────────
+
+    #[test]
+    fn enc4_roundtrip_uses_the_documented_format() {
+        let private_key = [0x42u8; 32];
+        let unlock = "test-unlock-material";
+        let record = encrypt_private_key(&private_key, unlock).unwrap();
+        assert!(
+            record.starts_with("enc4$chacha20poly1305$m=19456,t=2,p=1$"),
+            "{record}"
         );
-        // RFC 6070 / PBKDF2-HMAC-SHA256 vector (password="password", salt="salt", c=1, dkLen=32)
-        let mut dk = [0u8; 32];
-        pbkdf2_hmac_sha256(b"password", b"salt", 1, &mut dk);
+        let parts = enc4_parts(&record);
+        assert_eq!(parts.len(), 6, "unexpected field count: {record}");
+        assert_eq!(hex_decode(&parts[3]).unwrap().len(), SALT_LEN);
+        assert_eq!(hex_decode(&parts[4]).unwrap().len(), V4_NONCE_LEN);
         assert_eq!(
-            hex_encode(&dk),
-            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+            hex_decode(&parts[5]).unwrap().len(),
+            KEY_LEN + V4_TAG_LEN,
+            "ciphertext must include the 16-byte tag"
         );
+        assert_eq!(decrypt_private_key(&record, unlock).unwrap(), private_key);
     }
 
     #[test]
-    fn wrong_passphrase_is_rejected() {
+    fn encrypt_refuses_a_plaintext_that_is_not_a_32_byte_key() {
+        // A record that `decrypt_private_key` would always reject must never be
+        // written; the ciphertext length encodes exactly 32 bytes.
+        let err = encrypt_private_key(&[0u8; KEY_LEN - 1], "pass").unwrap_err();
+        assert!(err.contains("expected 32"), "{err}");
+    }
+
+    #[test]
+    fn enc4_uses_a_fresh_salt_and_nonce() {
+        let key = [0x11u8; 32];
+        let a = encrypt_private_key(&key, "same").unwrap();
+        let b = encrypt_private_key(&key, "same").unwrap();
+        assert_ne!(a, b, "each encryption must use a fresh salt and nonce");
+        let (pa, pb) = (enc4_parts(&a), enc4_parts(&b));
+        assert_ne!(pa[3], pb[3], "salt was reused");
+        assert_ne!(pa[4], pb[4], "nonce was reused");
+        assert_eq!(decrypt_private_key(&a, "same").unwrap(), key);
+        assert_eq!(decrypt_private_key(&b, "same").unwrap(), key);
+    }
+
+    #[test]
+    fn enc4_wrong_passphrase_is_rejected() {
         let private_key = [0xABu8; 32];
         let record = encrypt_private_key(&private_key, "right").unwrap();
-        assert!(decrypt_private_key(&record, "wrong").is_none());
+        assert_eq!(
+            decrypt_private_key(&record, "wrong").unwrap_err(),
+            KeyError::AuthenticationFailed
+        );
     }
 
     #[test]
-    fn tampered_record_is_rejected() {
-        let private_key = [0xCDu8; 32];
-        let record = encrypt_private_key(&private_key, "pass").unwrap();
-        // Flip a character in the ciphertext.
-        let mut chars: Vec<char> = record.chars().collect();
-        let last = chars.len() - 1;
-        chars[last] = if chars[last] == 'a' { 'b' } else { 'a' };
-        let tampered: String = chars.into_iter().collect();
-        assert!(decrypt_private_key(&tampered, "pass").is_none());
+    fn every_enc4_field_is_authenticated() {
+        let record = encrypt_private_key(&FIXTURE_PLAINTEXT, "pass").unwrap();
+        let parts = enc4_parts(&record);
+        assert_eq!(parts.len(), 6);
+
+        // One bit in the ciphertext body.
+        let mut p = parts.clone();
+        p[5] = flip_bit(&p[5], 0);
+        assert_eq!(
+            decrypt_private_key(&rebuild(&p), "pass").unwrap_err(),
+            KeyError::AuthenticationFailed,
+            "ciphertext tamper was not caught"
+        );
+
+        // One bit in the Poly1305 tag (last 16 bytes of the ciphertext field).
+        let mut p = parts.clone();
+        p[5] = flip_bit(&p[5], KEY_LEN * 8);
+        assert_eq!(
+            decrypt_private_key(&rebuild(&p), "pass").unwrap_err(),
+            KeyError::AuthenticationFailed,
+            "tag tamper was not caught"
+        );
+
+        // One bit in the salt.
+        let mut p = parts.clone();
+        p[3] = flip_bit(&p[3], 0);
+        assert_eq!(
+            decrypt_private_key(&rebuild(&p), "pass").unwrap_err(),
+            KeyError::AuthenticationFailed,
+            "salt tamper was not caught"
+        );
+
+        // One bit in the nonce.
+        let mut p = parts.clone();
+        p[4] = flip_bit(&p[4], 0);
+        assert_eq!(
+            decrypt_private_key(&rebuild(&p), "pass").unwrap_err(),
+            KeyError::AuthenticationFailed,
+            "nonce tamper was not caught"
+        );
+
+        // In-range parameter replacements. These still parse and still run the
+        // KDF, so the rejection must come from authentication: the parameter
+        // text is part of the AAD (and the derived key differs too). A tamper
+        // caught only by "refused to parse" would return a Malformed error.
+        for (from, to) in [("m=19456", "m=19457"), ("t=2", "t=3"), ("p=1", "p=2")] {
+            let mut p = parts.clone();
+            assert!(p[2].contains(from), "{:?} does not contain {from}", p[2]);
+            p[2] = p[2].replace(from, to);
+            assert_eq!(
+                decrypt_private_key(&rebuild(&p), "pass").unwrap_err(),
+                KeyError::AuthenticationFailed,
+                "parameter tamper {from} -> {to} was not caught by authentication"
+            );
+        }
+
+        // The untouched record still opens.
+        assert_eq!(
+            decrypt_private_key(&record, "pass").unwrap(),
+            FIXTURE_PLAINTEXT
+        );
+    }
+
+    #[test]
+    fn hostile_enc4_parameters_fail_fast() {
+        let salt = "5c".repeat(SALT_LEN);
+        let nonce = "ab".repeat(V4_NONCE_LEN);
+        let ct = "00".repeat(KEY_LEN + V4_TAG_LEN);
+        let start = std::time::Instant::now();
+        for params in [
+            "m=999999999,t=2,p=1",
+            "m=4294967295,t=2,p=1",
+            "m=19456,t=4294967295,p=1",
+            "m=19456,t=2,p=4294967295",
+            "m=262144,t=32,p=1", // m*t > 1_000_000
+            "m=1,t=2,p=1",
+            "m=19456,t=0,p=1",
+            "m=19456,t=2,p=0",
+            "m=19456,t=2,p=1,extra=1",
+            "m=nope,t=2,p=1",
+            "",
+        ] {
+            let record = format!("{V4_PREFIX}{params}${salt}${nonce}${ct}");
+            assert!(
+                matches!(
+                    decrypt_private_key(&record, "pass"),
+                    Err(KeyError::OutOfRangeParameters(_))
+                ),
+                "accepted hostile params {params:?}"
+            );
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "hostile parameters must be rejected before the KDF runs (took {:?})",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn enc4_rejects_unknown_algorithm_and_bad_fields() {
+        let salt = "5c".repeat(SALT_LEN);
+        let nonce = "ab".repeat(V4_NONCE_LEN);
+        let ct = "00".repeat(KEY_LEN + V4_TAG_LEN);
+        let params = "m=19456,t=2,p=1";
+
+        // Wrong algorithm name (a different header, so a different AAD too).
+        let bad = format!("enc4$chacha20${params}${salt}${nonce}${ct}");
+        assert!(matches!(
+            decrypt_private_key(&bad, "pass"),
+            Err(KeyError::UnsupportedAlgorithm(a)) if a == "chacha20"
+        ));
+
+        // Uppercase hex is not canonical: the AAD binds the exact spelling.
+        let bad = format!("{V4_PREFIX}{params}${}${nonce}${ct}", salt.to_uppercase());
+        assert!(matches!(
+            decrypt_private_key(&bad, "pass"),
+            Err(KeyError::Malformed(_))
+        ));
+
+        // Non-hex field.
+        let bad = format!("{V4_PREFIX}{params}$zz${nonce}${ct}");
+        assert!(matches!(
+            decrypt_private_key(&bad, "pass"),
+            Err(KeyError::Malformed(_))
+        ));
+
+        // Non-canonical (leading-zero) parameters.
+        let bad = format!("{V4_PREFIX}m=019456,t=2,p=1${salt}${nonce}${ct}");
+        assert!(matches!(
+            decrypt_private_key(&bad, "pass"),
+            Err(KeyError::Malformed(_))
+        ));
+
+        // Truncated ciphertext: the tag is removed.
+        let bad = format!("{V4_PREFIX}{params}${salt}${nonce}${}", &ct[..ct.len() - 2]);
+        assert!(matches!(
+            decrypt_private_key(&bad, "pass"),
+            Err(KeyError::Malformed(_))
+        ));
+
+        // Short nonce.
+        let bad = format!(
+            "{V4_PREFIX}{params}${salt}${}${ct}",
+            &nonce[..nonce.len() - 2]
+        );
+        assert!(matches!(
+            decrypt_private_key(&bad, "pass"),
+            Err(KeyError::Malformed(_))
+        ));
+
+        // Truncated record: the ciphertext field is missing entirely.
+        let bad = format!("{V4_PREFIX}{params}${salt}${nonce}");
+        assert!(matches!(
+            decrypt_private_key(&bad, "pass"),
+            Err(KeyError::Malformed(_))
+        ));
+
+        // Algorithm field missing entirely.
+        assert!(matches!(
+            decrypt_private_key("enc4", "pass"),
+            Err(KeyError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn the_encrypted_record_never_contains_the_plaintext() {
+        let record = encrypt_private_key(&FIXTURE_PLAINTEXT, "pass").unwrap();
+        let plaintext_hex = hex_encode(&FIXTURE_PLAINTEXT);
+        assert!(
+            !record.to_lowercase().contains(&plaintext_hex),
+            "hex-encoded plaintext appears in the record"
+        );
+        assert!(
+            !record.contains(core::str::from_utf8(&FIXTURE_PLAINTEXT).unwrap()),
+            "plaintext appears verbatim in the record"
+        );
+        let parts = enc4_parts(&record);
+        let ct = hex_decode(&parts[5]).unwrap();
+        assert_eq!(ct.len(), KEY_LEN + V4_TAG_LEN);
+        assert_ne!(&ct[..KEY_LEN], &FIXTURE_PLAINTEXT[..]);
+        assert!(
+            !ct.windows(KEY_LEN).any(|w| w == &FIXTURE_PLAINTEXT[..]),
+            "the ciphertext contains the plaintext"
+        );
     }
 
     #[test]
@@ -754,24 +1350,17 @@ mod tests {
             "enc1$zz$bb",
             "enc3$argon2id$m=19456,t=2,p=1$a$b",
             "enc3$argon2id$m=19456,t=2,p=1$a$b$c$d",
-            "enc4$argon2id$m=19456,t=2,p=1$a$b$c",
+            "enc4$chacha20poly1305$m=19456,t=2,p=1$a$b$c",
+            "enc5$chacha20poly1305$m=19456,t=2,p=1$a$b$c",
         ] {
             assert!(
-                decrypt_private_key(bad, "pass").is_none(),
+                decrypt_private_key(bad, "pass").is_err(),
                 "accepted {bad:?}"
             );
         }
     }
 
-    #[test]
-    fn salts_are_unique() {
-        let key = [0x11u8; 32];
-        let a = encrypt_private_key(&key, "same").unwrap();
-        let b = encrypt_private_key(&key, "same").unwrap();
-        assert_ne!(a, b, "each encryption must use a fresh salt");
-    }
-
-    // ── Key rotation (enc2$/enc1$ -> enc3$) ────────────────────────────────
+    // ── Key rotation (enc1$/enc2$/enc3$ -> enc4$) ──────────────────────────
 
     fn temp_keystore(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("nilpkg-rotate-{}-{name}", std::process::id()));
@@ -791,13 +1380,37 @@ mod tests {
         assert_eq!(report.rotated.len(), 1);
         assert_eq!(report.rotated[0].path, path);
         assert_eq!(report.rotated[0].from, "enc2");
-        assert_eq!(report.rotated[0].to, "enc3");
+        assert_eq!(report.rotated[0].to, "enc4");
         assert!(report.skipped.is_empty());
 
         let rotated = fs::read_to_string(&path).unwrap();
-        assert!(rotated.starts_with("enc3$argon2id$m=19456,t=2,p=1$"));
+        assert!(rotated.starts_with("enc4$chacha20poly1305$m=19456,t=2,p=1$"));
         assert_eq!(decrypt_private_key(&rotated, "pass").unwrap(), key);
-        assert!(decrypt_private_key(&rotated, "wrong").is_none());
+        assert!(decrypt_private_key(&rotated, "wrong").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_rewrites_the_enc3_fixture_to_enc4() {
+        let dir = temp_keystore("enc3-fixture");
+        let path = dir.join("legacy.sec");
+        fs::write(&path, LEGACY_ENC3).unwrap();
+
+        let report = rotate_private_keys(&dir, FIXTURE_PASSPHRASE).unwrap();
+        assert_eq!(report.rotated.len(), 1);
+        assert_eq!(report.rotated[0].from, "enc3");
+        assert_eq!(report.rotated[0].to, "enc4");
+
+        let rotated = fs::read_to_string(&path).unwrap();
+        assert!(rotated.starts_with("enc4$chacha20poly1305$"));
+        // The rotation verifies this itself, but assert it here too: the key a
+        // publisher signs with must be byte-identical after the rewrite.
+        assert_eq!(
+            decrypt_private_key(&rotated, FIXTURE_PASSPHRASE).unwrap(),
+            FIXTURE_PLAINTEXT
+        );
+        assert!(decrypt_private_key(&rotated, "wrong").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -845,10 +1458,14 @@ mod tests {
             before_good,
             "the healthy key must not be rotated when another key fails"
         );
-        // Neither file gained an enc3 record or a temp file.
+        // Neither file gained a current record or a temp file.
         for path in [&good, &corrupt] {
             let text = fs::read_to_string(path).unwrap();
-            assert!(!text.starts_with("enc3"), "{} was rotated", path.display());
+            assert!(
+                !text.starts_with("enc3") && !text.starts_with("enc4"),
+                "{} was rotated",
+                path.display()
+            );
         }
         let leftovers: Vec<_> = fs::read_dir(&dir)
             .unwrap()
@@ -870,6 +1487,7 @@ mod tests {
         let first = rotate_private_keys(&dir, "pass").unwrap();
         assert_eq!(first.rotated.len(), 1);
         let after_first = fs::read(&path).unwrap();
+        assert!(String::from_utf8_lossy(&after_first).starts_with("enc4$"));
 
         let second = rotate_private_keys(&dir, "pass").unwrap();
         assert!(second.rotated.is_empty(), "rotated a current record again");
@@ -892,6 +1510,17 @@ mod tests {
         let dir = temp_keystore("malformed-enc3");
         let path = dir.join("broken.sec");
         fs::write(&path, "enc3$argon2id$m=19456,t=2,p=1$zz$zz$zz").unwrap();
+        let err = rotate_private_keys(&dir, "pass").unwrap_err();
+        assert!(err.contains("broken.sec"), "{err}");
+        assert!(err.contains("malformed"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_malformed_enc4_record_is_an_error_not_a_silent_skip() {
+        let dir = temp_keystore("malformed-enc4");
+        let path = dir.join("broken.sec");
+        fs::write(&path, "enc4$chacha20poly1305$m=19456,t=2,p=1$zz$zz$zz").unwrap();
         let err = rotate_private_keys(&dir, "pass").unwrap_err();
         assert!(err.contains("broken.sec"), "{err}");
         assert!(err.contains("malformed"), "{err}");

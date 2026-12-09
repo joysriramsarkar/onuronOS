@@ -370,9 +370,10 @@ device safely.
   **PIN and key wrapping (ADR-0027).** The device PIN moved from iterated
   SHA-256 to Argon2id (`v2$argon2id$m=19456,t=2,p=1$…`), `nilkeyd` records
   name their KDF so old PBKDF2 records still unwrap and migrate on the next
-  successful unlock, and `nilpkg` writes `enc3$` while still decrypting
-  `enc2$`. Parameters are bounds-checked before derivation and the RFC 9106
-  vector is a test, so this is not merely self-consistent. A 4–8 digit PIN is
+  successful unlock, and `nilpkg` writes `enc4$` (ChaCha20-Poly1305, header
+  bound as AAD) while still decrypting `enc3$`/`enc2$` read-only. Parameters are
+  bounds-checked before derivation and the RFC 9106 vector is a test, so this is
+  not merely self-consistent. A 4–8 digit PIN is
   still at most 10^8 candidates and there is no TEE; Argon2id raises cost, it
   does not make the PIN strong. The backoff is process-local and only the
   lockscreen uses it.

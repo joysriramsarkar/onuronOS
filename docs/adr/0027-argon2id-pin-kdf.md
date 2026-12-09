@@ -99,7 +99,7 @@ is backward compatible):
   uses `nilkeyd/kek/argon2id/v1` for Argon2id, so existing records remain
   decryptable and the two KDFs are domain-separated.
 
-### 4. `nilpkg`: `enc3$`
+### 4. `nilpkg`: `enc3$` (superseded by `enc4$`)
 
 ```
 enc3$argon2id$m=19456,t=2,p=1$<salt_hex>$<tag_hex>$<ciphertext_hex>
@@ -110,6 +110,11 @@ still decrypt; unknown versions, malformed fields and out-of-range parameters
 are rejected. `nilpkg build --key` now recognises `enc1$`, `enc2$` and `enc3$`
 (previously only `enc1$`, so an `enc2$` key produced by `keygen` was treated as
 hex and failed).
+
+`enc3$` is now **read-only**. `nilpkg keygen` and `nilpkg keys rotate` write
+`enc4$` (a ChaCha20-Poly1305 AEAD with the record header bound as associated
+data); `enc3$`, `enc2$` and `enc1$` still decrypt but are only rewritten by an
+explicit `nilpkg keys rotate`. ADR-0036 owns that decision.
 
 ### 5. Failed-attempt backoff
 
@@ -242,12 +247,14 @@ directory as the PIN record (and therefore not an fscrypt target):
 `nilpkg keys rotate [--dir <keystore>]` (default `get_key_dir()`,
 `/etc/onuron/keys` on device), reusing the existing `read_passphrase` prompt:
 
-1. every file whose first `$`-field is `enc1`, `enc2` or `enc3` is a candidate;
-2. a structurally sound `enc3$argon2id$m=19456,t=2,p=1$…` record is skipped
-   (idempotent); a malformed `enc*` record aborts the run instead of being
-   silently skipped;
+1. every file whose first `$`-field is `enc1`, `enc2`, `enc3` or `enc4` is a
+   candidate;
+2. a structurally sound `enc4$chacha20poly1305$m=19456,t=2,p=1$…` record is
+   skipped (idempotent); a malformed `enc*` record aborts the run instead of
+   being silently skipped. `enc3$` is always rewritten even with the default
+   parameters, because the construction itself is what ADR-0036 replaces;
 3. each candidate is decrypted with the passphrase, re-encrypted with
-   `encrypt_private_key` (`enc3$`, current Argon2id parameters), and the new
+   `encrypt_private_key` (`enc4$`, current Argon2id parameters), and the new
    record is decrypted again and compared with the identical plaintext — for
    **all** keys, before any file is written;
 4. only then is each file replaced through the atomic writer (`0600`).

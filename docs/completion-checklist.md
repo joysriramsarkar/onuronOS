@@ -210,12 +210,16 @@ automated Linux/QEMU boot smoke test and persistent data harness now passing gre
 - **Soak (F3):** 10,000-iteration supervision bookkeeping test; not the
   24-hour QEMU run.
 
-- **Key encryption (`pkg/nilpkg/src/keymgmt.rs`):** `enc3$` uses Argon2id
-  (m=19456 KiB, t=2, p=1, record-encoded) plus Encrypt-then-MAC 32-byte
-  HMAC-SHA256 over params, salt and ciphertext, with constant-time tag
-  verification. Legacy `enc2$` (PBKDF2-HMAC-SHA256 100k rounds) and `enc1$`
-  keys still decrypt; malformed or out-of-range parameters are rejected before
-  deriving.
+- **Key encryption (`pkg/nilpkg/src/keymgmt.rs`):** `enc4$` uses Argon2id
+  (m=19456 KiB, t=2, p=1, record-encoded) plus ChaCha20-Poly1305, with the
+  record header (parameters, salt, nonce) bound as AEAD associated data. A fresh
+  16-byte salt and 12-byte nonce are drawn per encryption; the ciphertext field
+  includes the 16-byte tag. Legacy `enc3$` (hand-rolled Encrypt-then-MAC
+  HMAC-SHA256), `enc2$` (PBKDF2-HMAC-SHA256 100k rounds) and `enc1$` keys still
+  decrypt read-only; nothing auto-migrates, and `nilpkg keys rotate` is the
+  explicit rewrite path. Malformed or out-of-range parameters are rejected
+  before deriving; tampered ciphertext, tag, salt, nonce or parameters are
+  rejected by the AEAD.
 - **OTA HTTPS fetch (`services/nilupd/src/fetch.rs` + `nilupd fetch`):**
   downloads `update.json` over HTTPS (TLS validation always on), verifies the
   Ed25519 signature and publisher trust before streaming the image payload,

@@ -15,6 +15,9 @@ flate2 = "1.0"
 crc32fast = "1.4"
 ureq = { version = "2", features = ["tls"] }
 argon2 = "0.5"
+# Standard AEAD for publisher private keys at rest (`enc4$`, ADR-0036).
+# RustCrypto ChaCha20-Poly1305: constant-time in software, no AES-NI needed.
+chacha20poly1305 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
