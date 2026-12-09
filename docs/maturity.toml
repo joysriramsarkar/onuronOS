@@ -235,10 +235,10 @@ evidence = ["apps/nilsend/src/main.nil", "runtime/nilmsg/src/lib.rs", "nilsim/sr
 simulated = false
 
 [[entries]]
-name = "Cryptographic Verified Boot (mkvbmeta)"
-tier = "functional-prototype"
-details = "DM-verity root hash tree generation and Ed25519 signature signing & validation tool"
-evidence = ["build/mkvbmeta.py"]
+name = "Integrity Descriptor Prototype (custom, not Android AVB)"
+tier = "experimental"
+details = "`build/mkvbmeta.py` writes and verifies a self-consistent `ONURON_VBMETA_V1` text descriptor (partition name, image size, SHA-256 root hash, Ed25519 signature and embedded public key). It is NOT an Android vbmeta image: no bootloader parses it, `verify` without `--pubkey` only proves the descriptor matches its own embedded key, and the fajita pipeline builds no vbmeta.img on purpose. Release signing (ADR-0035) and update verification are separate and real; boot-time verification, dm-verity enforcement, rollback protection and TPM/TEE measured boot are absent (ADR-0039)"
+evidence = ["build/mkvbmeta.py", "build/test_mkvbmeta.py", "docs/adr/0039-boot-integrity-scope.md"]
 simulated = false
 
 [[entries]]

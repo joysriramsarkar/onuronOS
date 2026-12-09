@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """
-build/mkvbmeta.py — Cryptographic Verified Boot Descriptor Tool (Ed25519).
+build/mkvbmeta.py — Integrity Descriptor Prototype (custom format, NOT Android AVB).
 
-Generates and verifies cryptographic vbmeta images containing:
-- DM-verity root SHA-256 hash
-- Cryptographic Ed25519 signature of partition metadata & root hash
-- Ed25519 public key for chain-of-trust verification
+Generates and verifies a self-consistent `ONURON_VBMETA_V1` text descriptor
+containing:
+- a DM-verity-style SHA-256 root hash of the image
+- an Ed25519 signature over partition name, image size and root hash
+- the Ed25519 public key that made the signature
+
+**No Android bootloader reads this format.** It is not a `vbmeta.img`, it does
+not establish boot-time trust, and a successful `verify` only proves that the
+descriptor matches the image and the key embedded in it. Pass `--pubkey` (a key
+obtained out of band) to check it against a key you already trust. See
+ADR-0039: boot integrity is not verified boot.
 
 Self-contained: Uses Python's `cryptography` library if installed, with a
 full RFC 8032 pure-Python Ed25519 implementation fallback so zero external
@@ -168,7 +175,7 @@ def create_vbmeta(image_path: str, output_path: str, key_path: str = None, parti
         f.write(f"PUBLIC_KEY={pk.hex()}\n")
         f.write(f"SIGNATURE={sig.hex()}\n")
 
-    print(f"[OK] vbmeta generated: {output_path} (Partition: {partition_name}, Root Hash: {root_hash[:16]}...)")
+    print(f"[OK] integrity descriptor written: {output_path} (custom ONURON_VBMETA_V1, not Android AVB; partition {partition_name}, root hash {root_hash[:16]}...)")
     return True
 
 def verify_vbmeta(image_path: str, vbmeta_path: str, expected_pubkey_hex: str = None) -> bool:
@@ -212,7 +219,16 @@ def verify_vbmeta(image_path: str, vbmeta_path: str, expected_pubkey_hex: str = 
         sig = bytes.fromhex(fields["SIGNATURE"])
         signed_payload = f"ONURON_VBMETA_V1:{fields['PARTITION_NAME']}:{fields['IMAGE_SIZE']}:{fields['ROOT_HASH']}".encode("utf-8")
         if _ed25519_verify(pk, signed_payload, sig):
-            print(f"[OK] Verified Boot signature check PASSED for {image_path}")
+            if expected_pubkey_hex:
+                print(f"[OK] integrity descriptor verified against the pinned key: {image_path}")
+            else:
+                print(f"[OK] integrity descriptor is self-consistent: {image_path}")
+                print(
+                    "[WARN] no --pubkey was given, so this only proves the descriptor "
+                    "matches the key embedded in it; it is not a trust decision and no "
+                    "bootloader reads this format (ADR-0039)",
+                    file=sys.stderr,
+                )
             return True
         else:
             print(f"[ERROR] Ed25519 signature verification FAILED for {image_path}", file=sys.stderr)
@@ -222,7 +238,9 @@ def verify_vbmeta(image_path: str, vbmeta_path: str, expected_pubkey_hex: str = 
         return False
 
 def main():
-    parser = argparse.ArgumentParser(description="OnuronOS Verified Boot VBMeta Tool")
+    parser = argparse.ArgumentParser(
+        description="OnuronOS integrity descriptor prototype (custom ONURON_VBMETA_V1; NOT Android AVB)"
+    )
     subparsers = parser.add_subparsers(dest="action", required=True)
 
     create_p = subparsers.add_parser("create")

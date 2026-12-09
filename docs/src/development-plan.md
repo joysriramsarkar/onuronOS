@@ -226,15 +226,18 @@ Tasks:
 - [x] P0-5.4 Maturity dual axis: `integration` (`real`/`simulated`/`ui-only`/
       `none`) and `hardware` (`validated`/`not-validated`/`qemu-only`/`none`)
       fields with safe defaults, rendered in the README table.
-- [ ] P0-5.5 `mkinitramfs.py` still skips a missing `SHIPPED_BINS` entry
-      (except `nilinit`); the CI path calls it directly, so make every shipped
-      binary mandatory there too.
-- [ ] P0-5.6 `nilkeyd` record migration is a plain write; make it atomic
-      (temp file + rename + fsync) so a power cut cannot damage it.
-- [ ] P0-5.7 Failed-attempt backoff is process-local; persist the counter and
-      last-attempt time so a restart does not reset it.
-- [ ] P0-5.8 `nilpkg` `enc2$` keys decrypt but are never rotated; add an
-      explicit rotate command.
+- [x] P0-5.5 `mkinitramfs.py` refuses to write an image when a `SHIPPED_BINS`
+      entry is missing (`RequiredBinariesError`), and the packaging tests pin
+      both directions: every supervised service ships, and a removed binary does
+      not linger from an earlier build.
+- [x] P0-5.6 `nilkeyd` record writes go through `durable::write_file_atomic`
+      (same-directory temp file, fsync, rename, directory fsync), so a power cut
+      cannot leave a half-written key record.
+- [x] P0-5.7 The lockscreen failed-attempt counter and last-attempt time persist
+      through `shell/src/pin.rs` (`BackoffState`, `save_backoff`) and survive a
+      process restart; a corrupt file fails safe instead of resetting to zero.
+- [x] P0-5.8 `nilpkg keys rotate` re-encrypts every private key and rotates
+      nothing when any key fails to decrypt or re-verify.
 - [ ] P0-5.9 Run `build/fscrypt-probe.py` against the Argon2id KEK path on a
       kernel with `CONFIG_FS_ENCRYPTION`; the in-crate tests do not replace it.
 

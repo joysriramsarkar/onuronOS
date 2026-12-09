@@ -11,8 +11,10 @@ Official architectural ecosystem:
 
 ```
 ┌─────────────────┐
-│     Stage 0     │  Firmware / Bootloader (AVB / Ed25519 Verified Boot)
-│   (Bootloader)  │  Validates boot signature & vbmeta.img
+│     Stage 0     │  Firmware / Bootloader
+│   (Bootloader)  │  Enforces whatever chain the device vendor signed.
+│                 │  OnuronOS has no AVB signing path: no vbmeta.img is
+│                 │  produced and no image has been verified by a bootloader.
 └────────┬────────┘
          │
          ▼
@@ -23,10 +25,17 @@ Official architectural ecosystem:
          │
          ▼
 ┌─────────────────┐
-│     Stage 2     │  Mounts immutable system_a/system_b rootfs
-│  (System Root)  │  Loads SELinux policy, switches root, supervises services
+│     Stage 2     │  Mounts the root filesystem and supervises services.
+│  (System Root)  │  SELinux policy source compiles but is not enforced on
+│                 │  any boot yet (the image passes `onuron.selinux=off`).
 └─────────────────┘
 ```
+
+> **Status, not intent.** `build/mkvbmeta.py` produces a self-consistent
+> `ONURON_VBMETA_V1` descriptor signed with Ed25519, but no Android bootloader
+> reads that format. It is an integrity-descriptor prototype, not verified
+> boot; see ADR-0039. The QEMU initramfs path is the only boot this project has
+> executed end to end.
 
 ---
 

@@ -778,6 +778,12 @@ SDM845 phone: the DTB, partition layout and bootloader policy are per-device.
 - No `vbmeta.img` is built, and disabling verity is not a verified-boot design.
   Partition sizes are not GPT reads — get them with
   `fastboot getvar partition-size:<name>`.
+- Do not call anything here "verified boot". Release artifact signing
+  (ADR-0035), boot-time image verification (absent), the custom
+  `ONURON_VBMETA_V1` descriptor (prototype, no bootloader parses it) and
+  TPM/TEE measured boot (absent) are four different claims; ADR-0039 owns the
+  separation. `mkvbmeta.py verify` without `--pubkey` proves only
+  self-consistency.
 - The upstream DTS uses **Synaptics RMI4** touch (`rmi4_f12`), not Goodix. The
   stale Goodix claim reappears in old docs; correct it, do not copy it.
 
