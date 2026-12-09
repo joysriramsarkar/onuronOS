@@ -54,6 +54,8 @@ links.
 | `wl_surface` (`attach`, `damage`, `frame`, `commit`, buffer scale/transform, offset) | implemented |
 | `wl_shm`, `wl_shm_pool`, `wl_buffer` (ARGB8888, XRGB8888) | implemented, real memfd pools |
 | `wl_callback`, `wl_output`, `wl_seat`, `wl_touch` event encoders | implemented |
+| `wl_pointer`, `wl_keyboard`, `wl_touch` injection (`inject_pointer`/`inject_key`/`inject_touch`) | implemented, real-socket tests (ADR-0030, ADR-0038) |
+| Real input source: `services/inputd` events forwarded into the seat | implemented, headless end-to-end test (ADR-0040) |
 | SCM_RIGHTS descriptor passing | implemented, round-tripped over a real socketpair |
 | `wl_display.error` before connection close | implemented |
 | Software compositing into the DRM present path | implemented, 14 tests |
@@ -67,16 +69,17 @@ links.
 - `wl_region` clipping: regions are accepted and tracked, never applied.
 - Damage-limited redraw: `wl_surface.damage` is validated and discarded; the
   whole surface is recomposited each commit.
-- `wl_pointer` and `wl_keyboard`: objects are accepted so clients that request
-  them do not fail, but no input events are sent. Only `wl_touch` has encoders.
-- Subsurfaces, `xdg-shell`, `wl_data_device`, and everything else outside the
-  core `wayland.xml` subset listed above.
+- Device hotplug: the seat can report a pointer/keyboard/touch device present or
+  absent (`set_device_present`), but nothing in the compositor probes devices;
+  `services/inputd` owns evdev and is the only input source (ADR-0040).
+- Subsurfaces, `wl_data_device`, and other protocol outside the core
+  `wayland.xml`/xdg-shell subset listed above.
 - `wl_shm_pool.resize`: refused with a protocol error rather than half-honoured.
 
 The honest summary: a client can create a surface, hand over CPU pixels through
-shared memory, and see them composited. Anything a modern toolkit needs beyond
-that — `xdg-shell` in particular — is absent, so a stock GTK/Qt application will
-not run against this yet.
+shared memory, and see them composited and receive seat input. `xdg-shell` is
+only the minimal toplevel/popup described in ADR-0026, so a stock GTK/Qt
+application will not run against this yet.
 
 ## 0.2 Running it
 
@@ -94,6 +97,13 @@ wayland_surface_producer --width 256 --height 256 --frames 5
 The compositor prints each commit it receives and how many surfaces it drew. If
 no DRM card is present it says so and stays offscreen, exiting with status 2
 after the run; it never claims a frame reached a panel.
+
+Input comes from `services/inputd`: the compositor connects to
+`/run/onuron/input.sock` (override with `--input-socket PATH`, disable with
+`--no-input`), asks for the daemon's geometry, and forwards touch and hardware
+keys into the seat (ADR-0040). If the daemon is absent the compositor keeps
+running and says so once; `--input-demo` is still the synthetic CI driver and
+excludes the real bridge.
 
 The ioctl request numbers and the UAPI struct sizes/offsets are pinned in
 `runtime/nilui-gpu/src/ioctl.rs` and `runtime/nilui-gpu/src/drm_uapi.rs` against

@@ -22,6 +22,19 @@
       "version": "2.0.1"
     },
     {
+      "bom-ref": "pkg:cargo/aead@0.5.2",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "d122413f284cf2d62fb1b7db97e02edb8cda96d769b16e443a4f6195e35662b0"
+        }
+      ],
+      "name": "aead",
+      "purl": "pkg:cargo/aead@0.5.2",
+      "type": "library",
+      "version": "0.5.2"
+    },
+    {
       "bom-ref": "pkg:cargo/alap@0.1.0",
       "name": "alap",
       "purl": "pkg:cargo/alap@0.1.0",
@@ -386,6 +399,45 @@
       "purl": "pkg:cargo/chacha20@0.10.2",
       "type": "library",
       "version": "0.10.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/chacha20@0.9.1",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "c3613f74bd2eac03dad61bd53dbe620703d4371614fe0bc3b9f04dd36fe4e818"
+        }
+      ],
+      "name": "chacha20",
+      "purl": "pkg:cargo/chacha20@0.9.1",
+      "type": "library",
+      "version": "0.9.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/chacha20poly1305@0.10.1",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "10cd79432192d1c0f4e1a0fef9527696cc039165d729fb41b3f4f4f354c2dc35"
+        }
+      ],
+      "name": "chacha20poly1305",
+      "purl": "pkg:cargo/chacha20poly1305@0.10.1",
+      "type": "library",
+      "version": "0.10.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/cipher@0.4.4",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
+        }
+      ],
+      "name": "cipher",
+      "purl": "pkg:cargo/cipher@0.4.4",
+      "type": "library",
+      "version": "0.4.4"
     },
     {
       "bom-ref": "pkg:cargo/clipd@0.1.0",
@@ -1165,6 +1217,19 @@
       "version": "2.14.1"
     },
     {
+      "bom-ref": "pkg:cargo/inout@0.1.4",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
+        }
+      ],
+      "name": "inout",
+      "purl": "pkg:cargo/inout@0.1.4",
+      "type": "library",
+      "version": "0.1.4"
+    },
+    {
       "bom-ref": "pkg:cargo/inputd@0.1.0",
       "name": "inputd",
       "purl": "pkg:cargo/inputd@0.1.0",
@@ -1820,6 +1885,19 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:cargo/opaque-debug@0.3.1",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
+        }
+      ],
+      "name": "opaque-debug",
+      "purl": "pkg:cargo/opaque-debug@0.3.1",
+      "type": "library",
+      "version": "0.3.1"
+    },
+    {
       "bom-ref": "pkg:cargo/orbclient@0.3.55",
       "hashes": [
         {
@@ -1942,6 +2020,19 @@
       "purl": "pkg:cargo/polling@2.8.0",
       "type": "library",
       "version": "2.8.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/poly1305@0.8.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "8159bd90725d2df49889a078b54f4f79e87f1f8a8444194cdca81d38f5393abf"
+        }
+      ],
+      "name": "poly1305",
+      "purl": "pkg:cargo/poly1305@0.8.0",
+      "type": "library",
+      "version": "0.8.0"
     },
     {
       "bom-ref": "pkg:cargo/potential_utf@0.1.6",
@@ -2400,43 +2491,43 @@
       "version": "1.0.28"
     },
     {
-      "bom-ref": "pkg:cargo/serde@1.0.229",
+      "bom-ref": "pkg:cargo/serde@1.0.230",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+          "content": "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
         }
       ],
       "name": "serde",
-      "purl": "pkg:cargo/serde@1.0.229",
+      "purl": "pkg:cargo/serde@1.0.230",
       "type": "library",
-      "version": "1.0.229"
+      "version": "1.0.230"
     },
     {
-      "bom-ref": "pkg:cargo/serde_core@1.0.229",
+      "bom-ref": "pkg:cargo/serde_core@1.0.230",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+          "content": "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
         }
       ],
       "name": "serde_core",
-      "purl": "pkg:cargo/serde_core@1.0.229",
+      "purl": "pkg:cargo/serde_core@1.0.230",
       "type": "library",
-      "version": "1.0.229"
+      "version": "1.0.230"
     },
     {
-      "bom-ref": "pkg:cargo/serde_derive@1.0.229",
+      "bom-ref": "pkg:cargo/serde_derive@1.0.230",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+          "content": "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
         }
       ],
       "name": "serde_derive",
-      "purl": "pkg:cargo/serde_derive@1.0.229",
+      "purl": "pkg:cargo/serde_derive@1.0.230",
       "type": "library",
-      "version": "1.0.229"
+      "version": "1.0.230"
     },
     {
       "bom-ref": "pkg:cargo/serde_json@1.0.157",
@@ -3044,6 +3135,19 @@
       "purl": "pkg:cargo/unicode-script@0.5.8",
       "type": "library",
       "version": "0.5.8"
+    },
+    {
+      "bom-ref": "pkg:cargo/universal-hash@0.5.1",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "fc1de2c688dc15305988b563c3854064043356019f97a4b46276fe734c4f07ea"
+        }
+      ],
+      "name": "universal-hash",
+      "purl": "pkg:cargo/universal-hash@0.5.1",
+      "type": "library",
+      "version": "0.5.1"
     },
     {
       "bom-ref": "pkg:cargo/untrusted@0.9.0",

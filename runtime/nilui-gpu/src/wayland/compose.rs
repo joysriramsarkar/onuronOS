@@ -403,6 +403,105 @@ pub fn plan(state: &CompositorState, out_w: u32, out_h: u32, layout: Layout) -> 
     out
 }
 
+/// The output rectangle a placement actually paints, after fit-and-centre.
+///
+/// This is the same geometry [`blit_surface_clipped`] uses. A hit test against
+/// `Placement::dst` alone would claim the letterbox around a surface whose
+/// aspect ratio does not match the output, which is background, not surface.
+fn painted_rect(frame: &SurfaceFrame, p: &Placement) -> Option<Rect> {
+    if p.dst.width == 0 || p.dst.height == 0 || frame.width == 0 || frame.height == 0 {
+        return None;
+    }
+    let (scaled_w, scaled_h) = fit_within(
+        frame.width,
+        frame.height,
+        p.dst.width,
+        p.dst.height,
+        p.has_alpha,
+    );
+    if scaled_w == 0 || scaled_h == 0 {
+        return None;
+    }
+    let x = p.dst.x as i64 + (p.dst.width as i64 - scaled_w as i64) / 2;
+    let y = p.dst.y as i64 + (p.dst.height as i64 - scaled_h as i64) / 2;
+    Rect::from_edges(x, y, x + scaled_w as i64, y + scaled_h as i64)
+}
+
+fn rect_contains(rect: Rect, x: f64, y: f64) -> bool {
+    let x0 = rect.x as f64;
+    let y0 = rect.y as f64;
+    x >= x0 && x < x0 + rect.width as f64 && y >= y0 && y < y0 + rect.height as f64
+}
+
+/// The surface under an output-space point, or `None` when the point is
+/// background.
+///
+/// Compositing and hit-testing must agree, so this walks the *same*
+/// [`plan`] the blit uses, **topmost placement first** (the last placement is
+/// painted last, so it is what the user sees). A surface with no committed
+/// frame is absent from the plan and can never be hit, and a point in the
+/// letterbox around a differently-shaped surface hits the background.
+pub fn surface_at(
+    state: &CompositorState,
+    out_w: u32,
+    out_h: u32,
+    layout: Layout,
+    x: f64,
+    y: f64,
+) -> Option<SurfaceKey> {
+    let placements = plan(state, out_w, out_h, layout);
+    for p in placements.iter().rev() {
+        let Some(frame) = state.frame(p.key) else {
+            continue;
+        };
+        let Some(rect) = painted_rect(frame, p) else {
+            continue;
+        };
+        if rect_contains(rect, x, y) {
+            return Some(p.key);
+        }
+    }
+    None
+}
+
+/// Map an output-space point into a surface's local pixel space.
+///
+/// [`surface_at`] decides *which* surface; this decides *where on it*. It
+/// inverts the same fit-and-centre transform the blit uses, so a client that
+/// fills the output gets the identity and a scaled surface receives
+/// surface-local coordinates rather than output pixels, as `wl_touch` requires.
+/// A point outside the surface is still returned (a grabbed drag may leave it);
+/// the caller decides whether that is meaningful.
+pub fn output_to_surface(
+    state: &CompositorState,
+    out_w: u32,
+    out_h: u32,
+    layout: Layout,
+    key: SurfaceKey,
+    x: f64,
+    y: f64,
+) -> Option<(f64, f64)> {
+    let placements = plan(state, out_w, out_h, layout);
+    let p = placements.iter().find(|p| p.key == key)?;
+    let frame = state.frame(key)?;
+    let (scaled_w, scaled_h) = fit_within(
+        frame.width,
+        frame.height,
+        p.dst.width,
+        p.dst.height,
+        p.has_alpha,
+    );
+    if scaled_w == 0 || scaled_h == 0 {
+        return None;
+    }
+    let origin_x = p.dst.x as f64 + (p.dst.width as f64 - scaled_w as f64) / 2.0;
+    let origin_y = p.dst.y as f64 + (p.dst.height as f64 - scaled_h as f64) / 2.0;
+    Some((
+        (x - origin_x) * frame.width as f64 / scaled_w as f64,
+        (y - origin_y) * frame.height as f64 / scaled_h as f64,
+    ))
+}
+
 /// Draw one surface into `dst`, scaling to fit its placement.
 ///
 /// Blending is source-over for alpha formats. XRGB8888 buffers are written
@@ -1012,5 +1111,136 @@ mod tests {
         let out = c.composite(&mut dst, &mut st, Layout::Fullscreen);
         // The union of the three is a 6x6 bounding box, not the 48-pixel sum.
         assert_eq!(out.damaged_pixels, 36);
+    }
+
+    // ── hit testing ─────────────────────────────────────────────────────────
+
+    fn key(object: u32) -> SurfaceKey {
+        SurfaceKey { client: 1, object }
+    }
+
+    #[test]
+    fn surface_at_hits_a_fullscreen_surface_and_misses_the_background() {
+        let st = state_with(vec![frame(1, 5, 64, 64, vec![0xFF112233; 64 * 64])]);
+        assert_eq!(
+            surface_at(&st, 128, 128, Layout::Fullscreen, 64.0, 64.0),
+            Some(key(5))
+        );
+        // Outside the output is background, not the surface.
+        assert_eq!(
+            surface_at(&st, 128, 128, Layout::Fullscreen, 200.0, 10.0),
+            None
+        );
+    }
+
+    #[test]
+    fn surface_at_returns_none_when_nothing_is_mapped() {
+        let st = CompositorState::default();
+        assert_eq!(
+            surface_at(&st, 128, 128, Layout::Fullscreen, 10.0, 10.0),
+            None,
+            "an empty compositor has no surface under the point"
+        );
+    }
+
+    #[test]
+    fn surface_at_ignores_a_surface_with_no_committed_frame() {
+        let mut st = state_with(vec![
+            frame(1, 1, 8, 8, vec![0xFF110000; 64]),
+            frame(1, 2, 8, 8, vec![0xFF001100; 64]),
+        ]);
+        // The second surface was unmapped; the point must fall through to the
+        // first, not to a fabricated target.
+        st.destroy(key(2));
+        assert_eq!(
+            surface_at(&st, 64, 64, Layout::Fullscreen, 32.0, 32.0),
+            Some(key(1))
+        );
+    }
+
+    #[test]
+    fn surface_at_maps_a_point_to_the_right_tiled_cell() {
+        let st = state_with(vec![
+            frame(1, 1, 8, 8, vec![0xFF110000; 64]),
+            frame(1, 2, 8, 8, vec![0xFF001100; 64]),
+            frame(1, 3, 8, 8, vec![0xFF000011; 64]),
+            frame(1, 4, 8, 8, vec![0xFF111111; 64]),
+        ]);
+        // Four surfaces in a 40x40 output: 2x2 cells of 20x20.
+        assert_eq!(
+            surface_at(&st, 40, 40, Layout::Tiled, 5.0, 5.0),
+            Some(key(1))
+        );
+        assert_eq!(
+            surface_at(&st, 40, 40, Layout::Tiled, 25.0, 5.0),
+            Some(key(2))
+        );
+        assert_eq!(
+            surface_at(&st, 40, 40, Layout::Tiled, 5.0, 25.0),
+            Some(key(3))
+        );
+        assert_eq!(
+            surface_at(&st, 40, 40, Layout::Tiled, 25.0, 25.0),
+            Some(key(4))
+        );
+        // Past the output is background.
+        assert_eq!(surface_at(&st, 40, 40, Layout::Tiled, 45.0, 45.0), None);
+    }
+
+    #[test]
+    fn surface_at_picks_the_topmost_placement() {
+        // Both surfaces fill the output. Compositing paints the later placement
+        // last, so that is the surface a click lands on.
+        let st = state_with(vec![
+            frame(1, 1, 32, 32, vec![0xFF110000; 32 * 32]),
+            frame(1, 2, 32, 32, vec![0xFF001100; 32 * 32]),
+        ]);
+        assert_eq!(
+            surface_at(&st, 64, 64, Layout::Fullscreen, 10.0, 10.0),
+            Some(key(2)),
+            "the last-committed surface is on top"
+        );
+    }
+
+    #[test]
+    fn surface_at_does_not_claim_the_letterbox_around_a_surface() {
+        // A wide surface in a square output is centred: 64x32 painted at
+        // y=16..48. Above and below it is background.
+        let st = state_with(vec![frame(1, 5, 64, 32, vec![0xFF112233; 64 * 32])]);
+        assert_eq!(
+            surface_at(&st, 64, 64, Layout::Fullscreen, 32.0, 8.0),
+            None,
+            "the letterbox is not the surface"
+        );
+        assert_eq!(
+            surface_at(&st, 64, 64, Layout::Fullscreen, 32.0, 32.0),
+            Some(key(5))
+        );
+    }
+
+    #[test]
+    fn output_to_surface_is_identity_when_the_surface_fills_the_output() {
+        let st = state_with(vec![frame(1, 5, 64, 64, vec![0xFF112233; 64 * 64])]);
+        assert_eq!(
+            output_to_surface(&st, 64, 64, Layout::Fullscreen, key(5), 10.0, 20.0),
+            Some((10.0, 20.0))
+        );
+    }
+
+    #[test]
+    fn output_to_surface_maps_a_scaled_surface_back_to_local_pixels() {
+        // A 32x32 buffer upscaled to 64x64 is a 2x scale, so output (10, 20)
+        // is surface-local (5, 10).
+        let st = state_with(vec![frame(1, 5, 32, 32, vec![0xFF112233; 32 * 32])]);
+        assert_eq!(
+            output_to_surface(&st, 64, 64, Layout::Fullscreen, key(5), 10.0, 20.0),
+            Some((5.0, 10.0))
+        );
+        // A grabbed drag may leave the surface; the coordinate is still mapped,
+        // not clamped, because that is what a client expects mid-grab.
+        assert_eq!(
+            output_to_surface(&st, 64, 64, Layout::Fullscreen, key(5), 96.0, 96.0),
+            Some((48.0, 48.0))
+        );
     }
 }

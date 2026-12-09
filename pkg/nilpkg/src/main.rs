@@ -75,10 +75,15 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     let signing_key = if let Some(kp) = key_path {
         let text = std::fs::read_to_string(&kp)
             .map_err(|e| format!("Could not read key {}: {e}", kp.display()))?;
-        if text.starts_with("enc1$") || text.starts_with("enc2$") || text.starts_with("enc3$") {
+        if text.starts_with("enc1$")
+            || text.starts_with("enc2$")
+            || text.starts_with("enc3$")
+            || text.starts_with("enc4$")
+        {
             let pass = nilpkg::keymgmt::read_passphrase("Passphrase: ")?;
-            let raw = nilpkg::keymgmt::decrypt_private_key(&text, &pass)
-                .ok_or("Failed to decrypt private key (wrong passphrase or tampered file)")?;
+            let raw = nilpkg::keymgmt::decrypt_private_key(&text, &pass).map_err(|e| {
+                format!("Failed to decrypt private key (wrong passphrase or tampered file): {e}")
+            })?;
             let raw_arr: [u8; 32] = raw.try_into().map_err(|_| "Invalid key size")?;
             ed25519_dalek::SigningKey::from_bytes(&raw_arr)
         } else {
@@ -140,7 +145,7 @@ fn print_help() {
     println!("  nilpkg list                          — List installed manifests (not reverified)");
     println!("  nilpkg verify <pkg_id>               — Recheck installed files, signature and publisher trust");
     println!("  nilpkg keygen                        — Generate developer Ed25519 signing keypair");
-    println!("  nilpkg keys rotate                   — Re-encrypt private keys (enc1/enc2 -> enc3 Argon2id)");
+    println!("  nilpkg keys rotate                   — Re-encrypt private keys (enc1/enc2/enc3 -> enc4 ChaCha20-Poly1305)");
     println!("                                         [--dir <keystore>]");
     println!("  nilpkg trust <keyfile>               — Trust a publisher public key");
     println!("  nilpkg revoke <keyfile>              — Revoke a trusted publisher key");

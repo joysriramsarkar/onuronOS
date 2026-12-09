@@ -1,4 +1,7 @@
-"""Unit tests for cryptographic Verified Boot VBMeta tool (Ed25519)."""
+"""Unit tests for the custom integrity descriptor tool (Ed25519).
+
+These tests prove the descriptor is self-consistent. They do not prove Android
+Verified Boot, bootloader trust or a measured boot chain (ADR-0039)."""
 import importlib.util
 import os
 import sys

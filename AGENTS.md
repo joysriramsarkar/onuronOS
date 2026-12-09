@@ -500,8 +500,21 @@ core (`xdg_wm_base`/`xdg_surface`/`xdg_toplevel`, ADR-0026) and a minimal
 `xdg_popup` with `popup_done` (ADR-0030). `wayland/compose.rs` blends committed
 surfaces on the CPU into the existing DRM present path. `wayland/client.rs`
 exposes `SurfaceProducer`. Input enters through
-`WaylandServer::inject_pointer/inject_key`; nothing in the compositor reads
-`/dev/input` (that is `services/inputd`).
+`WaylandServer::inject_pointer/inject_key/inject_touch`; nothing in the
+compositor reads `/dev/input` (that is `services/inputd`).
+
+The real path is `wayland/inputd.rs` (ADR-0040): one `nilprotocol` input model
+(`InputEvent` lives in `protocol/`, not in the daemon), `InputGeometryRequest` /
+`InputGeometryResponse` (0x0204/0x0205) so coordinates are scaled from the
+tracker's geometry to the output instead of guessed, `surface_at()` for the
+hit test using the same `plan()` as compositing, and one `wl_touch.frame` per
+polled batch. Gesture variants (`Tap`, `Swipe`, `Drag`, `Pinch`,
+`DoubleTap`, `LongPress`) are shell policy and must **not** be injected as
+touch — inputd already emitted the raw contacts, so that would double-report a
+finger. `services/inputd` refuses its `InputInjectEvent` unless
+`NILOS_DEV_INPUT_INJECT=1`: synthetic input is a test/bring-up door, never a
+product feature, and a client must not be able to forge a touch the shell
+treats as real. A missing inputd is reported and retried, never faked.
 
 Not implemented, so do not claim it: `linux-dmabuf` (no GPU buffer import —
 every frame must be copied to `wl_shm`), subsurfaces, `xdg-decoration`, cursor
@@ -726,8 +739,15 @@ it and says so.
 
 PIN verification is Argon2id (`v2$argon2id$m=19456,t=2,p=1$<salt>$<hash>`);
 `nilkeyd` records name their KDF (`kdf`/`kdf_params`) so old PBKDF2-SHA256
-records still unwrap, and `nilpkg` writes `enc3$` while still decrypting
-`enc2$`. Three rules:
+records still unwrap, and `nilpkg` writes AEAD records
+(`enc4$chacha20poly1305$m=..,t=..,p=..$salt$nonce$ciphertext`, ADR-0036) while
+still decrypting `enc3$`/`enc2$`/`enc1$` without rewriting them. Rotate with
+`nilpkg keys rotate`. Three rules:
+
+- Never hand-roll a cipher construction for key material. The old `enc3$`
+  HMAC-SHA256 keystream + XOR is read-only legacy; new writes go through
+  ChaCha20-Poly1305 with the record header as AAD, so parameter/salt/nonce
+  tampering is an authentication failure, not a re-derivation.
 
 - Parameters live in the record and are bounds-checked before derivation
   (`m` 8192–262144 KiB, `t` 1–32, `p` 1–8, `m*t <= 1_000_000`); a hostile
@@ -778,6 +798,12 @@ SDM845 phone: the DTB, partition layout and bootloader policy are per-device.
 - No `vbmeta.img` is built, and disabling verity is not a verified-boot design.
   Partition sizes are not GPT reads — get them with
   `fastboot getvar partition-size:<name>`.
+- Do not call anything here "verified boot". Release artifact signing
+  (ADR-0035), boot-time image verification (absent), the custom
+  `ONURON_VBMETA_V1` descriptor (prototype, no bootloader parses it) and
+  TPM/TEE measured boot (absent) are four different claims; ADR-0039 owns the
+  separation. `mkvbmeta.py verify` without `--pubkey` proves only
+  self-consistency.
 - The upstream DTS uses **Synaptics RMI4** touch (`rmi4_f12`), not Goodix. The
   stale Goodix claim reappears in old docs; correct it, do not copy it.
 

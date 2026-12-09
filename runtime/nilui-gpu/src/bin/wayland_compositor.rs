@@ -5,15 +5,21 @@
 // display is reachable, exactly as `KmsPresenter` already does).
 //
 // Usage:
-//   wayland_compositor [--socket PATH] [--width N] [--height N] [--layout fullscreen|tiled] [--once]
+//   wayland_compositor [--socket PATH] [--width N] [--height N] [--layout fullscreen|tiled]
+//                      [--input-socket PATH] [--no-input] [--once]
 //
 // Environment:
 //   XDG_RUNTIME_DIR   where `wayland-0` is created when --socket is not given
 //
+// Input: the compositor connects to `services/inputd` on `--input-socket`
+// (default `/run/onuron/input.sock`), asks for its geometry, and forwards real
+// touch and hardware keys into the seat (ADR-0040). `--no-input` disables that.
+//
 // `--input-demo` injects one pointer and keyboard burst into the first surface
 // a client commits. It is a development/CI driver for the same
-// `WaylandServer::inject_*` functions `services/inputd` will call; it reads no
-// device.
+// `WaylandServer::inject_*` functions the real bridge calls; it reads no device
+// and, when set, the real bridge is not started (two independent contact streams
+// into one seat would be ambiguous).
 //
 // Exit codes:
 //   0  ran to completion
@@ -37,6 +43,10 @@ mod imp {
         width: u32,
         height: u32,
         layout: Layout,
+        /// Where `services/inputd` listens for the real input bridge.
+        input_socket: std::path::PathBuf,
+        /// Do not connect to inputd.
+        no_input: bool,
         /// Composite and present once, then exit. Useful for CI and smoke tests.
         once: bool,
         /// Inject one pointer/keyboard burst into the first committed surface.
@@ -49,6 +59,10 @@ mod imp {
             width: 1080,
             height: 2400,
             layout: Layout::Fullscreen,
+            input_socket: std::path::PathBuf::from(
+                nilui_gpu::wayland::inputd::DEFAULT_INPUT_SOCKET,
+            ),
+            no_input: false,
             once: false,
             input_demo: false,
         };
@@ -59,6 +73,11 @@ mod imp {
                     let v = it.next().ok_or("--socket needs a path")?;
                     args.socket = std::path::PathBuf::from(v);
                 }
+                "--input-socket" => {
+                    let v = it.next().ok_or("--input-socket needs a path")?;
+                    args.input_socket = std::path::PathBuf::from(v);
+                }
+                "--no-input" => args.no_input = true,
                 "--width" => {
                     args.width = it
                         .next()
@@ -86,7 +105,8 @@ mod imp {
                 "--help" | "-h" => {
                     println!(
                         "wayland_compositor [--socket PATH] [--width N] [--height N] \
-                         [--layout fullscreen|tiled] [--once] [--input-demo]"
+                         [--layout fullscreen|tiled] [--input-socket PATH] [--no-input] \
+                         [--once] [--input-demo]"
                     );
                     std::process::exit(0);
                 }
@@ -236,6 +256,35 @@ mod imp {
         // backgrounded process has stdin at EOF and would exit immediately.
         let stop = Arc::new(AtomicBool::new(false));
         install_signal_handler(Arc::clone(&stop));
+
+        // The real input source. It runs on its own thread, reconnects on its
+        // own, and reports exactly one status transition ("connected" or
+        // "unavailable") through its own log line. A missing inputd never takes
+        // the compositor down and never blocks the loop below.
+        let input_bridge = if args.no_input {
+            println!("[  INFO  ] input: disabled (--no-input)");
+            None
+        } else if args.input_demo {
+            // Two independent contact streams into one seat would be
+            // ambiguous, so the synthetic CI driver excludes the real bridge.
+            println!("[  INFO  ] input: disabled (--input-demo drives the synthetic path)");
+            None
+        } else {
+            match nilui_gpu::wayland::inputd::spawn(
+                Arc::clone(&server),
+                args.input_socket.clone(),
+                output,
+                args.layout,
+                Arc::clone(&stop),
+            ) {
+                Ok(handle) => Some(handle),
+                Err(e) => {
+                    eprintln!("[  WARN  ] input: bridge could not start: {e}");
+                    None
+                }
+            }
+        };
+
         // State this only once the loop is about to poll. A test that waits for
         // the socket file alone can race the presenter's device probing: a
         // short-lived client can commit and destroy its surface before the loop
@@ -379,6 +428,15 @@ mod imp {
             }
         }
 
+        // Stop the bridge before touching the server: it holds an `Arc` and
+        // must not address the seat after the stream is gone. Join it while the
+        // server is still alive, and only then shut the accept loop down.
+        stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = input_bridge {
+            if handle.join().is_err() {
+                eprintln!("[  WARN  ] input bridge thread panicked");
+            }
+        }
         server.shutdown();
         let _ = accept_thread.join();
         println!("[   OK   ] presented {presented} frame(s)");

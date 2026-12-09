@@ -209,10 +209,12 @@ Tasks:
 
 - [x] P0-5.1 Argon2id key derivation (ADR-0027): PIN records
       `v2$argon2id$m=19456,t=2,p=1$salt$hash`, versioned `nilkeyd` wrapped-key
-      KDF (`kdf`/`kdf_params`), `nilpkg` `enc3$`; v1/PBKDF2/plaintext records
-      verify once and migrate; parameters are bounds-checked before derivation;
-      the RFC 9106 vector is a test. Failed-attempt backoff is capped and wired
-      into the lockscreen.
+      KDF (`kdf`/`kdf_params`); `nilpkg` now writes
+      `enc4$chacha20poly1305$…` AEAD records (ADR-0036, header bound as AAD)
+      while still decrypting `enc3$`/`enc2$`/`enc1$` (rotation is explicit);
+      v1/PBKDF2/plaintext records verify once and migrate; parameters are
+      bounds-checked before derivation; the RFC 9106 and RFC 8439 vectors are
+      tests. Failed-attempt backoff is capped and wired into the lockscreen.
 - [x] P0-5.2 HAL provenance (ADR-0028): `HalValue`/`Provenance`, panel geometry
       from `/sys/class/drm`/`fb0` (no hardcoded 1080x2400), brightness
       `Unavailable` instead of a fabricated 80, a real evdev reader, and
@@ -226,15 +228,18 @@ Tasks:
 - [x] P0-5.4 Maturity dual axis: `integration` (`real`/`simulated`/`ui-only`/
       `none`) and `hardware` (`validated`/`not-validated`/`qemu-only`/`none`)
       fields with safe defaults, rendered in the README table.
-- [ ] P0-5.5 `mkinitramfs.py` still skips a missing `SHIPPED_BINS` entry
-      (except `nilinit`); the CI path calls it directly, so make every shipped
-      binary mandatory there too.
-- [ ] P0-5.6 `nilkeyd` record migration is a plain write; make it atomic
-      (temp file + rename + fsync) so a power cut cannot damage it.
-- [ ] P0-5.7 Failed-attempt backoff is process-local; persist the counter and
-      last-attempt time so a restart does not reset it.
-- [ ] P0-5.8 `nilpkg` `enc2$` keys decrypt but are never rotated; add an
-      explicit rotate command.
+- [x] P0-5.5 `mkinitramfs.py` refuses to write an image when a `SHIPPED_BINS`
+      entry is missing (`RequiredBinariesError`), and the packaging tests pin
+      both directions: every supervised service ships, and a removed binary does
+      not linger from an earlier build.
+- [x] P0-5.6 `nilkeyd` record writes go through `durable::write_file_atomic`
+      (same-directory temp file, fsync, rename, directory fsync), so a power cut
+      cannot leave a half-written key record.
+- [x] P0-5.7 The lockscreen failed-attempt counter and last-attempt time persist
+      through `shell/src/pin.rs` (`BackoffState`, `save_backoff`) and survive a
+      process restart; a corrupt file fails safe instead of resetting to zero.
+- [x] P0-5.8 `nilpkg keys rotate` re-encrypts every private key and rotates
+      nothing when any key fails to decrypt or re-verify.
 - [ ] P0-5.9 Run `build/fscrypt-probe.py` against the Argon2id KEK path on a
       kernel with `CONFIG_FS_ENCRYPTION`; the in-crate tests do not replace it.
 
@@ -346,7 +351,10 @@ Tasks:
       `--slot`, a matching sha256 and `flashing_allowed=true`.
 - [ ] P1-4.2b `vbmeta`/AVB decision and a real slot flash. No `vbmeta.img` is
       produced; disabling verity needs a vbmeta the user supplies, and no
-      verified-boot design exists yet.
+      verified-boot design exists yet. ADR-0039 separates release signing from
+      boot verification and lists the prerequisites (a bootloader that trusts
+      our key, standard AVB descriptors, dm-verity enforcement, rollback
+      protection, a recovery path); none has run on a device.
 - [ ] P1-4.3 Bring-up ladder, each with a recorded log: serial/earlycon →
       `nilinit` → display → touch → storage → battery → Wi-Fi → suspend.
       (The ladder and its evidence table exist in `docs/reference-board.md`;
@@ -411,9 +419,17 @@ Effort: M (run time dominates).
       title/app_id, ping/pong, validated role lifetime (ADR-0026).
 - [x] Seat input: `wl_pointer` (enter/leave/motion/button/axis/frame),
       `wl_keyboard` (XKB v1 keymap fd, key/modifiers, monotonic serials), seat
-      capabilities, and a minimal `xdg_popup` (ADR-0030). Still open: wl_region
-      clipping, damage-limited redraw, subsurfaces, xdg-decoration, cursor
-      rendering, grabs and key repeat.
+      capabilities, and a minimal `xdg_popup` (ADR-0030). Still open: cursor
+      rendering, pointer/keyboard grabs, key repeat.
+- [x] `wl_touch` delivery with an implicit grab (ADR-0038): per-id grab, one
+      frame per sample, cancel on object/surface/device teardown, no event to a
+      second client.
+- [x] Real input source instead of a synthetic demo (ADR-0040): `InputEvent`
+      moved into `nilprotocol`, `inputd` answers a geometry contract
+      (0x0204/0x0205), the compositor scales and hit-tests (`surface_at`
+      shares `plan()`), and gestures are not injected as touch. Proven with a
+      fake inputd over a real socket and a real Wayland client; no physical
+      touchscreen has run it.
 - [x] `wl_region`, surface damage (`damage`/`damage_buffer`) and damage-limited
       redraw (ADR-0034): coalesced rectangles, full-redraw fallbacks, byte-equal
       output, `CompositorStats`. Still open: enforced opaque/input regions and

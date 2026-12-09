@@ -3,6 +3,11 @@
 // recognizes touch gestures (Tap, DoubleTap, LongPress, Swipe, Drag, Pinch), and broadcasts over IPC.
 
 use nilprotocol::{Frame, MessageType};
+
+// One canonical event model, owned by the shared contract crate. Re-exported
+// here so every consumer of this daemon (and its tests) names the same types
+// the wire actually carries (ADR-0040).
+pub use nilprotocol::{InputEvent, SwipeDirection};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -37,73 +42,6 @@ pub const ABS_MT_TOUCH_MAJOR: u16 = 0x30;
 pub const ABS_MT_POSITION_X: u16 = 0x35;
 pub const ABS_MT_POSITION_Y: u16 = 0x36;
 pub const ABS_MT_TRACKING_ID: u16 = 0x39;
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub enum SwipeDirection {
-    Left,
-    Right,
-    Up,
-    Down,
-}
-
-/// High-level Unified Input Event for Onuron OS
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(tag = "type")]
-pub enum InputEvent {
-    // Raw Touch
-    TouchDown {
-        id: u32,
-        x: f32,
-        y: f32,
-    },
-    TouchMove {
-        id: u32,
-        x: f32,
-        y: f32,
-    },
-    TouchUp {
-        id: u32,
-    },
-
-    // High-Level Gestures
-    Tap {
-        x: f32,
-        y: f32,
-    },
-    DoubleTap {
-        x: f32,
-        y: f32,
-    },
-    LongPress {
-        x: f32,
-        y: f32,
-    },
-    Swipe {
-        direction: SwipeDirection,
-        velocity: f32,
-    },
-    Drag {
-        x: f32,
-        y: f32,
-        dx: f32,
-        dy: f32,
-    },
-    MultiTouchPinch {
-        center_x: f32,
-        center_y: f32,
-        scale: f32,
-    },
-
-    // Hardware Keys
-    KeyDown {
-        code: u32,
-        name: String,
-    },
-    KeyUp {
-        code: u32,
-        name: String,
-    },
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScreenRotation {
@@ -456,12 +394,35 @@ pub fn key_name(code: u16) -> &'static str {
 
 pub fn handle_ipc_request(
     frame: &Frame,
-    _tracker: &Arc<Mutex<MultiTouchTracker>>,
+    tracker: &Arc<Mutex<MultiTouchTracker>>,
     event_queue: &Arc<Mutex<VecDeque<InputEvent>>>,
+    allow_injection: bool,
 ) -> Frame {
     let msg_type = MessageType::from(frame.message_type);
     match msg_type {
         MessageType::Ping => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
+        MessageType::InputGeometryRequest => {
+            // The tracker owns the display size every emitted coordinate is
+            // already expressed in. Answering from it (rather than a constant)
+            // is the geometry contract a consumer needs to scale correctly.
+            let (width, height) = {
+                let tracker = tracker.lock().unwrap_or_else(|e| e.into_inner());
+                tracker.dimensions()
+            };
+            let payload = nilprotocol::InputGeometryPayload { width, height };
+            Frame::with_json(
+                MessageType::InputGeometryResponse,
+                frame.request_id,
+                &payload,
+            )
+            .unwrap_or_else(|_| {
+                Frame::new(
+                    MessageType::ErrorResponse,
+                    frame.request_id,
+                    b"encode error".to_vec(),
+                )
+            })
+        }
         MessageType::ServiceStatusRequest => {
             let payload = nilprotocol::ServiceStatusPayload {
                 service_name: "inputd".to_string(),
@@ -492,6 +453,17 @@ pub fn handle_ipc_request(
             Frame::new(MessageType::InputEventsBatch, frame.request_id, json)
         }
         MessageType::InputInjectEvent => {
+            // Any client that can reach this socket must not be able to forge a
+            // tap/swipe that the shell treats as a real touch. The door exists
+            // only for tests and bring-up, behind an explicit environment flag.
+            if !allow_injection {
+                return Frame::new(
+                    MessageType::ErrorResponse,
+                    frame.request_id,
+                    b"synthetic input injection is disabled; set NILOS_DEV_INPUT_INJECT=1 for tests only"
+                        .to_vec(),
+                );
+            }
             match serde_json::from_slice::<InputEvent>(&frame.payload) {
                 Ok(ev) => {
                     let mut q = event_queue.lock().unwrap();
@@ -567,6 +539,17 @@ fn main() {
 
     #[cfg(unix)]
     {
+        // Synthetic injection is a test/bring-up door, never a product feature:
+        // without this flag a forged InputInjectEvent is refused.
+        let allow_injection = std::env::var("NILOS_DEV_INPUT_INJECT")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        if allow_injection {
+            eprintln!(
+                "[inputd] WARNING: synthetic input injection is ENABLED \
+                 (NILOS_DEV_INPUT_INJECT=1); this is a development door, not a product mode"
+            );
+        }
         let tracker_ipc = Arc::clone(&tracker);
         let queue_ipc = Arc::clone(&event_queue);
         thread::spawn(move || {
@@ -594,7 +577,8 @@ fn main() {
                     let queue = Arc::clone(&queue_ipc);
                     thread::spawn(move || {
                         while let Ok(frame) = Frame::read_from(&mut sock) {
-                            let resp = handle_ipc_request(&frame, &tracker, &queue);
+                            let resp =
+                                handle_ipc_request(&frame, &tracker, &queue, allow_injection);
                             if let Err(e) = resp.write_to(&mut sock) {
                                 eprintln!("[inputd] IPC send error: {}", e);
                                 break;
@@ -704,13 +688,13 @@ mod tests {
 
         // 1. Ping
         let ping_frame = Frame::new(MessageType::Ping, 1, vec![]);
-        let pong_frame = handle_ipc_request(&ping_frame, &tracker, &queue);
+        let pong_frame = handle_ipc_request(&ping_frame, &tracker, &queue, true);
         assert_eq!(pong_frame.message_type, u16::from(MessageType::Pong));
         assert_eq!(pong_frame.payload, b"pong");
 
         // 2. Poll empty
         let poll_frame = Frame::new(MessageType::InputPollEvents, 2, vec![]);
-        let batch_frame = handle_ipc_request(&poll_frame, &tracker, &queue);
+        let batch_frame = handle_ipc_request(&poll_frame, &tracker, &queue, true);
         assert_eq!(
             batch_frame.message_type,
             u16::from(MessageType::InputEventsBatch)
@@ -722,19 +706,19 @@ mod tests {
         let inject_ev = InputEvent::Tap { x: 100.0, y: 200.0 };
         let inject_payload = serde_json::to_vec(&inject_ev).unwrap();
         let inject_frame = Frame::new(MessageType::InputInjectEvent, 3, inject_payload);
-        let resp = handle_ipc_request(&inject_frame, &tracker, &queue);
+        let resp = handle_ipc_request(&inject_frame, &tracker, &queue, true);
         assert_eq!(resp.message_type, u16::from(MessageType::Pong));
         assert_eq!(resp.payload, b"injected");
 
         // 4. Poll again
-        let batch_frame2 = handle_ipc_request(&poll_frame, &tracker, &queue);
+        let batch_frame2 = handle_ipc_request(&poll_frame, &tracker, &queue, true);
         let events2: Vec<InputEvent> = serde_json::from_slice(&batch_frame2.payload).unwrap();
         assert_eq!(events2.len(), 1);
         assert_eq!(events2[0], inject_ev);
 
         // 5. ServiceStatusRequest
         let status_frame = Frame::new(MessageType::ServiceStatusRequest, 5, vec![]);
-        let resp = handle_ipc_request(&status_frame, &tracker, &queue);
+        let resp = handle_ipc_request(&status_frame, &tracker, &queue, true);
         assert_eq!(
             resp.message_type,
             u16::from(MessageType::ServiceStatusResponse)
@@ -742,6 +726,35 @@ mod tests {
         let status: nilprotocol::ServiceStatusPayload = resp.parse_json().unwrap();
         assert_eq!(status.service_name, "inputd");
         assert!(status.is_ready);
+    }
+
+    #[test]
+    fn injection_is_refused_unless_the_development_flag_is_set() {
+        let tracker = Arc::new(Mutex::new(new_tracker(720.0, 1280.0)));
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let inject_ev = InputEvent::Tap { x: 1.0, y: 2.0 };
+        let inject_frame = Frame::new(
+            MessageType::InputInjectEvent,
+            7,
+            serde_json::to_vec(&inject_ev).unwrap(),
+        );
+
+        let resp = handle_ipc_request(&inject_frame, &tracker, &queue, false);
+        assert_eq!(resp.message_type, u16::from(MessageType::ErrorResponse));
+        let text = String::from_utf8_lossy(&resp.payload);
+        assert!(
+            text.contains("NILOS_DEV_INPUT_INJECT"),
+            "the refusal must name the development door: {text}"
+        );
+        assert!(
+            queue.lock().unwrap().is_empty(),
+            "a refused injection must not queue an event"
+        );
+
+        // Positive control: the same frame is accepted when the door is open.
+        let resp = handle_ipc_request(&inject_frame, &tracker, &queue, true);
+        assert_eq!(resp.message_type, u16::from(MessageType::Pong));
+        assert_eq!(queue.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -799,5 +812,23 @@ mod tests {
             }
             other => panic!("Expected TouchDown, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_geometry_request_returns_tracker_dimensions() {
+        // A consumer scales inputd coordinates by asking for this instead of
+        // assuming the daemon's display size (ADR-0040).
+        let tracker = Arc::new(Mutex::new(new_tracker(720.0, 1280.0)));
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+
+        let req = Frame::new(MessageType::InputGeometryRequest, 11, vec![]);
+        let resp = handle_ipc_request(&req, &tracker, &queue, false);
+        assert_eq!(
+            resp.message_type,
+            u16::from(MessageType::InputGeometryResponse)
+        );
+        let geometry: nilprotocol::InputGeometryPayload = resp.parse_json().unwrap();
+        assert_eq!(geometry.width, 720.0);
+        assert_eq!(geometry.height, 1280.0);
     }
 }

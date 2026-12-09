@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::input::{Device, InputState, KeyInput, PointerInput};
+use super::input::{Device, InputState, KeyInput, PointerInput, TouchInput};
 use super::protocol::*;
 use super::region::{Rect, Region};
 use super::shm::{BufferLayout, ShmPool};
@@ -981,6 +981,103 @@ impl WaylandServer {
         self.deliver(pending)
     }
 
+    /// Feed one touch event into the seat.
+    ///
+    /// Touch is the primary input path on a phone, so it goes through the same
+    /// injection contract as the pointer and keyboard: `services/inputd` calls
+    /// this, and no code in this crate opens `/dev/input`.
+    ///
+    /// Semantics:
+    ///
+    /// - `Down` names a mapped surface and starts an **implicit grab** for its
+    ///   touch id. `Motion`/`Up` for that id go to the same surface even when
+    ///   the coordinate leaves it, which is the `wl_touch` contract.
+    /// - `Motion`/`Up` for an id that is not down, and a duplicate `Down`, are
+    ///   no-ops. An unknown id is never delivered to another client's surface.
+    /// - `down`/`up` carry a fresh seat serial; `motion` carries none, as the
+    ///   protocol defines. All carry the same monotonic millisecond clock the
+    ///   pointer path uses.
+    /// - Events are addressed only to a live `wl_touch` (`ObjectKind::Touch`).
+    ///   A client that destroys its object, its surface or its seat mid-grab
+    ///   has the grab dropped, so nothing is written to a dead id.
+    /// - `Frame` closes the sample: one `wl_touch.frame` per client that
+    ///   received a touch event since the previous frame. `Cancel` sends one
+    ///   `wl_touch.cancel` per client with an active grab and releases them all
+    ///   without a frame.
+    pub fn inject_touch(&self, event: TouchInput) -> io::Result<()> {
+        let _inject = self.inject.lock().unwrap_or_else(|e| e.into_inner());
+        // Same lock order as pointer `Enter`: compositor state first, then the
+        // seat, never nested. An unmapped surface is not under the finger.
+        if let TouchInput::Down { target, .. } = event {
+            let mapped = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .frame(target)
+                .is_some();
+            if !mapped {
+                return Ok(());
+            }
+        }
+
+        let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+        if !input.has_device(Device::Touch) {
+            return Ok(());
+        }
+        let mut pending: Vec<(u64, wire::Encoder)> = Vec::new();
+        match event {
+            TouchInput::Down { target, id, x, y } => {
+                // `begin_touch` also refuses an id that is down or a client
+                // with no live wl_touch; either way there is nothing to send.
+                if input.begin_touch(id, target) {
+                    if let Some(touch) = input.client(target.client).touch {
+                        let serial = input.next_serial();
+                        pending.push((
+                            target.client,
+                            touch_down_event(touch, serial, now_ms(), target.object, id, x, y),
+                        ));
+                        input.mark_touch_frame(target.client);
+                    }
+                }
+            }
+            TouchInput::Motion { id, x, y } => {
+                if let Some(target) = input.touch_target(id) {
+                    if let Some(touch) = input.client(target.client).touch {
+                        pending
+                            .push((target.client, touch_motion_event(touch, now_ms(), id, x, y)));
+                        input.mark_touch_frame(target.client);
+                    }
+                }
+            }
+            TouchInput::Up { id } => {
+                if let Some(target) = input.end_touch(id) {
+                    if let Some(touch) = input.client(target.client).touch {
+                        let serial = input.next_serial();
+                        pending.push((target.client, touch_up_event(touch, serial, now_ms(), id)));
+                        input.mark_touch_frame(target.client);
+                    }
+                }
+            }
+            TouchInput::Frame => {
+                for client in input.take_touch_frame_clients() {
+                    if let Some(touch) = input.client(client).touch {
+                        pending.push((client, touch_frame_event(touch)));
+                    }
+                }
+            }
+            TouchInput::Cancel => {
+                let clients = input.cancel_touches();
+                for client in clients {
+                    if let Some(touch) = input.client(client).touch {
+                        pending.push((client, touch_cancel_event(touch)));
+                    }
+                }
+            }
+        }
+        drop(input);
+        self.deliver(pending)
+    }
+
     /// Add or remove a seat device and re-broadcast `wl_seat.capabilities`.
     ///
     /// Removing a device sends `leave` to the focused surface *before* the
@@ -1014,6 +1111,15 @@ impl WaylandServer {
                             old.client,
                             keyboard_leave_event(keyboard, serial, old.object),
                         ));
+                    }
+                }
+            }
+            if device == Device::Touch {
+                // Active contacts cannot continue on a device that is gone.
+                // Cancel them before `retire` forgets the touch objects.
+                for client in input.cancel_touches() {
+                    if let Some(touch) = input.client(client).touch {
+                        pending.push((client, touch_cancel_event(touch)));
                     }
                 }
             }
@@ -1915,6 +2021,8 @@ impl Client {
             (ObjectKind::Touch, touch_req::RELEASE) => {
                 self.objects.remove(&req.object);
                 let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+                // A grab must not outlive the object that receives its events.
+                input.drop_touches_for_client(self.id);
                 let c = input.client_mut(self.id);
                 if c.touch == Some(req.object) {
                     c.touch = None;
@@ -2400,7 +2508,11 @@ impl Client {
             if c.seat == Some(seat) {
                 c.seat = None;
             }
-            (c.pointer.take(), c.keyboard.take(), c.touch.take())
+            let objects = (c.pointer.take(), c.keyboard.take(), c.touch.take());
+            // The child objects are about to disappear; their grabs go with
+            // them so a later motion cannot address a dead id.
+            input.drop_touches_for_client(self.id);
+            objects
         };
         for (id, kind) in [
             (pointer, ObjectKind::Pointer),
@@ -2432,6 +2544,8 @@ impl Client {
         if input.keyboard_focus == Some(key) {
             input.keyboard_focus = None;
         }
+        // A touch that started on this surface cannot continue once it is gone.
+        input.drop_touches_for_surface(key);
     }
 
     fn bind_global(
@@ -3415,6 +3529,22 @@ mod tests {
         }
     }
 
+    /// Read one touch sample from `c`, ending at `end` (a frame or a cancel),
+    /// and return the opcodes and bodies in wire order.
+    fn recv_touch_sample(c: &mut TestClient, touch: u32, end: u16) -> Vec<(u16, Vec<u8>)> {
+        let mut batch = Vec::new();
+        loop {
+            let (obj, op, body) = c.recv_raw();
+            if obj != touch {
+                continue;
+            }
+            batch.push((op, body));
+            if op == end {
+                return batch;
+            }
+        }
+    }
+
     /// Bind `wl_compositor` (id 3) and `xdg_wm_base` (id 4).
     fn bind_compositor_and_xdg(c: &mut TestClient) -> (u32, u32) {
         let globals = drain_globals(c, 2);
@@ -4298,6 +4428,7 @@ mod tests {
     const SEAT_ID: u32 = 8;
     const POINTER_ID: u32 = 9;
     const KEYBOARD_ID: u32 = 10;
+    const TOUCH_ID: u32 = 11;
     const SURFACE_ID: u32 = 5;
 
     /// Bind `wl_compositor`, `wl_shm` and `wl_seat` in one go.
@@ -4354,6 +4485,12 @@ mod tests {
 
     fn get_keyboard(c: &mut TestClient, seat: u32, id: u32) {
         let mut e = wire::Encoder::begin(seat, seat_req::GET_KEYBOARD);
+        e.put_new_id(id);
+        c.send(e);
+    }
+
+    fn get_touch(c: &mut TestClient, seat: u32, id: u32) {
+        let mut e = wire::Encoder::begin(seat, seat_req::GET_TOUCH);
         e.put_new_id(id);
         c.send(e);
     }
@@ -5165,6 +5302,627 @@ mod tests {
         let (_, _, body) = recv_until(&mut client, |o, op, _| o == 1 && op == display_ev::ERROR);
         let args = wire::decode_body("ous", &body, &[]).unwrap();
         assert_eq!(args[1].as_u32(), Some(seat_error::MISSING_CAPABILITY));
+
+        server.shutdown();
+    }
+
+    // ── wl_touch ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn touch_down_motion_up_are_one_framed_batch() {
+        let path = temp_socket("touch-framed");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let state = server.state();
+        let mut client = TestClient::connect(&path);
+        let (compositor, shm, seat, _) = bind_core(&mut client);
+        get_touch(&mut client, seat, TOUCH_ID);
+        create_surface(&mut client, compositor, SURFACE_ID);
+        let target = SurfaceKey {
+            client: 1,
+            object: SURFACE_ID,
+        };
+        commit_surface_and_wait(&mut client, &state, SURFACE_ID, shm, target);
+
+        server
+            .inject_touch(TouchInput::Down {
+                target,
+                id: 0,
+                x: 3.5,
+                y: 4.25,
+            })
+            .unwrap();
+        server
+            .inject_touch(TouchInput::Motion {
+                id: 0,
+                x: 6.0,
+                y: 7.0,
+            })
+            .unwrap();
+        server.inject_touch(TouchInput::Up { id: 0 }).unwrap();
+        // A motion after `up` in the same batch must not resurrect the contact.
+        server
+            .inject_touch(TouchInput::Motion {
+                id: 0,
+                x: 9.0,
+                y: 9.0,
+            })
+            .unwrap();
+        server.inject_touch(TouchInput::Frame).unwrap();
+
+        let batch = recv_touch_sample(&mut client, TOUCH_ID, touch_ev::FRAME);
+        assert_eq!(
+            batch.iter().map(|(op, _)| *op).collect::<Vec<_>>(),
+            vec![
+                touch_ev::DOWN,
+                touch_ev::MOTION,
+                touch_ev::UP,
+                touch_ev::FRAME
+            ],
+            "exactly the events before the frame, in order"
+        );
+
+        // down: serial, time, surface, id, x, y.
+        let down = wire::decode_body("uuoiff", &batch[0].1, &[]).unwrap();
+        assert_eq!(down[2].as_u32(), Some(SURFACE_ID), "down names the surface");
+        assert_eq!(down[3].as_i32(), Some(0));
+        assert_eq!(down[4].as_f64(), Some(3.5));
+        assert_eq!(down[5].as_f64(), Some(4.25));
+        let down_serial = down[0].as_u32().unwrap();
+
+        // motion carries no serial: time, id, x, y.
+        let motion = wire::decode_body("uiff", &batch[1].1, &[]).unwrap();
+        assert_eq!(motion[1].as_i32(), Some(0));
+        assert_eq!(motion[2].as_f64(), Some(6.0));
+        assert_eq!(motion[3].as_f64(), Some(7.0));
+
+        // up: serial, time, id.
+        let up = wire::decode_body("uui", &batch[2].1, &[]).unwrap();
+        assert_eq!(up[2].as_i32(), Some(0));
+        assert!(
+            up[0].as_u32().unwrap() > down_serial,
+            "up must carry a later seat serial than down"
+        );
+        assert_eq!(batch[3].1.len(), 0, "frame has no arguments");
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn two_contacts_share_one_frame() {
+        let path = temp_socket("touch-multi");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let state = server.state();
+        let mut client = TestClient::connect(&path);
+        let (compositor, shm, seat, _) = bind_core(&mut client);
+        get_touch(&mut client, seat, TOUCH_ID);
+        create_surface(&mut client, compositor, SURFACE_ID);
+        let target = SurfaceKey {
+            client: 1,
+            object: SURFACE_ID,
+        };
+        commit_surface_and_wait(&mut client, &state, SURFACE_ID, shm, target);
+
+        server
+            .inject_touch(TouchInput::Down {
+                target,
+                id: 0,
+                x: 1.0,
+                y: 2.0,
+            })
+            .unwrap();
+        server
+            .inject_touch(TouchInput::Down {
+                target,
+                id: 1,
+                x: 3.0,
+                y: 4.0,
+            })
+            .unwrap();
+        server.inject_touch(TouchInput::Frame).unwrap();
+
+        let batch = recv_touch_sample(&mut client, TOUCH_ID, touch_ev::FRAME);
+        assert_eq!(
+            batch.iter().map(|(op, _)| *op).collect::<Vec<_>>(),
+            vec![touch_ev::DOWN, touch_ev::DOWN, touch_ev::FRAME],
+            "two contacts are grouped by a single frame"
+        );
+        let second = wire::decode_body("uuoiff", &batch[1].1, &[]).unwrap();
+        assert_eq!(second[3].as_i32(), Some(1));
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn a_touch_drag_outside_the_surface_stays_with_the_grabbed_client() {
+        let path = temp_socket("touch-drag");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let state = server.state();
+        let mut client = TestClient::connect(&path);
+        let (compositor, shm, seat, _) = bind_core(&mut client);
+        get_touch(&mut client, seat, TOUCH_ID);
+        create_surface(&mut client, compositor, SURFACE_ID);
+        let target = SurfaceKey {
+            client: 1,
+            object: SURFACE_ID,
+        };
+        commit_surface_and_wait(&mut client, &state, SURFACE_ID, shm, target);
+        // The committed surface is 1x1, so the motion below is genuinely off
+        // it. The implicit grab is what keeps the contact on this surface.
+        let (width, height) = {
+            let st = state.lock().unwrap();
+            let f = st.frame(target).expect("committed frame");
+            (f.width, f.height)
+        };
+        assert_eq!((width, height), (1, 1));
+
+        server
+            .inject_touch(TouchInput::Down {
+                target,
+                id: 4,
+                x: 0.5,
+                y: 0.5,
+            })
+            .unwrap();
+        server.inject_touch(TouchInput::Frame).unwrap();
+        recv_touch_sample(&mut client, TOUCH_ID, touch_ev::FRAME);
+
+        server
+            .inject_touch(TouchInput::Motion {
+                id: 4,
+                x: 500.0,
+                y: 800.0,
+            })
+            .unwrap();
+        server.inject_touch(TouchInput::Frame).unwrap();
+
+        let batch = recv_touch_sample(&mut client, TOUCH_ID, touch_ev::FRAME);
+        assert_eq!(
+            batch.iter().map(|(op, _)| *op).collect::<Vec<_>>(),
+            vec![touch_ev::MOTION, touch_ev::FRAME],
+            "the off-surface motion must still reach the grabbing client"
+        );
+        let motion = wire::decode_body("uiff", &batch[0].1, &[]).unwrap();
+        assert_eq!(motion[1].as_i32(), Some(4));
+        assert_eq!(motion[2].as_f64(), Some(500.0));
+        assert_eq!(motion[3].as_f64(), Some(800.0));
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn a_second_client_never_receives_another_clients_touch() {
+        let path = temp_socket("touch-isolation");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let state = server.state();
+
+        let mut a = TestClient::connect(&path);
+        let (comp_a, shm_a, seat_a, _) = bind_core(&mut a);
+        get_touch(&mut a, seat_a, TOUCH_ID);
+        create_surface(&mut a, comp_a, SURFACE_ID);
+        let key_a = SurfaceKey {
+            client: 1,
+            object: SURFACE_ID,
+        };
+        commit_surface_and_wait(&mut a, &state, SURFACE_ID, shm_a, key_a);
+
+        let mut b = TestClient::connect(&path);
+        let (comp_b, shm_b, seat_b, _) = bind_core(&mut b);
+        get_touch(&mut b, seat_b, TOUCH_ID);
+        create_surface(&mut b, comp_b, SURFACE_ID);
+        let key_b = SurfaceKey {
+            client: 2,
+            object: SURFACE_ID,
+        };
+        commit_surface_and_wait(&mut b, &state, SURFACE_ID, shm_b, key_b);
+
+        server
+            .inject_touch(TouchInput::Down {
+                target: key_a,
+                id: 0,
+                x: 2.0,
+                y: 3.0,
+            })
+            .unwrap();
+        server.inject_touch(TouchInput::Frame).unwrap();
+        let batch = recv_touch_sample(&mut a, TOUCH_ID, touch_ev::FRAME);
+        assert_eq!(batch[0].0, touch_ev::DOWN);
+
+        // B's socket must be silent: a touch only ever targets the client whose
+        // surface the contact started on.
+        let seen_b = collect_until_sync(&mut b);
+        assert!(
+            !seen_b.iter().any(|(o, _)| *o == TOUCH_ID),
+            "client B received another client's touch: {seen_b:?}"
+        );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn touch_up_routes_by_grab_and_unknown_ids_are_no_ops() {
+        let path = temp_socket("touch-up-routing");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let state = server.state();
+
+        let mut a = TestClient::connect(&path);
+        let (comp_a, shm_a, seat_a, _) = bind_core(&mut a);
+        get_touch(&mut a, seat_a, TOUCH_ID);
+        create_surface(&mut a, comp_a, SURFACE_ID);
+        let key_a = SurfaceKey {
+            client: 1,
+            object: SURFACE_ID,
+        };
+        commit_surface_and_wait(&mut a, &state, SURFACE_ID, shm_a, key_a);
+
+        let mut b = TestClient::connect(&path);
+        let (comp_b, shm_b, seat_b, _) = bind_core(&mut b);
+        get_touch(&mut b, seat_b, TOUCH_ID);
+        create_surface(&mut b, comp_b, SURFACE_ID);
+        let key_b = SurfaceKey {
+            client: 2,
+            object: SURFACE_ID,
+        };
+        commit_surface_and_wait(&mut b, &state, SURFACE_ID, shm_b, key_b);
+
+        server
+            .inject_touch(TouchInput::Down {
+                target: key_a,
+                id: 7,
+                x: 1.0,
+                y: 1.0,
+            })
+            .unwrap();
+        server
+            .inject_touch(TouchInput::Down {
+                target: key_b,
+                id: 8,
+                x: 1.0,
+                y: 1.0,
+            })
+            .unwrap();
+        server.inject_touch(TouchInput::Frame).unwrap();
+        assert_eq!(
+            recv_touch_sample(&mut a, TOUCH_ID, touch_ev::FRAME)
+                .iter()
+                .map(|(op, _)| *op)
+                .collect::<Vec<_>>(),
+            vec![touch_ev::DOWN, touch_ev::FRAME]
+        );
+        assert_eq!(
+            recv_touch_sample(&mut b, TOUCH_ID, touch_ev::FRAME)
+                .iter()
+                .map(|(op, _)| *op)
+                .collect::<Vec<_>>(),
+            vec![touch_ev::DOWN, touch_ev::FRAME]
+        );
+
+        // Each id is released on the surface it grabbed, not on whichever
+        // surface happened to be touched last.
+        server.inject_touch(TouchInput::Up { id: 7 }).unwrap();
+        server.inject_touch(TouchInput::Up { id: 8 }).unwrap();
+        // An id that is not down anywhere is simply nothing to send.
+        server.inject_touch(TouchInput::Up { id: 99 }).unwrap();
+        server.inject_touch(TouchInput::Frame).unwrap();
+
+        let up_a = recv_touch_sample(&mut a, TOUCH_ID, touch_ev::FRAME);
+        assert_eq!(
+            up_a.iter().map(|(op, _)| *op).collect::<Vec<_>>(),
+            vec![touch_ev::UP, touch_ev::FRAME]
+        );
+        assert_eq!(
+            wire::decode_body("uui", &up_a[0].1, &[]).unwrap()[2].as_i32(),
+            Some(7)
+        );
+        let up_b = recv_touch_sample(&mut b, TOUCH_ID, touch_ev::FRAME);
+        assert_eq!(
+            up_b.iter().map(|(op, _)| *op).collect::<Vec<_>>(),
+            vec![touch_ev::UP, touch_ev::FRAME]
+        );
+        assert_eq!(
+            wire::decode_body("uui", &up_b[0].1, &[]).unwrap()[2].as_i32(),
+            Some(8)
+        );
+
+        // The unknown `up` and the final frame produced nothing on either
+        // socket.
+        for c in [&mut a, &mut b] {
+            let seen = collect_until_sync(c);
+            assert!(
+                !seen.iter().any(|(o, _)| *o == TOUCH_ID),
+                "an unknown touch id produced an event: {seen:?}"
+            );
+        }
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn cancelling_a_touch_releases_the_grab() {
+        let path = temp_socket("touch-cancel");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let state = server.state();
+        let mut client = TestClient::connect(&path);
+        let (compositor, shm, seat, _) = bind_core(&mut client);
+        get_touch(&mut client, seat, TOUCH_ID);
+        create_surface(&mut client, compositor, SURFACE_ID);
+        let target = SurfaceKey {
+            client: 1,
+            object: SURFACE_ID,
+        };
+        commit_surface_and_wait(&mut client, &state, SURFACE_ID, shm, target);
+
+        server
+            .inject_touch(TouchInput::Down {
+                target,
+                id: 0,
+                x: 1.0,
+                y: 1.0,
+            })
+            .unwrap();
+        server.inject_touch(TouchInput::Frame).unwrap();
+        recv_touch_sample(&mut client, TOUCH_ID, touch_ev::FRAME);
+
+        server.inject_touch(TouchInput::Cancel).unwrap();
+        // Cancel is not framed; it is its own terminal event.
+        let (obj, op, body) = recv_until(&mut client, |o, op, _| {
+            o == TOUCH_ID && op == touch_ev::CANCEL
+        });
+        assert_eq!((obj, op), (TOUCH_ID, touch_ev::CANCEL));
+        assert!(body.is_empty());
+
+        // The id is no longer grabbed, so a later motion is dropped...
+        server
+            .inject_touch(TouchInput::Motion {
+                id: 0,
+                x: 9.0,
+                y: 9.0,
+            })
+            .unwrap();
+        server.inject_touch(TouchInput::Frame).unwrap();
+        let seen = collect_until_sync(&mut client);
+        assert!(
+            !seen.iter().any(|(o, _)| *o == TOUCH_ID),
+            "a cancelled contact still produced an event: {seen:?}"
+        );
+
+        // ...and the id can start a fresh contact.
+        server
+            .inject_touch(TouchInput::Down {
+                target,
+                id: 0,
+                x: 2.0,
+                y: 2.0,
+            })
+            .unwrap();
+        server.inject_touch(TouchInput::Frame).unwrap();
+        let batch = recv_touch_sample(&mut client, TOUCH_ID, touch_ev::FRAME);
+        assert_eq!(batch[0].0, touch_ev::DOWN);
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn releasing_the_touch_object_mid_grab_stops_events() {
+        let path = temp_socket("touch-release");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let state = server.state();
+        let mut client = TestClient::connect(&path);
+        let (compositor, shm, seat, _) = bind_core(&mut client);
+        get_touch(&mut client, seat, TOUCH_ID);
+        create_surface(&mut client, compositor, SURFACE_ID);
+        let target = SurfaceKey {
+            client: 1,
+            object: SURFACE_ID,
+        };
+        commit_surface_and_wait(&mut client, &state, SURFACE_ID, shm, target);
+
+        server
+            .inject_touch(TouchInput::Down {
+                target,
+                id: 0,
+                x: 1.0,
+                y: 1.0,
+            })
+            .unwrap();
+        server.inject_touch(TouchInput::Frame).unwrap();
+        recv_touch_sample(&mut client, TOUCH_ID, touch_ev::FRAME);
+
+        client.send(wire::Encoder::begin(TOUCH_ID, touch_req::RELEASE));
+        let _ = collect_until_sync(&mut client);
+
+        server
+            .inject_touch(TouchInput::Motion {
+                id: 0,
+                x: 5.0,
+                y: 5.0,
+            })
+            .unwrap();
+        server.inject_touch(TouchInput::Frame).unwrap();
+        let seen = collect_until_sync(&mut client);
+        assert!(
+            !seen.iter().any(|(o, _)| *o == TOUCH_ID),
+            "a released wl_touch still received an event: {seen:?}"
+        );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn destroying_the_surface_mid_grab_stops_events() {
+        let path = temp_socket("touch-surface-destroy");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let state = server.state();
+        let mut client = TestClient::connect(&path);
+        let (compositor, shm, seat, _) = bind_core(&mut client);
+        get_touch(&mut client, seat, TOUCH_ID);
+        create_surface(&mut client, compositor, SURFACE_ID);
+        let target = SurfaceKey {
+            client: 1,
+            object: SURFACE_ID,
+        };
+        commit_surface_and_wait(&mut client, &state, SURFACE_ID, shm, target);
+
+        server
+            .inject_touch(TouchInput::Down {
+                target,
+                id: 0,
+                x: 1.0,
+                y: 1.0,
+            })
+            .unwrap();
+        server.inject_touch(TouchInput::Frame).unwrap();
+        recv_touch_sample(&mut client, TOUCH_ID, touch_ev::FRAME);
+
+        client.send(wire::Encoder::begin(SURFACE_ID, surface_req::DESTROY));
+        let _ = collect_until_sync(&mut client);
+
+        server
+            .inject_touch(TouchInput::Motion {
+                id: 0,
+                x: 5.0,
+                y: 5.0,
+            })
+            .unwrap();
+        server.inject_touch(TouchInput::Frame).unwrap();
+        let seen = collect_until_sync(&mut client);
+        assert!(
+            !seen.iter().any(|(o, _)| *o == TOUCH_ID),
+            "a touch whose surface is gone still produced an event: {seen:?}"
+        );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn removing_the_touch_device_cancels_contact_then_drops_the_capability() {
+        let path = temp_socket("touch-remove");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let state = server.state();
+        let mut client = TestClient::connect(&path);
+        let (compositor, shm, seat, _) = bind_core(&mut client);
+        get_touch(&mut client, seat, TOUCH_ID);
+        create_surface(&mut client, compositor, SURFACE_ID);
+        let target = SurfaceKey {
+            client: 1,
+            object: SURFACE_ID,
+        };
+        commit_surface_and_wait(&mut client, &state, SURFACE_ID, shm, target);
+
+        server
+            .inject_touch(TouchInput::Down {
+                target,
+                id: 0,
+                x: 1.0,
+                y: 1.0,
+            })
+            .unwrap();
+        server.inject_touch(TouchInput::Frame).unwrap();
+        recv_touch_sample(&mut client, TOUCH_ID, touch_ev::FRAME);
+
+        server
+            .set_device_present(Device::Touch, false)
+            .expect("remove the touchscreen");
+
+        // An active contact is cancelled before the client is told the object
+        // is going away.
+        let (obj, op, _) = recv_until(&mut client, |o, op, _| {
+            o == TOUCH_ID && op == touch_ev::CANCEL
+        });
+        assert_eq!((obj, op), (TOUCH_ID, touch_ev::CANCEL));
+        let (obj, op, body) = recv_until(&mut client, |o, op, _| {
+            o == seat && op == seat_ev::CAPABILITIES
+        });
+        assert_eq!((obj, op), (seat, seat_ev::CAPABILITIES));
+        let caps = wire::decode_body("u", &body, &[]).unwrap()[0]
+            .as_u32()
+            .unwrap();
+        assert_eq!(caps, seat_capability::POINTER | seat_capability::KEYBOARD);
+        assert_eq!(server.input_capabilities(), caps);
+
+        // Re-adding it restores the mask and a fresh object receives input. (A
+        // refused `get_touch` is checked separately: a protocol error ends that
+        // client's session, so it cannot share a connection with this.)
+        server
+            .set_device_present(Device::Touch, true)
+            .expect("re-add the touchscreen");
+        let (_, _, body) = recv_until(&mut client, |o, op, _| {
+            o == seat && op == seat_ev::CAPABILITIES
+        });
+        assert_eq!(
+            wire::decode_body("u", &body, &[]).unwrap()[0].as_u32(),
+            Some(seat_capability::ALL)
+        );
+        get_touch(&mut client, seat, 13);
+        // Bound the request so the new object is registered before injection:
+        // the client and the server run on different threads.
+        let _ = collect_until_sync(&mut client);
+        server
+            .inject_touch(TouchInput::Down {
+                target,
+                id: 0,
+                x: 2.0,
+                y: 2.0,
+            })
+            .unwrap();
+        server.inject_touch(TouchInput::Frame).unwrap();
+        let batch = recv_touch_sample(&mut client, 13, touch_ev::FRAME);
+        assert_eq!(batch[0].0, touch_ev::DOWN);
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn get_touch_is_refused_without_the_touch_capability() {
+        let path = temp_socket("touch-absent");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let mut client = TestClient::connect(&path);
+        let (_, _, seat, _) = bind_core(&mut client);
+
+        server
+            .set_device_present(Device::Touch, false)
+            .expect("remove the touchscreen");
+        // The reduced mask arrives first; then the request is refused.
+        let (_, _, body) = recv_until(&mut client, |o, op, _| {
+            o == seat && op == seat_ev::CAPABILITIES
+        });
+        assert_eq!(
+            wire::decode_body("u", &body, &[]).unwrap()[0].as_u32(),
+            Some(seat_capability::POINTER | seat_capability::KEYBOARD)
+        );
+
+        get_touch(&mut client, seat, TOUCH_ID);
+        let (_, _, body) = recv_until(&mut client, |o, op, _| o == 1 && op == display_ev::ERROR);
+        let args = wire::decode_body("ous", &body, &[]).unwrap();
+        assert_eq!(args[0].as_u32(), Some(seat));
+        assert_eq!(args[1].as_u32(), Some(seat_error::MISSING_CAPABILITY));
+        assert!(
+            args[2].as_str().unwrap().contains("no touch capability"),
+            "the message should name the missing capability, got {:?}",
+            args[2].as_str()
+        );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn a_second_get_touch_is_a_protocol_error() {
+        let path = temp_socket("touch-twice");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let mut client = TestClient::connect(&path);
+        let (_, _, seat, _) = bind_core(&mut client);
+
+        get_touch(&mut client, seat, TOUCH_ID);
+        get_touch(&mut client, seat, 12);
+
+        let (_, _, body) = recv_until(&mut client, |o, op, _| o == 1 && op == display_ev::ERROR);
+        let args = wire::decode_body("ous", &body, &[]).unwrap();
+        assert_eq!(args[0].as_u32(), Some(seat));
+        assert_eq!(args[1].as_u32(), Some(seat_error::MISSING_CAPABILITY));
+        assert!(
+            args[2].as_str().unwrap().contains("twice"),
+            "the message should say what went wrong, got {:?}",
+            args[2].as_str()
+        );
 
         server.shutdown();
     }

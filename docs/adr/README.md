@@ -81,6 +81,11 @@ How will the decision be tested or falsified?
 | [ADR-0033](./0033-alap-lifecycle-contract.md) | Alap Lifecycle Contract, State Persistence and Layer Boundaries | Accepted | 2026-12-08 |
 | [ADR-0034](./0034-damage-and-regions.md) | wl_region and Damage-Limited Redraw in the CPU Compositor | Accepted | 2026-12-08 |
 | [ADR-0035](./0035-release-signature-gate.md) | Release Signature Gate and the Test-Only Trust Anchor | Accepted | 2026-12-09 |
+| [ADR-0036](./0036-aead-keystore.md) | A Standard AEAD for Publisher Private Keys at Rest (`enc4$`) | Accepted | 2026-12-09 |
+| [ADR-0037](./0037-stable-state-keys.md) | Stable State Keys, Record v2, and App Schema Migrations | Accepted | 2026-12-09 |
+| [ADR-0038](./0038-wayland-touch-grab.md) | wl_touch Delivery and the Implicit Touch Grab | Accepted | 2026-12-09 |
+| [ADR-0039](./0039-boot-integrity-scope.md) | Boot Integrity Is Not Verified Boot | Accepted | 2026-12-09 |
+| [ADR-0040](./0040-inputd-wayland-bridge.md) | inputd → Wayland Input Bridge and the Geometry Contract | Accepted | 2026-12-09 |
 
 Do not use ADRs to silently override the canonical architecture. A decision that
 changes a fixed architectural choice requires explicit maintainer approval.

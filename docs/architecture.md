@@ -57,7 +57,7 @@ Cross-device capabilities are baked into the protocol layer rather than bolted o
 The Onuron OS codebase is organized as a unified Cargo workspace:
 
 - `nilinit`: PID 1 supervisor, virtual filesystem initialization, SELinux policy loader, and standardized boot logs.
-- `services/inputd`: Linux `evdev` event processor for multitouch, power, and volume keys.
+- `services/inputd`: Linux `evdev` event processor for multitouch, power, and volume keys; `runtime/nilui-gpu`'s bridge scales its geometry and injects the events into the Wayland seat (ADR-0040).
 - `services/powerd`: Linux `/sys/class/power_supply` reader, wakelock tracker, and power governor.
 - `services/netd`: Network interface monitor, link state, and DNS configuration.
 - `services/nild`: System coordinator daemon.
@@ -84,7 +84,7 @@ by habit. The rule for each technology:
 | **NilLang** | `runtime/nillang` | Language syntax, lexer/parser, bytecode (`.nib`), `nilc`, `NilVM`, app event handlers | `alap` (component types only), `nilui` (element conversion) | `nilshell`, `nilrt` supervision, hardware |
 | **Alap** | `alap` | Framework: lifecycle, routing, reactive state + persistence, component graph, typed service contracts | `serde`, `serde_json` only (leaf crate) | `nilui`, `nilui-gpu`, `nilshell`, `nilrt`, `nilpkg`, `nillang` |
 | **NilUI** | `runtime/nilui` | Widget/state/render model: layout, animation, hit-testing, rendering onto a backend trait | `alap`, `protocol`-free primitives | `nilshell` internals, `nilrt` |
-| **nilui-gpu** | `runtime/nilui-gpu` | Presentation: DRM/KMS ioctls, dumb buffers, page flips, hand-rolled Wayland server | kernel UAPI, `libc`, graphics crates | `alap`, `nillang`, `nilshell`, `nilrt` |
+| **nilui-gpu** | `runtime/nilui-gpu` | Presentation: DRM/KMS ioctls, dumb buffers, page flips, hand-rolled Wayland server, inputd→seat bridge | kernel UAPI, `libc`, graphics crates, `nilprotocol` | `alap`, `nillang`, `nilshell`, `nilrt` |
 | **nilrt** | `runtime/nilrt` | Execution and isolation: install→launch, namespaces, seccomp, permission mediation, app lifecycle helpers | `nilpkg` (install path), `nilsd` IPC, kernel APIs | `alap`, `nilui`, `nillang`, `nilshell` |
 | **nilpkg** | `pkg/nilpkg` | Distribution: signed `.nilax` manifests, verification, atomic install/uninstall, keys | crypto/filesystem crates | `alap`, `nilui`, `nilrt`, `nilshell` |
 | **nilshell** | `shell` | Host UI shell: surfaces, input routing, app launch requests, system status | presentation/runtime/service crates | — (nothing depends on it) |

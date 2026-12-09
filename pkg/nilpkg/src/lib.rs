@@ -1002,11 +1002,11 @@ pub fn keygen_command() -> Result<(), String> {
     Ok(())
 }
 
-/// Re-encrypt every private key in the keystore under the current `enc3$`
-/// (Argon2id) format.
+/// Re-encrypt every private key in the keystore under the current `enc4$`
+/// (ChaCha20-Poly1305) format.
 ///
-/// `enc2$` and `enc1$` keys still decrypt but keep their weak KDF forever
-/// unless something rewrites them; this is that something. The passphrase is
+/// `enc3$`, `enc2$` and `enc1$` keys still decrypt but are only rewritten by
+/// this explicit command; nothing migrates automatically. The passphrase is
 /// read from the terminal exactly like `keygen`, and the whole batch is
 /// verified before the first file is replaced. Failures name the file and
 /// rotate nothing.
@@ -1033,7 +1033,7 @@ pub fn rotate_keys_command(dir: &Path) -> Result<(), String> {
     }
     for skipped in &report.skipped {
         println!(
-            "[nilpkg] left as-is {}: already enc3 with the current Argon2id parameters",
+            "[nilpkg] left as-is {}: already enc4 with the current Argon2id parameters",
             skipped.display()
         );
     }

@@ -93,6 +93,8 @@ pub enum MessageType {
     InputPollEvents = 0x0201,
     InputEventsBatch = 0x0202,
     InputInjectEvent = 0x0203,
+    InputGeometryRequest = 0x0204,
+    InputGeometryResponse = 0x0205,
 
     // Network Service (0x0300 - 0x03FF)
     NetGetState = 0x0301,
@@ -184,6 +186,8 @@ impl From<u16> for MessageType {
             0x0201 => MessageType::InputPollEvents,
             0x0202 => MessageType::InputEventsBatch,
             0x0203 => MessageType::InputInjectEvent,
+            0x0204 => MessageType::InputGeometryRequest,
+            0x0205 => MessageType::InputGeometryResponse,
             0x0301 => MessageType::NetGetState,
             0x0302 => MessageType::NetStateInfo,
             0x0303 => MessageType::NetScanWifi,
@@ -255,6 +259,8 @@ impl From<MessageType> for u16 {
             MessageType::InputPollEvents => 0x0201,
             MessageType::InputEventsBatch => 0x0202,
             MessageType::InputInjectEvent => 0x0203,
+            MessageType::InputGeometryRequest => 0x0204,
+            MessageType::InputGeometryResponse => 0x0205,
             MessageType::NetGetState => 0x0301,
             MessageType::NetStateInfo => 0x0302,
             MessageType::NetScanWifi => 0x0303,
@@ -414,62 +420,6 @@ pub fn write_frame<W: Write>(writer: &mut W, frame: &Frame) -> Result<(), IpcErr
     writer.flush()?;
 
     Ok(())
-}
-
-// ─── Peer Identity & Credentials ─────────────────────────────────────────────
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PeerCredentials {
-    pub pid: i32,
-    pub uid: u32,
-    pub gid: u32,
-}
-
-#[cfg(unix)]
-pub fn get_peer_credentials(
-    stream: &std::os::unix::net::UnixStream,
-) -> io::Result<PeerCredentials> {
-    use std::os::unix::io::AsRawFd;
-
-    #[cfg(target_os = "linux")]
-    {
-        let fd = stream.as_raw_fd();
-        let mut ucred = libc::ucred {
-            pid: 0,
-            uid: 0,
-            gid: 0,
-        };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-
-        let ret = unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                &mut ucred as *mut _ as *mut libc::c_void,
-                &mut len,
-            )
-        };
-
-        if ret == 0 {
-            Ok(PeerCredentials {
-                pid: ucred.pid as i32,
-                uid: ucred.uid,
-                gid: ucred.gid,
-            })
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        Ok(PeerCredentials {
-            pid: 1000,
-            uid: 1000,
-            gid: 1000,
-        })
-    }
 }
 
 // ─── Standard Payloads ────────────────────────────────────────────────────────
@@ -683,6 +633,101 @@ pub struct ServiceStatusPayload {
     pub uptime_secs: u64,
     pub request_count: u64,
     pub last_error: Option<String>,
+}
+
+// ─── Input Service payloads (0x0200) ──────────────────────────────────────────
+//
+// `services/inputd` owns `/dev/input` and publishes recognised events over
+// framed IPC on `/run/onuron/input.sock`. The event enum used to live inside the
+// daemon's binary crate, so every consumer had to duplicate it to decode an
+// `InputEventsBatch`. It lives here instead: one shape, one (de)serializer, and
+// an old producer and a new consumer still interoperate because the JSON shape
+// (`tag = "type"`, same variant names and fields) did not change.
+
+/// Direction of a recognised swipe gesture.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum SwipeDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// High-level unified input event for OnuronOS.
+///
+/// Raw touch (`TouchDown`/`TouchMove`/`TouchUp`) and hardware keys are what a
+/// display server consumes. The gesture variants are a shell-level summary of a
+/// touch sequence: a consumer that already receives the raw contacts must
+/// **not** turn a gesture back into a contact, or the same finger is reported
+/// twice. `nilui-gpu`'s `inputd` bridge ignores the gesture variants for exactly
+/// that reason (ADR-0040).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "type")]
+pub enum InputEvent {
+    // Raw Touch
+    TouchDown {
+        id: u32,
+        x: f32,
+        y: f32,
+    },
+    TouchMove {
+        id: u32,
+        x: f32,
+        y: f32,
+    },
+    TouchUp {
+        id: u32,
+    },
+
+    // High-Level Gestures
+    Tap {
+        x: f32,
+        y: f32,
+    },
+    DoubleTap {
+        x: f32,
+        y: f32,
+    },
+    LongPress {
+        x: f32,
+        y: f32,
+    },
+    Swipe {
+        direction: SwipeDirection,
+        velocity: f32,
+    },
+    Drag {
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+    },
+    MultiTouchPinch {
+        center_x: f32,
+        center_y: f32,
+        scale: f32,
+    },
+
+    // Hardware Keys
+    KeyDown {
+        code: u32,
+        name: String,
+    },
+    KeyUp {
+        code: u32,
+        name: String,
+    },
+}
+
+/// The pixel geometry touch coordinates are expressed in.
+///
+/// `inputd` answers `InputGeometryRequest` with the size its tracker was
+/// configured for, so a consumer never has to assume the daemon and the display
+/// agree (ADR-0040).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct InputGeometryPayload {
+    pub width: f32,
+    pub height: f32,
 }
 
 // ─── Power Service payloads (0x0100) ────────────────────────────────────────
@@ -1266,5 +1311,102 @@ mod tests {
                 .unwrap(),
             result
         );
+    }
+
+    // ── input service (0x0200) ──────────────────────────────────────────────
+
+    #[test]
+    fn input_message_type_numbers_are_pinned() {
+        // These are on the wire. Renumbering one breaks every existing client,
+        // including an inputd built before the geometry request existed.
+        for (code, variant) in [
+            (0x0201u16, MessageType::InputPollEvents),
+            (0x0202, MessageType::InputEventsBatch),
+            (0x0203, MessageType::InputInjectEvent),
+            (0x0204, MessageType::InputGeometryRequest),
+            (0x0205, MessageType::InputGeometryResponse),
+        ] {
+            assert_eq!(u16::from(variant), code);
+            assert_eq!(MessageType::from(code), variant);
+        }
+    }
+
+    #[test]
+    fn input_event_json_shape_is_unchanged() {
+        // The old daemon declared this enum locally and serialized it with
+        // `serde(tag = "type")`. Moving it here must not change one byte of the
+        // payload an old producer emits and a new consumer reads.
+        let down = InputEvent::TouchDown {
+            id: 3,
+            x: 120.5,
+            y: 540.25,
+        };
+        assert_eq!(
+            serde_json::to_string(&down).unwrap(),
+            r#"{"type":"TouchDown","id":3,"x":120.5,"y":540.25}"#
+        );
+
+        let swipe = InputEvent::Swipe {
+            direction: SwipeDirection::Left,
+            velocity: 800.0,
+        };
+        assert_eq!(
+            serde_json::to_string(&swipe).unwrap(),
+            r#"{"type":"Swipe","direction":"Left","velocity":800.0}"#
+        );
+    }
+
+    #[test]
+    fn touch_down_batch_round_trips_through_a_frame() {
+        let batch = vec![
+            InputEvent::TouchDown {
+                id: 0,
+                x: 10.0,
+                y: 20.0,
+            },
+            InputEvent::TouchMove {
+                id: 0,
+                x: 11.5,
+                y: 21.5,
+            },
+            InputEvent::TouchUp { id: 0 },
+        ];
+        let frame = Frame::with_json(MessageType::InputEventsBatch, 4, &batch).unwrap();
+        assert_eq!(frame.message_type, u16::from(MessageType::InputEventsBatch));
+
+        let mut bytes = Vec::new();
+        frame.write_to(&mut bytes).unwrap();
+        let decoded = Frame::read_from(&mut Cursor::new(bytes)).unwrap();
+        let back: Vec<InputEvent> = decoded.parse_json().unwrap();
+        assert_eq!(back, batch);
+        assert_eq!(
+            back[0],
+            InputEvent::TouchDown {
+                id: 0,
+                x: 10.0,
+                y: 20.0
+            },
+            "the decoded variant must be the same one that was sent"
+        );
+    }
+
+    #[test]
+    fn input_geometry_payload_round_trips_over_a_frame() {
+        let geometry = InputGeometryPayload {
+            width: 1080.0,
+            height: 2340.0,
+        };
+        let frame = Frame::with_json(MessageType::InputGeometryResponse, 9, &geometry).unwrap();
+        assert_eq!(
+            frame.message_type,
+            u16::from(MessageType::InputGeometryResponse)
+        );
+        assert_eq!(
+            String::from_utf8(frame.payload.clone()).unwrap(),
+            r#"{"width":1080.0,"height":2340.0}"#
+        );
+
+        let back: InputGeometryPayload = frame.parse_json().unwrap();
+        assert_eq!(back, geometry);
     }
 }

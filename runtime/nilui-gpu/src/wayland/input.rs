@@ -110,6 +110,37 @@ pub enum KeyInput {
     Modifiers(Modifiers),
 }
 
+/// One touch event to inject, in surface-local coordinates.
+///
+/// A `Down` names the surface under the finger and starts an **implicit grab**
+/// for `id`: every later `Motion`/`Up` for that id is delivered to the same
+/// surface even if the point moves outside it. That is the `wl_touch` contract,
+/// not a policy choice. `Motion`/`Up` for an id that is not down are no-ops.
+///
+/// Framing is caller-driven, like the protocol: send the events that belong to
+/// one input sample, then a single [`Frame`](TouchInput::Frame). Multiple
+/// contacts can share a frame. `Cancel` ends every active grab without a frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TouchInput {
+    /// A new contact. `id` is the client-facing touch id and must be unique
+    /// among the contacts currently down.
+    Down {
+        target: SurfaceKey,
+        id: i32,
+        x: f64,
+        y: f64,
+    },
+    /// Move an already-down contact. Ignored for an unknown id.
+    Motion { id: i32, x: f64, y: f64 },
+    /// End an already-down contact. Ignored for an unknown id.
+    Up { id: i32 },
+    /// End the current input sample (one `wl_touch.frame` per client that
+    /// received events since the previous frame).
+    Frame,
+    /// Abandon every active contact (`wl_touch.cancel`).
+    Cancel,
+}
+
 /// Everything a seat remembers between injected events.
 pub struct InputState {
     capabilities: u32,
@@ -127,6 +158,13 @@ pub struct InputState {
     /// Keys currently held, in press order, as Linux input codes.
     pub pressed_keys: Vec<u32>,
     pub modifiers: Modifiers,
+    /// Active implicit touch grabs, keyed by touch id. `down` writes an entry;
+    /// `motion`/`up` read it so the contact stays with the surface it started
+    /// on even when the coordinate leaves that surface.
+    pub touches: HashMap<i32, SurfaceKey>,
+    /// Clients that received touch events since the last `Frame`, so one frame
+    /// closes the sample instead of one per event.
+    touch_frame_clients: Vec<u64>,
     serial: u32,
 }
 
@@ -143,6 +181,8 @@ impl Default for InputState {
             pressed_buttons: Vec::new(),
             pressed_keys: Vec::new(),
             modifiers: Modifiers::default(),
+            touches: HashMap::new(),
+            touch_frame_clients: Vec::new(),
             serial: 1,
         }
     }
@@ -216,6 +256,12 @@ impl InputState {
     /// clearing the registration both stops events and lets a fresh
     /// `get_pointer`/`get_keyboard` be honoured after the capability returns.
     pub fn retire(&mut self, device: Device) {
+        if device == Device::Touch {
+            // A retired touchscreen has no contacts: drop the grabs and the
+            // frame batches that belonged to them.
+            self.touches.clear();
+            self.touch_frame_clients.clear();
+        }
         for client in self.clients.values_mut() {
             match device {
                 Device::Pointer => client.pointer = None,
@@ -235,6 +281,7 @@ impl InputState {
         if self.keyboard_focus.map(|f| f.client) == Some(client) {
             self.keyboard_focus = None;
         }
+        self.drop_touches_for_client(client);
     }
 
     /// The next seat-wide input serial.
@@ -245,6 +292,69 @@ impl InputState {
         let serial = self.serial;
         self.serial = self.serial.wrapping_add(1);
         serial
+    }
+
+    /// Start an implicit grab for `id`. Returns `false` when the id is already
+    /// down (a duplicate `down` is not a second contact) or when the touch
+    /// object that should receive it no longer exists.
+    pub fn begin_touch(&mut self, id: i32, target: SurfaceKey) -> bool {
+        if self.touches.contains_key(&id) {
+            return false;
+        }
+        if self.client(target.client).touch.is_none() {
+            // No object to receive `down`, so a later `motion` must not appear
+            // without it. Do not record a grab that can never fire.
+            return false;
+        }
+        self.touches.insert(id, target);
+        true
+    }
+
+    /// The surface a touch id is grabbed by, if it is down.
+    pub fn touch_target(&self, id: i32) -> Option<SurfaceKey> {
+        self.touches.get(&id).copied()
+    }
+
+    /// End the grab for `id` and return the surface it belonged to.
+    pub fn end_touch(&mut self, id: i32) -> Option<SurfaceKey> {
+        self.touches.remove(&id)
+    }
+
+    /// Abandon every active grab and return the distinct clients that owned
+    /// one, so the server can send each a single `wl_touch.cancel`.
+    pub fn cancel_touches(&mut self) -> Vec<u64> {
+        let mut clients: Vec<u64> = self.touches.values().map(|t| t.client).collect();
+        clients.sort_unstable();
+        clients.dedup();
+        self.touches.clear();
+        // `cancel` is not framed: the sample it would have closed is gone.
+        self.touch_frame_clients.clear();
+        clients
+    }
+
+    /// Drop the grabs owned by `client` without sending anything. Used when a
+    /// client destroys its `wl_touch`, releases the seat, or disconnects: a
+    /// grab must never outlive the object that could receive its events.
+    pub fn drop_touches_for_client(&mut self, client: u64) {
+        self.touches.retain(|_, target| target.client != client);
+        self.touch_frame_clients.retain(|c| *c != client);
+    }
+
+    /// Drop grabs that started on `surface` (the surface is being destroyed).
+    pub fn drop_touches_for_surface(&mut self, surface: SurfaceKey) {
+        self.touches.retain(|_, target| *target != surface);
+    }
+
+    /// Remember that `client` received a touch event that a `frame` will close.
+    pub fn mark_touch_frame(&mut self, client: u64) {
+        if !self.touch_frame_clients.contains(&client) {
+            self.touch_frame_clients.push(client);
+        }
+    }
+
+    /// Take the clients that need a `frame`, clearing the batch.
+    pub fn take_touch_frame_clients(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.touch_frame_clients)
     }
 
     /// Record a button transition. Returns whether the set actually changed.
@@ -688,5 +798,100 @@ mod tests {
         for keycode in ["<AC01> = 38", "<AD01> = 24", "<SPCE> = 65", "<RTRN> = 36"] {
             assert!(KEYMAP_XKB_V1.contains(keycode), "missing {keycode}");
         }
+    }
+
+    #[test]
+    fn touch_grab_keeps_the_down_surface_for_motion_and_up() {
+        let mut s = InputState::default();
+        s.client_mut(1).touch = Some(11);
+        let target = key(1, 5);
+
+        assert!(s.begin_touch(0, target), "the first down grabs");
+        assert_eq!(s.touch_target(0), Some(target));
+        // A second down for the same id is not a second contact.
+        assert!(!s.begin_touch(0, key(1, 6)));
+        assert_eq!(
+            s.touch_target(0),
+            Some(target),
+            "a duplicate down must not move the grab"
+        );
+
+        // Motion and up read the grab, so the caller does not re-supply the
+        // surface: the contact stays with the surface it started on.
+        assert_eq!(s.end_touch(0), Some(target));
+        assert_eq!(s.touch_target(0), None);
+        assert_eq!(s.end_touch(0), None, "up for an unknown id is a no-op");
+    }
+
+    #[test]
+    fn touch_down_without_a_live_object_is_not_grabbed() {
+        let mut s = InputState::default();
+        // No client_mut(1).touch: the client has not created a wl_touch.
+        assert!(!s.begin_touch(0, key(1, 5)));
+        assert_eq!(
+            s.touch_target(0),
+            None,
+            "a grab with no object would leak a later motion"
+        );
+    }
+
+    #[test]
+    fn touch_grabs_are_dropped_per_client_and_per_surface() {
+        let mut s = InputState::default();
+        s.client_mut(1).touch = Some(11);
+        s.client_mut(2).touch = Some(12);
+        s.begin_touch(0, key(1, 5));
+        s.begin_touch(1, key(2, 6));
+        s.begin_touch(2, key(1, 7));
+
+        s.drop_touches_for_surface(key(1, 5));
+        assert_eq!(
+            s.touch_target(0),
+            None,
+            "the destroyed surface lost its grab"
+        );
+        assert_eq!(s.touch_target(1), Some(key(2, 6)));
+        assert_eq!(s.touch_target(2), Some(key(1, 7)));
+
+        s.drop_touches_for_client(1);
+        assert_eq!(s.touch_target(2), None, "all of client 1's grabs are gone");
+        assert_eq!(s.touch_target(1), Some(key(2, 6)));
+
+        // A disconnect is a client drop too.
+        s.remove_client(2);
+        assert_eq!(s.touch_target(1), None);
+    }
+
+    #[test]
+    fn cancelling_touches_names_each_client_once_and_releases_every_grab() {
+        let mut s = InputState::default();
+        s.client_mut(1).touch = Some(11);
+        s.client_mut(2).touch = Some(12);
+        s.begin_touch(0, key(1, 5));
+        s.begin_touch(1, key(1, 6));
+        s.begin_touch(2, key(2, 7));
+        s.mark_touch_frame(1);
+
+        let mut clients = s.cancel_touches();
+        clients.sort_unstable();
+        assert_eq!(clients, vec![1, 2], "one cancel per client, not per id");
+        assert!(s.touches.is_empty());
+        assert!(
+            s.take_touch_frame_clients().is_empty(),
+            "cancel clears the frame batch"
+        );
+    }
+
+    #[test]
+    fn one_frame_batch_lists_each_client_once() {
+        let mut s = InputState::default();
+        s.mark_touch_frame(1);
+        s.mark_touch_frame(1);
+        s.mark_touch_frame(2);
+        assert_eq!(s.take_touch_frame_clients(), vec![1, 2]);
+        assert!(
+            s.take_touch_frame_clients().is_empty(),
+            "the batch is consumed"
+        );
     }
 }

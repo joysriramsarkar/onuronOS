@@ -17,7 +17,10 @@ pub mod prelude {
     pub use crate::router::{Router, Screen};
     pub use crate::runtime::AlapApp;
     pub use crate::services::{ServiceError, ServiceResult, ServiceStatus};
-    pub use crate::state::{RestoreReport, State, StateError, StateId, StateRecord, StateStore};
+    pub use crate::state::{
+        validate_state_key, RestoreReport, State, StateError, StateId, StateMigration, StateRecord,
+        StateStore, STATE_KEY_MAX_LEN,
+    };
 }
 
 #[cfg(test)]
@@ -29,12 +32,12 @@ mod tests {
     #[test]
     fn test_reactive_state_and_invalidation() {
         let store = StateStore::new();
-        let count_state = store.create_state(0i32);
+        let count_state = store.create_named_state("demo.counter", 0i32).unwrap();
 
         assert_eq!(count_state.get(), Some(0));
         assert_eq!(store.invalidation_count(), 0);
 
-        count_state.set(42);
+        count_state.set(42).unwrap();
         assert_eq!(count_state.get(), Some(42));
         assert_eq!(store.invalidation_count(), 1);
         assert!(store.is_dirty());
@@ -43,7 +46,7 @@ mod tests {
         assert_eq!(dirty, vec![count_state.id]);
         assert!(!store.is_dirty());
 
-        count_state.update(|c| *c += 1);
+        count_state.update(|c| *c += 1).unwrap();
         assert_eq!(count_state.get(), Some(43));
         assert_eq!(store.invalidation_count(), 2);
     }

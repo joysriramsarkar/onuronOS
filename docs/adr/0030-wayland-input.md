@@ -262,6 +262,8 @@ BackSpace, with the Shift level of `<AC01>` resolving to `A`.
   and `get_touch` creates a real object (that was already true before this
   ADR), but nothing calls `wl_touch.down/up/motion`; `services/inputd` will
   need an `inject_touch` before that capability is honest for a real panel.
+  *(Superseded: ADR-0038 added `inject_touch`, and ADR-0040 added the real
+  `services/inputd` bridge that calls it.)*
 - Keyboard focus follows the pointer; there is no click-to-focus policy, no
   focus stack, no keyboard shortcut handling and no key repeat.
 - The keymap is US QWERTY only; no AltGr level, dead keys, compose or national
