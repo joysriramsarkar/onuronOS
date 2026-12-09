@@ -1,7 +1,14 @@
 // services/nilttsd/src/main.rs — Bangla & Multilingual Text-to-Speech Synthesizer (nilttsd)
 // Rule-based Bengali & English G2P (Grapheme-to-Phoneme) and formant/harmonic PCM audio synthesizer.
 // Provides speech accessibility for OnuronOS screen reader (nilsr) and user apps.
+//
+// IPC on /run/nilos/tts.sock (nilprotocol frames, message range 0x0F00):
+//   Ping                   → Pong
+//   ServiceStatusRequest   → ServiceStatusResponse
+//   Custom(0x0F01) Speak   ← SpeakRequest JSON
+//                          → Custom(0x0F02) SpeakResponse JSON
 
+use nilprotocol::{Frame, MessageType};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
@@ -10,6 +17,10 @@ use std::path::Path;
 pub const TTS_SOCK_PATH: &str = "/run/nilos/tts.sock";
 pub const TTS_CACHE_DIR: &str = "/data/audio/tts_cache";
 pub const SAMPLE_RATE: u32 = 16000; // 16kHz 16-bit Mono
+
+/// Custom message range owned by nilttsd.
+pub const TTS_SPEAK: u16 = 0x0F01;
+pub const TTS_SPEAK_RESULT: u16 = 0x0F02;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct SpeakRequest {
@@ -478,7 +489,49 @@ fn main() {
     let cache_dir = Path::new(TTS_CACHE_DIR);
     let _ = fs::create_dir_all(cache_dir);
 
-    // Initial greeting test synthesis
+    // Bind before synthesizing anything: the greeting below is real work (a few
+    // seconds of PCM generation on a slow guest), and a client that connects
+    // during it must not time out on a service that is already running.
+    #[cfg(unix)]
+    {
+        match nilsd::first_listener_or_bind(TTS_SOCK_PATH) {
+            Ok(listener) => {
+                println!("[nilttsd] Listening for IPC at {}", TTS_SOCK_PATH);
+                let _ = nilsd::notify_ready("nilttsd", Some(TTS_SOCK_PATH));
+                let cache = cache_dir.to_path_buf();
+                std::thread::spawn(move || {
+                    let policy = nilsd::auth::load_default_policy();
+                    for stream in listener.incoming().flatten() {
+                        // The synthesizer writes audio into the cache directory;
+                        // an unlisted caller is denied by the IPC policy.
+                        if !nilsd::auth::authorize_stream(&policy, "nilttsd", &stream) {
+                            continue;
+                        }
+                        let mut stream = stream;
+                        let cache = cache.clone();
+                        std::thread::spawn(move || {
+                            while let Ok(frame) = nilprotocol::read_frame(&mut stream) {
+                                let resp = handle_ipc_request(&frame, Some(cache.as_path()));
+                                if nilprotocol::write_frame(&mut stream, &resp).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            Err(e) => eprintln!(
+                "[nilttsd] [ FAIL ] cannot listen on {}: {}",
+                TTS_SOCK_PATH, e
+            ),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        println!("[nilttsd] Speech synthesis requires a Unix target; IPC idle.");
+    }
+
+    // Initial greeting synthesis (kept after the socket is up, see above).
     let greeting = SpeakRequest {
         text: "অনুরন ওএস চালু হয়েছে।".to_string(),
         lang: "bn".to_string(),
@@ -501,9 +554,102 @@ fn main() {
     }
 }
 
+/// Answer one framed request. An unknown message type is an explicit error, not
+/// a silent drop: a client that asked for something must learn it was not done.
+pub fn handle_ipc_request(frame: &Frame, cache_dir: Option<&Path>) -> Frame {
+    match MessageType::from(frame.message_type) {
+        MessageType::Ping => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
+        MessageType::ServiceStatusRequest => {
+            let status = nilprotocol::ServiceStatusPayload {
+                service_name: "nilttsd".to_string(),
+                is_ready: true,
+                is_simulated: false,
+                backend_name: "rule-based formant synthesizer".to_string(),
+                uptime_secs: 0,
+                request_count: 0,
+                last_error: None,
+            };
+            Frame::with_json(
+                MessageType::ServiceStatusResponse,
+                frame.request_id,
+                &status,
+            )
+            .unwrap_or_else(|e| {
+                Frame::new(
+                    MessageType::ErrorResponse,
+                    frame.request_id,
+                    e.to_string().into_bytes(),
+                )
+            })
+        }
+        MessageType::Custom(TTS_SPEAK) => match frame.parse_json::<SpeakRequest>() {
+            Ok(request) => {
+                let response = synthesize_speech(&request, cache_dir);
+                Frame::with_json(
+                    MessageType::Custom(TTS_SPEAK_RESULT),
+                    frame.request_id,
+                    &response,
+                )
+                .unwrap_or_else(|e| {
+                    Frame::new(
+                        MessageType::ErrorResponse,
+                        frame.request_id,
+                        e.to_string().into_bytes(),
+                    )
+                })
+            }
+            Err(e) => Frame::new(
+                MessageType::ErrorResponse,
+                frame.request_id,
+                format!("invalid speak payload: {e}").into_bytes(),
+            ),
+        },
+        _ => Frame::new(
+            MessageType::ErrorResponse,
+            frame.request_id,
+            b"unsupported message type".to_vec(),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipc_ping_returns_pong() {
+        let ping = Frame::new(MessageType::Ping, 7, Vec::new());
+        let pong = handle_ipc_request(&ping, None);
+        assert_eq!(MessageType::from(pong.message_type), MessageType::Pong);
+        assert_eq!(pong.request_id, 7);
+    }
+
+    #[test]
+    fn ipc_speak_returns_phonemes_and_samples() {
+        let request = SpeakRequest {
+            text: "অনুরন".to_string(),
+            lang: "bn".to_string(),
+            pitch: 1.0,
+            speed: 1.0,
+        };
+        let frame = Frame::with_json(MessageType::Custom(TTS_SPEAK), 9, &request).unwrap();
+        let reply = handle_ipc_request(&frame, None);
+        assert_eq!(reply.message_type, TTS_SPEAK_RESULT);
+        let response: SpeakResponse = reply.parse_json().unwrap();
+        assert!(response.success);
+        assert!(!response.phonemes.is_empty());
+        assert!(response.sample_count > 0);
+    }
+
+    #[test]
+    fn ipc_rejects_an_unknown_message_type() {
+        let frame = Frame::new(MessageType::from(0x0FEE), 1, Vec::new());
+        let reply = handle_ipc_request(&frame, None);
+        assert_eq!(
+            MessageType::from(reply.message_type),
+            MessageType::ErrorResponse
+        );
+    }
 
     #[test]
     fn test_bengali_g2p_basic() {

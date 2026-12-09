@@ -113,6 +113,18 @@ audit: type=1400 audit(1.2:3): avc:  denied  { read open } for pid=12 comm="nild
         self.assertTrue(parsed["ipc"]["/run/nilos/bt.sock"].startswith("FAIL"))
         self.assertIn("/run/nilos/input.sock", harness.IPC_EXPECTED)
 
+    def test_parses_shell_client_probe_results(self):
+        serial = (
+            "SHELL IPC: power=ok\n"
+            "SHELL IPC: net=fail netd is not reachable on any known socket\n"
+        )
+        parsed = harness.parse_serial(serial)
+        self.assertEqual(parsed["clients"]["power"], "ok")
+        self.assertTrue(parsed["clients"]["net"].startswith("fail"))
+        self.assertEqual(
+            harness.SHELL_CLIENT_EXPECTED, ["power", "net", "bus"]
+        )
+
 
 
 if __name__ == "__main__":

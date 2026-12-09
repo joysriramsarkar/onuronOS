@@ -93,7 +93,9 @@ restart = "always"
 [[services]]
 name = "notifyd"
 exec = "/usr/bin/notifyd"
+restart = "always"
 socket_activation = "/run/nilos/notify.sock"
+socket_label = "system_u:object_r:notifyd_sock_t"
 
 [[services]]
 name = "nilimed"

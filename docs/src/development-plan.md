@@ -300,9 +300,10 @@ Tasks:
       `build/qemu-selinux-test.py --require-zero-avc --require-domains
       --require-ipc` reports `enforce=1`, 24 services active, core healthy,
       **0 AVC denials**, 11 services self-reporting their own domain (the seven
-      core plus `inputd`, `camerad`, `telephonyd`, `btd`), and a framed
-      Ping/Pong on all four confined activation sockets; the rest report
-      `init_t` (P1-2.2b).
+      core plus `inputd`, `camerad`, `telephonyd`, `btd`), a framed Ping/Pong on
+      all five activation sockets, and the confined shell reaching
+      powerd/netd/nilbus through its own clients; the rest report `init_t`
+      (P1-2.2b).
 - [x] P1-2.2a Domains for `init_t`, `nild_t`, `inputd_t`, `netd_t`, `powerd_t`,
       `nilkeyd_t` with only source-derived grants, exec transitions and
       `file_contexts` (37 entries); `nilos_app_t` exists with zero grants and
@@ -311,10 +312,11 @@ Tasks:
       `thermald`, `nilwdt`, `notifyd`, `nilimed`, `nilttsd`, `nilandroidd`,
       `nilpkg`, backup/DNS/media). Done so far: `audiod_t`, `nilbus_t`,
       `nilshell_t`, `camerad_t`, `telephonyd_t` and `btd_t` — the enforcing
-      boot reports 11 services in their own domain, zero AVCs, and a Ping/Pong
-      on each confined activation socket. Still open: client-side peer rules (a
-      confined `nilshell_t` may not yet connect to these sockets), and
-      `nilttsd` advertises `/run/nilos/tts.sock` without ever serving it.
+      boot reports 11 services in their own domain, zero AVCs, a Ping/Pong on
+      each activation socket, and the confined shell reaching its daemons
+      through its own clients. Still open: a confined app/`nilsr`/`nilpkg`
+      client, and asserting the shell's notification path instead of only
+      granting it.
 - [ ] P1-2.3 Wire the SELinux QEMU harness to CI and fail on AVC denials for
       supervised services (`build/qemu-selinux-test.py --require-zero-avc`;
       the kernel build is the slow prerequisite).

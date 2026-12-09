@@ -39,7 +39,13 @@ pub fn first_listener_or_bind(fallback_path: &str) -> std::io::Result<UnixListen
             "[nilsd] Using socket-activated file descriptor (FD {})",
             SD_LISTEN_FDS_START
         );
-        Ok(fds.remove(0))
+        let listener = fds.remove(0);
+        // The supervisor polls its copy with a zero timeout, so it keeps the
+        // descriptor non-blocking. The daemon owns its accept loop and must
+        // block, or `incoming()` returns WouldBlock forever: a busy spin that
+        // also makes a printing loop look like a connection error.
+        listener.set_nonblocking(false)?;
+        Ok(listener)
     } else {
         let _ = std::fs::remove_file(fallback_path);
         if let Some(parent) = std::path::Path::new(fallback_path).parent() {

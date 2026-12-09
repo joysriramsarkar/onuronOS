@@ -72,7 +72,13 @@ IPC_EXPECTED = [
     "/run/nilos/camera.sock",
     "/run/nilos/telephony.sock",
     "/run/nilos/bt.sock",
+    "/run/nilos/tts.sock",
 ]
+# The shell is a confined client: `onuron.shell_ipc_probe=1` makes it call the
+# client libraries it really uses, and these are the outcomes that prove the
+# client-side peer rules.
+SHELL_CLIENT_LINE = re.compile(r"SHELL IPC:\s*([a-z]+)=(\S+)")
+SHELL_CLIENT_EXPECTED = ["power", "net", "bus"]
 # Services nilinit starts eagerly and that write a readiness marker. Each must
 # report its own domain; a service that silently stayed in init_t would print
 # `init_t` here and fail the gate.
@@ -111,6 +117,7 @@ def parse_serial(text):
         "avcs": [],
         "domains": {},
         "ipc": {},
+        "clients": {},
     }
     for line in text.splitlines():
         match = LABEL_LINE.search(line)
@@ -135,6 +142,9 @@ def parse_serial(text):
         ipc = IPC_LINE.search(line)
         if ipc:
             result["ipc"][ipc.group(1)] = ipc.group(2)
+        client = SHELL_CLIENT_LINE.search(line)
+        if client:
+            result["clients"][client.group(1)] = client.group(2)
         avc = AVC.search(line)
         if avc:
             perms = avc.group(1).split()
@@ -159,11 +169,12 @@ def summarise_avcs(avcs):
     return sorted(table.items(), key=lambda kv: -kv[1])
 
 
-def run_qemu(qemu, kernel, image, timeout):
+def run_qemu(qemu, kernel, image, timeout, post_boot=3.0):
     cmd = [
         qemu, "-m", "1024", "-kernel", kernel, "-initrd", image,
         "-append", "console=ttyS0 panic=1 selinux=1 audit=1 root=/dev/ram0 rootfstype=tmpfs"
-        " onuron.selinux_report=1 onuron.activate=inputd,camerad,telephonyd,btd",
+        " onuron.selinux_report=1 onuron.shell_ipc_probe=1"
+        " onuron.activate=inputd,camerad,telephonyd,btd,nilttsd",
         "-nographic", "-no-reboot", "-cpu", "max",
     ]
     print("==> booting:", " ".join(cmd[:8]), "...")
@@ -173,6 +184,7 @@ def run_qemu(qemu, kernel, image, timeout):
     )
     lines = []
     timed_out = True
+    boot_done_at = None
     assert proc.stdout is not None
     while time.time() - started < timeout:
         ready, _, _ = select.select([proc.stdout], [], [], 0.5)
@@ -183,12 +195,18 @@ def run_qemu(qemu, kernel, image, timeout):
             lines.append(line)
             low = line.lower()
             # nilinit keeps supervising after a successful boot, so waiting for
-            # QEMU to exit would always time out. Stop at the verdict.
-            if "boot completed" in low or "boot failed" in low:
+            # QEMU to exit would always time out. Stop at the verdict, but keep
+            # draining briefly: a client probe that runs in parallel with the
+            # boot logs its result just after the completion line.
+            if boot_done_at is None and ("boot completed" in low or "boot failed" in low):
                 timed_out = False
-                break
+                boot_done_at = time.time()
+                if "boot failed" in low:
+                    break
         elif proc.poll() is not None:
             timed_out = False
+            break
+        if boot_done_at is not None and time.time() - boot_done_at >= post_boot:
             break
     try:
         proc.terminate()
@@ -292,6 +310,13 @@ def main(argv=None):
             print(f"    {verdict:<24} {path}")
     else:
         print("  ipc         NOT PROBED")
+    clients = parsed["clients"]
+    if clients:
+        print(f"  clients     {len(clients)} shell client call(s)")
+        for name, verdict in sorted(clients.items()):
+            print(f"    {name:<8} {verdict}")
+    else:
+        print("  clients     NOT PROBED")
     if options.require_ipc:
         for path in IPC_EXPECTED:
             verdict = ipc.get(path)
@@ -299,6 +324,12 @@ def main(argv=None):
                 failures.append(f"no IPC probe result for {path}")
             elif verdict != "PONG":
                 failures.append(f"IPC probe failed for {path}: {verdict}")
+        for name in SHELL_CLIENT_EXPECTED:
+            verdict = clients.get(name)
+            if verdict is None:
+                failures.append(f"the shell did not report its {name} client call")
+            elif verdict != "ok":
+                failures.append(f"shell {name} client failed: {verdict}")
     if domains:
         print(f"  domains     {len(domains)} service(s) self-reported")
         for service, reported in sorted(domains.items()):
@@ -322,6 +353,7 @@ def main(argv=None):
         print("[OK] every expected service reported its own SELinux domain")
     if options.require_ipc:
         print("[OK] every confined service socket answered a Ping with a Pong")
+        print("[OK] the shell reached powerd, netd and nilbus through its own clients")
     return EXIT_OK
 
 
