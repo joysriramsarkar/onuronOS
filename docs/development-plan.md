@@ -419,9 +419,17 @@ Effort: M (run time dominates).
       title/app_id, ping/pong, validated role lifetime (ADR-0026).
 - [x] Seat input: `wl_pointer` (enter/leave/motion/button/axis/frame),
       `wl_keyboard` (XKB v1 keymap fd, key/modifiers, monotonic serials), seat
-      capabilities, and a minimal `xdg_popup` (ADR-0030). Still open: wl_region
-      clipping, damage-limited redraw, subsurfaces, xdg-decoration, cursor
-      rendering, grabs and key repeat.
+      capabilities, and a minimal `xdg_popup` (ADR-0030). Still open: cursor
+      rendering, pointer/keyboard grabs, key repeat.
+- [x] `wl_touch` delivery with an implicit grab (ADR-0038): per-id grab, one
+      frame per sample, cancel on object/surface/device teardown, no event to a
+      second client.
+- [x] Real input source instead of a synthetic demo (ADR-0040): `InputEvent`
+      moved into `nilprotocol`, `inputd` answers a geometry contract
+      (0x0204/0x0205), the compositor scales and hit-tests (`surface_at`
+      shares `plan()`), and gestures are not injected as touch. Proven with a
+      fake inputd over a real socket and a real Wayland client; no physical
+      touchscreen has run it.
 - [x] `wl_region`, surface damage (`damage`/`damage_buffer`) and damage-limited
       redraw (ADR-0034): coalesced rectangles, full-redraw fallbacks, byte-equal
       output, `CompositorStats`. Still open: enforced opaque/input regions and

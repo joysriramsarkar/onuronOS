@@ -500,11 +500,21 @@ core (`xdg_wm_base`/`xdg_surface`/`xdg_toplevel`, ADR-0026) and a minimal
 `xdg_popup` with `popup_done` (ADR-0030). `wayland/compose.rs` blends committed
 surfaces on the CPU into the existing DRM present path. `wayland/client.rs`
 exposes `SurfaceProducer`. Input enters through
-`WaylandServer::inject_pointer/inject_key`; nothing in the compositor reads
-`/dev/input` (that is `services/inputd`). `services/inputd` refuses its
-`InputInjectEvent` unless `NILOS_DEV_INPUT_INJECT=1`: synthetic input is a
-test/bring-up door, never a product feature, and a client must not be able to
-forge a touch the shell treats as real.
+`WaylandServer::inject_pointer/inject_key/inject_touch`; nothing in the
+compositor reads `/dev/input` (that is `services/inputd`).
+
+The real path is `wayland/inputd.rs` (ADR-0040): one `nilprotocol` input model
+(`InputEvent` lives in `protocol/`, not in the daemon), `InputGeometryRequest` /
+`InputGeometryResponse` (0x0204/0x0205) so coordinates are scaled from the
+tracker's geometry to the output instead of guessed, `surface_at()` for the
+hit test using the same `plan()` as compositing, and one `wl_touch.frame` per
+polled batch. Gesture variants (`Tap`, `Swipe`, `Drag`, `Pinch`,
+`DoubleTap`, `LongPress`) are shell policy and must **not** be injected as
+touch — inputd already emitted the raw contacts, so that would double-report a
+finger. `services/inputd` refuses its `InputInjectEvent` unless
+`NILOS_DEV_INPUT_INJECT=1`: synthetic input is a test/bring-up door, never a
+product feature, and a client must not be able to forge a touch the shell
+treats as real. A missing inputd is reported and retried, never faked.
 
 Not implemented, so do not claim it: `linux-dmabuf` (no GPU buffer import —
 every frame must be copied to `wl_shm`), subsurfaces, `xdg-decoration`, cursor

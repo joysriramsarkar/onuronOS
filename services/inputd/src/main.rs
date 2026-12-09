@@ -822,7 +822,7 @@ mod tests {
         let queue = Arc::new(Mutex::new(VecDeque::new()));
 
         let req = Frame::new(MessageType::InputGeometryRequest, 11, vec![]);
-        let resp = handle_ipc_request(&req, &tracker, &queue);
+        let resp = handle_ipc_request(&req, &tracker, &queue, false);
         assert_eq!(
             resp.message_type,
             u16::from(MessageType::InputGeometryResponse)
