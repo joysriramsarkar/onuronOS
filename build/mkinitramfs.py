@@ -86,7 +86,7 @@ SHIPPED_BINS = [
     "settings", "oobe", "hello", "launcher", "nilimed", "nilttsd",
     "logd", "clipd", "btd", "vpnd", "thermald", "alarmd",
     "userd", "crashd", "nilandroidd", "nilinstall", "nilup", "nilperf",
-    "nilsoak", "nilrt-sandbox-helper",
+    "nilsoak", "nilrt-sandbox-helper", "nilselinux",
     "backupd", "dnsd", "mediad", "nilsr", "nilstore", "niltrace",
     "nilc", "nilrt-launch", "nilrecovery",
     "a11y", "backup", "bluetooth", "browser", "calculator", "camera",
@@ -115,7 +115,7 @@ OPTIONAL_BINS = [
 # from supervision or a tool silently forgotten.
 REQUIRED_NON_SERVICE_BINS = [
     "nilinit", "nilpkg", "settings", "oobe", "hello", "launcher",
-    "nilinstall", "nilup", "nilsoak", "nilrt-sandbox-helper",
+    "nilinstall", "nilup", "nilsoak", "nilrt-sandbox-helper", "nilselinux",
     "nilc", "nilrt-launch", "nilrecovery",
     "a11y", "backup", "bluetooth", "browser", "calculator", "camera",
     "display", "files", "language", "messages", "music", "notes",
@@ -593,6 +593,26 @@ def prepare_rootfs(arch="x86_64", rootfs_dir=None, allow_host_fallback=False):
     etc_src = os.path.join(TOP, "etc", "nilos")
     if os.path.exists(etc_src):
         shutil.copytree(etc_src, os.path.join(target_rootfs, "etc", "nilos"), dirs_exist_ok=True)
+
+    # Compile and ship the SELinux policy and its generated file contexts. An
+    # image without them refuses to load a policy (nilinit fails closed), which
+    # is why a present-but-broken policy must fail the build rather than vanish.
+    # Without secilc the build script prints [SKIP]; the enforcing-boot harness
+    # requires it and installs policycoreutils.
+    selinux_build = os.path.join(TOP, "security", "selinux", "build.sh")
+    if os.path.isfile(selinux_build):
+        result = subprocess.run(
+            ["bash", selinux_build, target_rootfs],
+            capture_output=True,
+            text=True,
+        )
+        for line in (result.stdout or "").splitlines():
+            print(f"[selinux] {line}")
+        if result.returncode != 0:
+            raise RuntimeError(
+                "SELinux policy compilation failed; refusing to write an image "
+                "that would boot without labels.\n" + (result.stderr or "")
+            )
 
     records = {}
     for name in SHIPPED_BINS:

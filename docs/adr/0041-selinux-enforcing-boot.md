@@ -1,0 +1,141 @@
+# ADR-0041: SELinux Enforcing Boot — Kernel Contract, Labeling Order, PID 1
+
+## Status
+
+Accepted. The **kernel contract is proven** (`build/selinux-probe.py`:
+`selinuxfs` mounts, `policy.33` loads, `enforce=1`, `security.selinux` xattrs on
+rootfs and tmpfs), and the **product QEMU initramfs boots enforcing with zero
+AVC denials** (`build/qemu-selinux-test.py --require-zero-avc`: 24 services
+active, core services healthy, `enforce=1`, 0 denials). No physical device has
+booted it, and most daemons still run in `init_t` because they have no domain
+(P1-2.2b).
+
+## Context
+
+Before this ADR, "SELinux" meant a policy that compiles:
+
+- `security/selinux/build.sh` produced `policy.33`, and tests checked its
+  structure and neverallow rules;
+- the pinned QEMU kernel (Alpine `vmlinuz-virt`) has **no SELinux**
+  (`selinuxfs_mount=FAIL errno=19`) and the probe now says so out loud;
+- the image booted with `onuron.selinux=off`, and no file in an initramfs
+  carried a `security.selinux` xattr (cpio has no xattr support);
+- the daemons therefore always ran in whatever domain PID 1 had, and the exec
+  transitions in the policy could never fire.
+
+Three facts were discovered by building the kernel and running the probe, not by
+reading the policy:
+
+1. **The kernel requires `process dyntransition`.** A policy that omits it is
+   rejected at load with `SELinux: process dyntransition permission is required,
+   not defined in policy` (`EINVAL`). `setcurrent` is needed for the next step.
+2. **Policy load leaves PID 1 as `kernel_t`.** The kernel assigns the kernel SID
+   to every process that already existed when the policy was loaded. Without an
+   explicit bind, PID 1 is `kernel_t`, which has no service-exec rules, and the
+   boot cannot proceed.
+3. **A non-MLS policy's canonical context has no level.**
+   `system_u:system_r:init_t`, not `...:s0`. Writing the four-part form to
+   `/proc/self/attr/current` returns `EINVAL`.
+4. **An inherited descriptor keeps the SID it had at open time.** The console
+   fd is opened by the kernel before the policy exists, so its file SID stays
+   `rootfs_t` even after the inode is relabeled. PID 1's log path needs that
+   specific rule, and labeling alone cannot fix it.
+
+## Decision
+
+### 1. Two gates, not one
+
+- **Kernel contract** (`build/selinux-probe.py`): a minimal static PID 1 mounts
+  `selinuxfs`, writes the compiled policy to `/selinux/load`, binds to `init_t`,
+  sets `enforce=1`, reads it back, and proves a `security.selinux` xattr can be
+  written on **rootfs and tmpfs**. A kernel without SELinux is `SKIP` with the
+  config symbols named; `--require-ready` makes it a failure.
+- **Enforcing boot** (`build/qemu-selinux-test.py`): boots the real initramfs on
+  the SELinux kernel and requires labels applied, policy loaded, `enforce=1`,
+  userspace reached, and (under `--require-zero-avc`) zero AVC denials.
+
+A green kernel probe is not a green product boot, and the documents say so.
+
+### 2. The kernel is built, not borrowed
+
+`build/selinux/build-selinux-kernel.sh` builds Linux `6.6.110` from the same
+pinned kernel.org tarball as the Android binderfs kernel
+(`1bf20daf…f219fb1d`), with `SECURITY_SELINUX`, `SECURITY_SELINUX_BOOTPARAM`,
+`SECURITYFS`, `AUDIT`, `TMPFS_XATTR`, built-in `EXT4_FS`/`VIRTIO_BLK`, and
+`BLK_DEV_INITRD`. It **fails the build** if any required symbol is absent.
+The resulting `bzImage` hash is local evidence, not a pinned artifact: the
+kernel binary depends on the compiler, and pinning it would pretend otherwise.
+
+### 3. Boot order: label, load, bind, enforce
+
+`nilinit` now does exactly this, and refuses the boot at each failed step:
+
+1. if `selinuxfs` is absent, log and continue (a kernel without SELinux is a
+   build/harness problem, not something to fake);
+2. if a policy is shipped, run `nilselinux label --root / --contexts …`
+   **before any policy exists** — at that point `setxattr(security.selinux)` is
+   a kernel capability, not a policy decision;
+3. load `policy.33`;
+4. write `system_u:system_r:init_t` to `/proc/self/attr/current` and read it
+   back;
+5. set `enforce=1` and read it back.
+
+A missing labeler, a failed label, a failed load, a failed bind or a failed
+enforce stops the boot. There is no "continue permissive" path.
+
+### 4. The labeler is a tool, not a build-time promise
+
+`tools/nilselinux` walks a mounted rootfs and applies the generated
+`file_contexts` before the policy is active. It supports exactly the spec forms
+this policy emits (`/exact/path` and `/tree(/.*)?`), picks the most specific
+match, is idempotent (it reads the existing xattr first), and **reports and
+skips** any other regex instead of guessing. `/proc`, `/sys` and `/selinux` are
+skipped; `/dev`, `/run` and `/data` are labeled from the same file.
+
+This is an initramfs bring-up answer. A device with a persistent root filesystem
+still needs offline labeling (`setfiles`) or a `restorecon`-equivalent pass; the
+labeler is cheap enough for an ephemeral rootfs and would be the wrong tool to
+run over a multi-gigabyte `/data` on every boot.
+
+### 5. Policy changes this forced
+
+All are source-derived from the kernel's own refusals and AVC output:
+
+- `process` gains `dyntransition` and `setcurrent` (kernel requirement);
+- `kernel_t` gets a `system_r` role and the `security` SID is `object_r`
+  (`invalid security context` otherwise);
+- a `fd` class with `use`, and a rule for the inherited console descriptor;
+- `kernel_t` → `init_t` `setcurrent`/`dyntransition`;
+- selinuxfs (`security_t`) search/write for `kernel_t`/`init_t`, and the
+  `/proc/self` entries PID 1 reads back.
+
+## Alternatives considered
+
+- **Use the Alpine kernel and skip the probe.** Rejected: it has no SELinux; a
+  claim without a boot is the exact failure mode this project is removing.
+- **Make the `kernel` SID's context `init_t`.** It avoids `setcon`, but gives
+  every kernel thread `init_t`, which is worse than one explicit transition.
+- **Keep PID 1 as `kernel_t` and grant it everything.** Rejected: that erases
+  the boundary the policy exists for.
+- **Rely on `setfiles` from policycoreutils in the image.** It is absent from
+  musl/initramfs and the image ships no such tool; the labeler covers the
+  subset this policy emits.
+
+## Consequences
+
+- "SELinux is enforcing" now has both a probe log and a boot log. A compiling
+  policy, a shipped binary or a green unit test is still not enough.
+- The green boot is an initramfs boot with the current supervised set. Most
+  daemons have no domain yet and therefore run as `init_t`; the zero-AVC result
+  proves the policy and boot path, not per-service confinement.
+- `rootfstype=tmpfs` is required for the QEMU initramfs: the default `rootfs`
+  (ramfs) does not support `security.selinux` xattrs, so labeling cannot work
+  there. A device root filesystem (ext4) uses `fs_use_xattr` and needs an
+  offline labeling or restorecon pass instead.
+- The kernel build is a separate, slow prerequisite. CI must build or cache it;
+  the harness skips with instructions when it is absent, and the SELinux
+  workflow uses `--require-ready`/`--require-zero-avc` where the kernel exists.
+- Remaining, explicitly not claimed: a device rootfs labeled on disk, per-app
+  MCS categories, a domain for every shipped service, SELinux policy for
+  audio/camera/telephony/Bluetooth/shell/package-manager/SoftBus/Android, and
+  any hardware validation.

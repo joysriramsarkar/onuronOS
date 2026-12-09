@@ -86,6 +86,7 @@ How will the decision be tested or falsified?
 | [ADR-0038](./0038-wayland-touch-grab.md) | wl_touch Delivery and the Implicit Touch Grab | Accepted | 2026-12-09 |
 | [ADR-0039](./0039-boot-integrity-scope.md) | Boot Integrity Is Not Verified Boot | Accepted | 2026-12-09 |
 | [ADR-0040](./0040-inputd-wayland-bridge.md) | inputd → Wayland Input Bridge and the Geometry Contract | Accepted | 2026-12-09 |
+| [ADR-0041](./0041-selinux-enforcing-boot.md) | SELinux Enforcing Boot: Kernel Contract, Labeling Order, PID 1 | Accepted | 2026-12-09 |
 
 Do not use ADRs to silently override the canonical architecture. A decision that
 changes a fixed architectural choice requires explicit maintainer approval.

@@ -816,12 +816,39 @@ has a real `classorder`, `system_u`/`system_r`/`object_r`, `kernel`/`security`/
 plus `nild_t`/`inputd_t`/`netd_t`/`powerd_t`/`nilkeyd_t` with exec transitions
 and generated `file_contexts`. Rules:
 
-- Grants are source-derived, not AVC-derived: there has been **no enforcing
-  boot**, no `setfiles` over the rootfs, and the image still passes
-  `onuron.selinux=off`. Do not describe the policy as enforced.
+- Grants are source-derived, not AVC-derived. The **kernel contract is proven**
+  (`build/selinux-probe.py` with a `build/selinux/build-selinux-kernel.sh`
+  kernel: `selinuxfs` mount, `policy.33` load, PID 1 → `init_t`, `enforce=1`,
+  rootfs+tmpfs `security.selinux` xattr), and the **QEMU initramfs boots
+  enforcing with zero AVCs** (`build/qemu-selinux-test.py --require-zero-avc`:
+  334 labels, `enforce=1`, 24 services, core healthy). Do not extend that to a
+  physical device or to per-service confinement: most daemons still have no
+  domain and run as `init_t`. The pinned Alpine kernel has no SELinux
+  (`selinuxfs_mount=FAIL errno=19`), and the QEMU root must be
+  `rootfstype=tmpfs` because the default ramfs root cannot store
+  `security.selinux` xattrs.
+- Boot order is label → load → setcon → enforce, all fail-closed in `nilinit`.
+  Labeling (`tools/nilselinux`) must run **before** the policy exists; after
+  load the kernel gives PID 1 `kernel_t`, so `nilinit` writes
+  `system_u:system_r:init_t` (no `:s0`: non-MLS canonical contexts have no
+  level) to `/proc/self/attr/current` and reads it back before `enforce=1`.
+- The kernel rejects a policy without `process dyntransition`; `kernel_t` needs
+  a `system_r` role and the `security` SID is `object_r`. An inherited console
+  fd keeps its open-time `rootfs_t` SID, which is why `init_t` has a narrow
+  chr_file rule — relabeling the inode cannot fix an already-open fd.
+- The labeler must label **every** inode on an `fs_use_xattr` filesystem: a
+  missing xattr means `unlabeled_t`, not the filesystem default. `nilinit`
+  passes `--default system_u:object_r:rootfs_t` for files no rule names. The
+  default ramfs root has **no** xattr support, so the QEMU boot uses
+  `rootfstype=tmpfs`; devtmpfs is `fs_use_trans`, so the nodes that matter are
+  labelled by `genfscon` (`/console`, `/kmsg`, `/null`, `/input`) and an
+  inode first touched before the policy load keeps its pre-policy label.
+  Anonymous pipes need a `genfscon pipefs` entry or a daemon's stdout becomes
+  an `unlabeled_t` denial loop.
 - No unconfined user/role/domain, no `allow *`, no permissive domain.
   `secilc` rejects more than 32 permissions in one class, which is why
-  `capability` and `capability2` are split.
+  `capability` and `capability2` are split. A boot that fails labeling, load,
+  setcon or enforce must stop, never continue permissive.
 - Adding a domain means adding its `filecon`, its `typetransition` and an
   entrypoint rule; a service with no domain is a known gap, not an allowed one.
 - MCS/MLS is `s0` only because per-app categories do not exist yet.

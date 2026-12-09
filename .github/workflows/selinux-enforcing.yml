@@ -1,0 +1,72 @@
+name: SELinux Enforcing Boot
+
+# Builds (or restores from cache) a SELinux-enabled kernel, packages the real
+# initramfs, and requires an enforcing boot with zero AVC denials
+# (build/qemu-selinux-test.py --require-zero-avc, ADR-0041).
+#
+# The kernel build is the slow part, so it is cached by the build script's
+# content. A cache miss costs a full Linux build; a hit only packages the image
+# and boots it.
+on:
+  push:
+    branches: [ "main", "test" ]
+    paths:
+      - "security/selinux/**"
+      - "tools/nilselinux/**"
+      - "nilinit/**"
+      - "build/selinux/**"
+      - "build/selinux-probe.py"
+      - "build/qemu-selinux-test.py"
+      - ".github/workflows/selinux-enforcing.yml"
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - "security/selinux/**"
+      - "tools/nilselinux/**"
+      - "nilinit/**"
+      - "build/selinux/**"
+      - "build/selinux-probe.py"
+      - "build/qemu-selinux-test.py"
+      - ".github/workflows/selinux-enforcing.yml"
+  workflow_dispatch:
+
+jobs:
+  enforcing-boot:
+    name: Enforcing boot gate (zero AVC)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build and boot dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison flex bc libelf-dev libssl-dev m4 xz-utils \
+            qemu-system-x86 policycoreutils secilc musl-tools
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache SELinux kernel
+        id: kernel-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/kbuild/selinux/bzImage
+          key: selinux-kernel-${{ hashFiles('build/selinux/build-selinux-kernel.sh') }}
+
+      - name: Build SELinux kernel (cache miss)
+        if: steps.kernel-cache.outputs.cache-hit != 'true'
+        run: bash build/selinux/build-selinux-kernel.sh
+
+      - name: Verify the kernel contract
+        run: python3 build/selinux-probe.py --kernel "$HOME/kbuild/selinux/bzImage" --require-ready
+
+      - name: Build the userspace and image
+        run: |
+          cargo build --release --target x86_64-unknown-linux-musl --workspace
+          python3 build/mkinitramfs.py
+
+      - name: Enforcing boot with zero AVC denials
+        run: python3 build/qemu-selinux-test.py --kernel "$HOME/kbuild/selinux/bzImage" --require-zero-avc

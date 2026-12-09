@@ -288,8 +288,8 @@ simulated = false
 [[entries]]
 name = "SELinux Policy (minimal CIL)"
 tier = "experimental"
-details = "CIL policy compiles with secilc into policy.33 (classorder, system_u/system_r/object_r, kernel/security/unlabeled SIDs, ext4/tmpfs/devtmpfs/devpts/rootfs/proc/sysfs/selinuxfs labeling); init_t plus nild/inputd/netd/powerd/nilkeyd domains, exec transitions, generated file_contexts, and compile-time neverallow checks. No enforcing boot, no rootfs setfiles, image still uses onuron.selinux=off"
-evidence = ["security/selinux/policy/", "security/selinux/build.sh", "build/test_selinux_policy.py", "docs/adr/0031-selinux-minimal-policy.md"]
+details = "CIL policy compiles with secilc into policy.33 (classorder with capability/capability2 split, process dyntransition/setcurrent, fd use, system_u/system_r/object_r roles, kernel/security/unlabeled SIDs, rootfs/tmpfs/ext4/etc labeling); init_t plus nild/inputd/netd/powerd/nilkeyd domains, exec transitions, generated file_contexts and neverallow checks. Kernel contract proven by build/selinux-probe.py on a 6.6.110 kernel built by build/selinux/build-selinux-kernel.sh: selinuxfs mounts, policy.33 loads, PID 1 binds kernel_t -> init_t, enforce=1, security.selinux xattrs work on rootfs and tmpfs. tools/nilselinux labels the rootfs before policy load; nilinit fails closed on labeling/load/setcon/enforce. QEMU initramfs enforcing boot proven by build/qemu-selinux-test.py --require-zero-avc: 334 labels, policy loaded, PID 1 init_t, enforce=1, 24 services active, core healthy, zero AVC denials. Caveats: most daemons have no domain yet and run as init_t; the default ramfs root has no xattr support so the QEMU boot uses rootfstype=tmpfs; 297 unmatched files get the explicit rootfs_t default; no device root filesystem, MCS/per-app categories, or physical hardware"
+evidence = ["security/selinux/policy/", "security/selinux/build.sh", "tools/nilselinux/", "build/selinux-probe.py", "build/selinux/build-selinux-kernel.sh", "build/qemu-selinux-test.py", "docs/adr/0041-selinux-enforcing-boot.md", "docs/evidence/selinux/kernel-contract.md"]
 simulated = false
 integration = "none"
 hardware = "none"

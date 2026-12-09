@@ -22,11 +22,13 @@
 ;; declaration names the kernel permission set.
 ;; ---------------------------------------------------------------------------
 (classorder
-  (process file dir lnk_file chr_file fifo_file sock_file
-   unix_stream_socket unix_dgram_socket filesystem capability capability2 security))
+  (process file dir lnk_file chr_file fifo_file sock_file fd
+   unix_stream_socket unix_dgram_socket netlink_socket netlink_route_socket tcp_socket udp_socket node netif
+   filesystem capability capability2 security))
 
 (class process
-  (fork transition sigchld sigkill signal getsched setsched))
+  (fork transition sigchld sigkill signal getsched setsched dyntransition
+   setcurrent noatsecure rlimitinh siginh))
 
 (class file
   (ioctl read write open getattr setattr create unlink rename execute
@@ -41,16 +43,33 @@
 
 (class fifo_file (read write open getattr))
 
+(class fd (use))
+
 (class sock_file
   (ioctl read write open getattr setattr create unlink rename lock append map))
 
 (class unix_stream_socket
-  (create bind connect listen accept read write getattr setattr shutdown))
+  (create bind connect connectto listen accept read write getattr setattr
+   getopt setopt shutdown))
 
 (class unix_dgram_socket
-  (create bind connect read write getattr setattr sendto recvfrom))
+  (create bind connect read write getattr setattr sendto recvfrom name_bind))
 
-(class filesystem (mount remount unmount getattr))
+(class netlink_socket (create bind connect read write getattr setattr sendto recvfrom))
+(class netlink_route_socket (create bind connect read write getattr setattr sendto recvfrom nlmsg_read nlmsg_write))
+
+(class tcp_socket
+  (create bind connect listen accept read write getattr setattr shutdown name_bind))
+
+(class udp_socket
+  (create bind connect read write getattr setattr shutdown sendto recvfrom
+   name_bind node_bind getopt setopt))
+
+;; Labeled networking: the kernel checks bind/connect against the address SID.
+(class node (bind connect sendto recvfrom name_bind))
+(class netif (ingress egress))
+
+(class filesystem (mount remount unmount getattr associate))
 
 (class capability
   (chown dac_override dac_read_search fowner fsetid kill setgid setuid
@@ -95,15 +114,21 @@
 (sid kernel)
 (sid security)
 (sid unlabeled)
-(sidorder (kernel security unlabeled))
+(sid node)
+(sid netif)
+(sidorder (kernel security unlabeled node netif))
 (sidcontext kernel (system_u system_r kernel_t ((s0) (s0))))
-(sidcontext security (system_u system_r security_t ((s0) (s0))))
+(sidcontext security (system_u object_r security_t ((s0) (s0))))
 (sidcontext unlabeled (system_u object_r unlabeled_t ((s0) (s0))))
+(sidcontext node (system_u object_r node_t ((s0) (s0))))
+(sidcontext netif (system_u object_r netif_t ((s0) (s0))))
 
 ;; ---------------------------------------------------------------------------
 ;; Core types.
 ;; ---------------------------------------------------------------------------
 (type kernel_t)
+(roletype system_r kernel_t)
+(roletype object_r kernel_t)
 (type security_t)
 (type unlabeled_t)
 (type rootfs_t)
@@ -125,6 +150,13 @@
 (type kmsg_t)
 (type console_t)
 
+;; Anonymous pipes live on pipefs, which has no mount point but does have a
+;; genfs entry in refpolicy-style policies; without it every pipe write is an
+;; unlabeled_t denial (and a service's stdout becomes a denial loop).
+(type pipe_t)
+(type node_t)
+(type netif_t)
+
 ;; Every non-domain type is owned by object_r.
 (roletype object_r security_t)
 (roletype object_r unlabeled_t)
@@ -136,6 +168,9 @@
 (roletype object_r sysfs_t)
 (roletype object_r fs_t)
 (roletype object_r nilos_etc_t)
+(roletype object_r pipe_t)
+(roletype object_r node_t)
+(roletype object_r netif_t)
 (roletype object_r nilos_run_t)
 (roletype object_r nilos_data_t)
 (roletype object_r nilos_user_data_t)
@@ -155,11 +190,23 @@
 ;;   and ext4 for /data.
 ;; ---------------------------------------------------------------------------
 (fsuse xattr ext4 (system_u object_r fs_t ((s0) (s0))))
+;; The initramfs root is mounted as "rootfs" even when it is tmpfs-backed, and
+;; its labels are applied by tools/nilselinux before the policy loads.
+(fsuse xattr rootfs (system_u object_r rootfs_t ((s0) (s0))))
 (fsuse trans tmpfs (system_u object_r tmpfs_t ((s0) (s0))))
 (fsuse trans devtmpfs (system_u object_r device_t ((s0) (s0))))
 (fsuse trans devpts (system_u object_r devpts_t ((s0) (s0))))
 
 (genfscon rootfs / (system_u object_r rootfs_t ((s0) (s0))))
+(genfscon pipefs / (system_u object_r pipe_t ((s0) (s0))))
+;; devtmpfs is fs_use_trans (no xattr labels), so the nodes nilinit and the
+;; daemons actually use are labelled by path.
+(genfscon devtmpfs / (system_u object_r device_t ((s0) (s0))))
+(genfscon devtmpfs /console (system_u object_r console_t ((s0) (s0))))
+(genfscon devtmpfs /ttyS0 (system_u object_r console_t ((s0) (s0))))
+(genfscon devtmpfs /kmsg (system_u object_r kmsg_t ((s0) (s0))))
+(genfscon devtmpfs /null (system_u object_r devnull_t ((s0) (s0))))
+(genfscon devtmpfs /input (system_u object_r input_dev_t ((s0) (s0))))
 (genfscon proc / (system_u object_r proc_t ((s0) (s0))))
 (genfscon sysfs / (system_u object_r sysfs_t ((s0) (s0))))
 (genfscon selinuxfs / (system_u object_r security_t ((s0) (s0))))

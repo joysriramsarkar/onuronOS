@@ -1,0 +1,87 @@
+"""Unit tests for the SELinux probe/harness parsers (no QEMU needed)."""
+import importlib.util
+import os
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load(name, filename):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(HERE, filename))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+probe = load("selinux_probe", "selinux-probe.py")
+harness = load("qemu_selinux_test", "qemu-selinux-test.py")
+
+
+class ProbeParsingTests(unittest.TestCase):
+    def test_ready_is_success(self):
+        text = (
+            "PROBE: selinuxfs_mount=OK\n"
+            "PROBE: policyvers=OK:policyvers=33\n"
+            "PROBE: xattr_tmpfs=OK:u:object_r:nilos_etc_t:s0\n"
+            "PROBE: xattr_rootfs=OK:u:object_r:nilos_etc_t:s0\n"
+            "PROBE: policy_load=OK\n"
+            "PROBE: enforce=OK:enforce=1\n"
+            "PROBE: VERDICT=READY\n"
+        )
+        parsed = probe.parse_probe_output(text)
+        self.assertEqual(probe.classify(parsed)[0], probe.EXIT_READY)
+
+    def test_enodev_is_skip_unless_required(self):
+        text = "PROBE: selinuxfs_mount=FAIL:errno=19:No such device\nPROBE: VERDICT=NO_SELINUX\n"
+        parsed = probe.parse_probe_output(text)
+        self.assertEqual(probe.classify(parsed)[0], probe.EXIT_SKIP)
+        self.assertEqual(probe.classify(parsed, require_ready=True)[0], probe.EXIT_NOT_READY)
+
+    def test_load_failure_is_a_failure_not_a_skip(self):
+        text = (
+            "PROBE: selinuxfs_mount=OK\n"
+            "PROBE: policy_load=FAIL:write errno=22:Invalid argument\n"
+            "PROBE: VERDICT=LOAD_FAILED\n"
+        )
+        parsed = probe.parse_probe_output(text)
+        self.assertEqual(probe.classify(parsed)[0], probe.EXIT_NOT_READY)
+
+
+class HarnessParsingTests(unittest.TestCase):
+    SERIAL = """\
+[   OK   ] SELinux file contexts applied: label labeled=42 unchanged=0 unmatched=7 failed=0
+[   OK   ] SELinux binary policy successfully committed to kernel (/sys/fs/selinux/load)
+[   OK   ] SELinux policy active and verified in enforcing mode (enforce=1)
+audit: type=1400 audit(1.2:3): avc:  denied  { read open } for pid=12 comm="nild" name="services.toml" scontext=u:r:nild_t:s0 tcontext=u:object_r:nilos_etc_t:s0 tclass=file
+[   OK   ] Onuron OS boot completed in 812.00 ms (3 services active, core services verified healthy)
+"""
+
+    def test_extracts_labels_policy_enforce_and_boot(self):
+        parsed = harness.parse_serial(self.SERIAL)
+        self.assertEqual(parsed["labels"]["labeled"], 42)
+        self.assertEqual(parsed["labels"]["unmatched"], 7)
+        self.assertTrue(parsed["policy_loaded"])
+        self.assertTrue(parsed["enforcing"])
+        self.assertTrue(parsed["boot_complete"])
+
+    def test_groups_avc_denials_by_source_target_class_and_perms(self):
+        parsed = harness.parse_serial(self.SERIAL)
+        self.assertEqual(len(parsed["avcs"]), 1)
+        avc = parsed["avcs"][0]
+        self.assertEqual(avc["source"], "u:r:nild_t:s0")
+        self.assertEqual(avc["target"], "u:object_r:nilos_etc_t:s0")
+        self.assertEqual(avc["class"], "file")
+        self.assertEqual(set(avc["perms"]), {"read", "open"})
+        summary = harness.summarise_avcs(parsed["avcs"] + parsed["avcs"])
+        self.assertEqual(summary[0][1], 2)
+
+    def test_missing_selinuxfs_is_recognised(self):
+        parsed = harness.parse_serial(
+            "[ INFO ] SELinux filesystem not present at /sys/fs/selinux/load (kernel disabled or not mounted)\n"
+        )
+        self.assertTrue(parsed["selinuxfs_absent"])
+        self.assertFalse(parsed["policy_loaded"])
+
+
+if __name__ == "__main__":
+    unittest.main()
