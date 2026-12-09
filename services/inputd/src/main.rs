@@ -3,6 +3,11 @@
 // recognizes touch gestures (Tap, DoubleTap, LongPress, Swipe, Drag, Pinch), and broadcasts over IPC.
 
 use nilprotocol::{Frame, MessageType};
+
+// One canonical event model, owned by the shared contract crate. Re-exported
+// here so every consumer of this daemon (and its tests) names the same types
+// the wire actually carries (ADR-0040).
+pub use nilprotocol::{InputEvent, SwipeDirection};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -37,73 +42,6 @@ pub const ABS_MT_TOUCH_MAJOR: u16 = 0x30;
 pub const ABS_MT_POSITION_X: u16 = 0x35;
 pub const ABS_MT_POSITION_Y: u16 = 0x36;
 pub const ABS_MT_TRACKING_ID: u16 = 0x39;
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub enum SwipeDirection {
-    Left,
-    Right,
-    Up,
-    Down,
-}
-
-/// High-level Unified Input Event for Onuron OS
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(tag = "type")]
-pub enum InputEvent {
-    // Raw Touch
-    TouchDown {
-        id: u32,
-        x: f32,
-        y: f32,
-    },
-    TouchMove {
-        id: u32,
-        x: f32,
-        y: f32,
-    },
-    TouchUp {
-        id: u32,
-    },
-
-    // High-Level Gestures
-    Tap {
-        x: f32,
-        y: f32,
-    },
-    DoubleTap {
-        x: f32,
-        y: f32,
-    },
-    LongPress {
-        x: f32,
-        y: f32,
-    },
-    Swipe {
-        direction: SwipeDirection,
-        velocity: f32,
-    },
-    Drag {
-        x: f32,
-        y: f32,
-        dx: f32,
-        dy: f32,
-    },
-    MultiTouchPinch {
-        center_x: f32,
-        center_y: f32,
-        scale: f32,
-    },
-
-    // Hardware Keys
-    KeyDown {
-        code: u32,
-        name: String,
-    },
-    KeyUp {
-        code: u32,
-        name: String,
-    },
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScreenRotation {
@@ -456,13 +394,35 @@ pub fn key_name(code: u16) -> &'static str {
 
 pub fn handle_ipc_request(
     frame: &Frame,
-    _tracker: &Arc<Mutex<MultiTouchTracker>>,
+    tracker: &Arc<Mutex<MultiTouchTracker>>,
     event_queue: &Arc<Mutex<VecDeque<InputEvent>>>,
     allow_injection: bool,
 ) -> Frame {
     let msg_type = MessageType::from(frame.message_type);
     match msg_type {
         MessageType::Ping => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
+        MessageType::InputGeometryRequest => {
+            // The tracker owns the display size every emitted coordinate is
+            // already expressed in. Answering from it (rather than a constant)
+            // is the geometry contract a consumer needs to scale correctly.
+            let (width, height) = {
+                let tracker = tracker.lock().unwrap_or_else(|e| e.into_inner());
+                tracker.dimensions()
+            };
+            let payload = nilprotocol::InputGeometryPayload { width, height };
+            Frame::with_json(
+                MessageType::InputGeometryResponse,
+                frame.request_id,
+                &payload,
+            )
+            .unwrap_or_else(|_| {
+                Frame::new(
+                    MessageType::ErrorResponse,
+                    frame.request_id,
+                    b"encode error".to_vec(),
+                )
+            })
+        }
         MessageType::ServiceStatusRequest => {
             let payload = nilprotocol::ServiceStatusPayload {
                 service_name: "inputd".to_string(),
@@ -852,5 +812,23 @@ mod tests {
             }
             other => panic!("Expected TouchDown, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_geometry_request_returns_tracker_dimensions() {
+        // A consumer scales inputd coordinates by asking for this instead of
+        // assuming the daemon's display size (ADR-0040).
+        let tracker = Arc::new(Mutex::new(new_tracker(720.0, 1280.0)));
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+
+        let req = Frame::new(MessageType::InputGeometryRequest, 11, vec![]);
+        let resp = handle_ipc_request(&req, &tracker, &queue);
+        assert_eq!(
+            resp.message_type,
+            u16::from(MessageType::InputGeometryResponse)
+        );
+        let geometry: nilprotocol::InputGeometryPayload = resp.parse_json().unwrap();
+        assert_eq!(geometry.width, 720.0);
+        assert_eq!(geometry.height, 1280.0);
     }
 }
