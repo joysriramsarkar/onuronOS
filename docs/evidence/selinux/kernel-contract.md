@@ -81,33 +81,56 @@ on the kernel above with `rootfstype=tmpfs` (the default ramfs root has no
 
 ```
 $ python3 build/qemu-selinux-test.py --kernel ~/kbuild/selinux/bzImage \
-      --require-zero-avc
-  labels      labeled=334 unchanged=0 unmatched=297 failed=0
+      --require-zero-avc --require-domains
+  labels      labeled=334 unchanged=0 unmatched=291 failed=0
   policy      loaded
   enforce     1
   userspace   reached
   AVC denials 0
-[   OK   ] Onuron OS boot completed in 1810.15 ms
+  domains     23 service(s) self-reported
+    audiod       system_u:system_r:audiod_t
+    btd          system_u:system_r:btd_t
+    camerad      system_u:system_r:camerad_t
+    netd         system_u:system_r:netd_t
+    nilbus       system_u:system_r:nilbus_t
+    nild         system_u:system_r:nild_t
+    nilkeyd      system_u:system_r:nilkeyd_t
+    nilshell     system_u:system_r:nilshell_t
+    powerd       system_u:system_r:powerd_t
+    telephonyd   system_u:system_r:telephonyd_t
+    ...          (13 more services reported init_t)
+[   OK   ] Onuron OS boot completed in 12009 ms
            (24 services active, core services verified healthy)
 [OK] enforcing boot proven with zero unexpected AVC denials
+[OK] every expected service reported its own SELinux domain
 ```
+
+Each service writes the context it is running in into its readiness marker
+(`nilsd::notify_ready`, `selinux=`), and the harness compares the reported
+domain with the expected one. PID 1 never reads `/proc/<pid>/attr/current`, so
+proving the transition does not require `ptrace` over the domain being checked.
 
 What this proves: the image labels itself before loading the policy, loads
 `policy.33`, binds PID 1 to `init_t`, switches to enforcing, starts the
 supervised set, and completes the boot without an AVC denial **for this
-policy**.
+policy**, with 10 services observed in their own domains rather than assumed.
 
-What it does not prove: full per-service confinement (the seven core services
-and `inputd` have domains; the remaining supervised daemons still run as
-`init_t`), a device root filesystem, MCS categories, or any physical hardware.
-The 294 "unmatched" files received the explicit default `rootfs_t` label rather
-than a per-path type.
+What it does not prove: full per-service confinement (13 reporting services ran
+as `init_t`; several eager daemons do not write a readiness marker and are not
+in the report at all), socket activation under SELinux (the activated listener
+is `init_t`-labeled; the boot gate starts those services through a test hook),
+cross-domain IPC (no `connectto`/`accept` peer rules exist), a device root
+filesystem, MCS categories, or any physical hardware. The 291 "unmatched" files
+received the explicit default `rootfs_t` label rather than a per-path type.
 
 ## What remains
 
-- A domain for each remaining supervised daemon (the seven core services plus
-  `inputd` are confined; the rest still run as `init_t`).
-- Per-app MCS categories and a domain for `nilshell`/`nilpkg`/SoftBus/Android.
+- A domain for each remaining supervised daemon (10 are confined and observed;
+  the rest still run as `init_t`).
+- Per-service socket labels (`setsockcreate` before `bind`) plus explicit
+  accept/connect peer rules, and `LISTEN_FDS` handling in `camerad`, `btd` and
+  `nilandroidd`; today the activated listener carries `init_t`.
+- Per-app MCS categories and a domain for `nilpkg`/`nilupd`/media/Android.
 - Offline labeling or restorecon for a persistent device root filesystem.
 - An enforcing boot on a physical OnePlus 6T (no device has run this).
 

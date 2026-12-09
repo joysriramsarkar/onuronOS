@@ -812,22 +812,42 @@ SDM845 phone: the DTB, partition layout and bootloader policy are per-device.
 `security/selinux/policy/*.cil` compiles with `secilc` into `policy.33`
 (`build.sh --check` prints the size and hash; it is deterministic). The policy
 has a real `classorder`, `system_u`/`system_r`/`object_r`, `kernel`/`security`/
-`unlabeled` SIDs, `fsuse`/`genfscon` for the mounted filesystems, and `init_t`
-plus `nild_t`/`inputd_t`/`netd_t`/`powerd_t`/`nilkeyd_t` with exec transitions
-and generated `file_contexts`. Rules:
+`unlabeled` SIDs, `fsuse`/`genfscon` for the mounted filesystems, and domains
+for `init`, `nild`, `inputd`, `netd`, `powerd`, `nilkeyd`, `audiod`, `nilbus`,
+`nilshell`, `camerad`, `telephonyd` and `btd` with exec transitions and
+generated `file_contexts`. Rules:
 
 - Grants are source-derived, not AVC-derived. The **kernel contract is proven**
   (`build/selinux-probe.py` with a `build/selinux/build-selinux-kernel.sh`
   kernel: `selinuxfs` mount, `policy.33` load, PID 1 → `init_t`, `enforce=1`,
   rootfs+tmpfs `security.selinux` xattr), and the **QEMU initramfs boots
-  enforcing with zero AVCs** (`build/qemu-selinux-test.py --require-zero-avc`:
-  334 labels, `enforce=1`, 24 services, core healthy). Do not extend that to a
-  physical device or to full per-service confinement: the seven core services
-  and `inputd` have domains, the remaining supervised daemons still run as
-  `init_t`. The pinned Alpine kernel has no SELinux
+  enforcing with zero AVCs** (`build/qemu-selinux-test.py --require-zero-avc
+  --require-domains`: 334 labels, `enforce=1`, 24 services, core healthy, 10
+  services reporting their own domain). Do not extend that to a physical device
+  or to full per-service confinement: 13 reporting services still run as
+  `init_t`, several daemons write no readiness marker, and socket activation and
+  cross-domain IPC are unproven. The pinned Alpine kernel has no SELinux
   (`selinuxfs_mount=FAIL errno=19`), and the QEMU root must be
   `rootfstype=tmpfs` because the default ramfs root cannot store
   `security.selinux` xattrs.
+- **A domain is observed, not assumed.** Each service writes the context it is
+  really running in into its readiness marker (`nilsd::notify_ready`,
+  `selinux=`), and `onuron.selinux_report=1` makes nilinit log
+  `SELinux service domain: <name>=<context>`. Do not "prove" a transition by
+  reading `/proc/<pid>/attr/current` (that needs `ptrace` over the domain being
+  checked) or by pointing at a zero-AVC boot: executing an unlabeled binary from
+  `init_t` is allowed and silent. Socket-activated services never run during a
+  boot, so the gate starts them with `onuron.start_services=<names>`; that hook
+  starts them *without* the activation fd, because the listener PID 1 binds
+  carries `init_t` (`avc: denied { read write } ... tcontext=init_t
+  tclass=unix_stream_socket`). Per-service socket labels and accept/connect peer
+  rules are the open task; `camerad`, `btd` and `nilandroidd` also still ignore
+  `LISTEN_FDS` and rebind, which drops the first activation connection.
+- **One mutex guard per `println!`.** `btd` hung in its first real start because
+  `manager.lock().unwrap()` appeared twice in one `println!`; the temporary
+  guard lives to the end of the statement, so the second lock deadlocked. A
+  never-started socket-activated daemon can carry a startup deadlock for a long
+  time — the boot gate that starts it is what found this.
 - Boot order is label → load → setcon → enforce, all fail-closed in `nilinit`.
   Labeling (`tools/nilselinux`) must run **before** the policy exists; after
   load the kernel gives PID 1 `kernel_t`, so `nilinit` writes

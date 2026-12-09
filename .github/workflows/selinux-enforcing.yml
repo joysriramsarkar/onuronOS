@@ -4,6 +4,11 @@ name: SELinux Enforcing Boot
 # initramfs, and requires an enforcing boot with zero AVC denials
 # (build/qemu-selinux-test.py --require-zero-avc, ADR-0041).
 #
+# The gate also reads back the domain each confined service reports into its
+# readiness marker (--require-domains): a service that silently stayed in
+# `init_t` fails the job instead of being assumed confined because the policy
+# text mentions it.
+#
 # The kernel build is the slow part, so it is cached by the build script's
 # content. A cache miss costs a full Linux build; a hit only packages the image
 # and boots it.
@@ -14,6 +19,10 @@ on:
       - "security/selinux/**"
       - "tools/nilselinux/**"
       - "nilinit/**"
+      - "services/**"
+      - "shell/**"
+      - "softbus/**"
+      - "runtime/**"
       - "build/selinux/**"
       - "build/selinux-probe.py"
       - "build/qemu-selinux-test.py"
@@ -24,6 +33,10 @@ on:
       - "security/selinux/**"
       - "tools/nilselinux/**"
       - "nilinit/**"
+      - "services/**"
+      - "shell/**"
+      - "softbus/**"
+      - "runtime/**"
       - "build/selinux/**"
       - "build/selinux-probe.py"
       - "build/qemu-selinux-test.py"
@@ -69,4 +82,4 @@ jobs:
           python3 build/mkinitramfs.py
 
       - name: Enforcing boot with zero AVC denials
-        run: python3 build/qemu-selinux-test.py --kernel "$HOME/kbuild/selinux/bzImage" --require-zero-avc
+        run: python3 build/qemu-selinux-test.py --kernel "$HOME/kbuild/selinux/bzImage" --require-zero-avc --require-domains

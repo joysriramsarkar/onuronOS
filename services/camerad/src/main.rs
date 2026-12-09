@@ -570,6 +570,7 @@ fn main() {
         let _ = fs::remove_file(&sock_path);
         if let Ok(listener) = UnixListener::bind(&sock_path) {
             println!("[camerad] Listening for IPC at {}", sock_path.display());
+            let _ = nilsd::notify_ready("camerad", Some(CAMERA_SOCK_PATH));
             let mgr = Arc::clone(&manager);
             thread::spawn(move || {
                 let policy = nilsd::auth::load_default_policy();

@@ -5,11 +5,15 @@
 Accepted. The **kernel contract is proven** (`build/selinux-probe.py`:
 `selinuxfs` mounts, `policy.33` loads, `enforce=1`, `security.selinux` xattrs on
 rootfs and tmpfs), and the **product QEMU initramfs boots enforcing with zero
-AVC denials** (`build/qemu-selinux-test.py --require-zero-avc`: 24 services
-active, core services healthy, `enforce=1`, 0 denials). All seven core services
-(`nild`, `nilkeyd`, `nilbus`, `netd`, `audiod`, `powerd`, `nilshell`) plus
-`inputd` run in their own domains; the remaining non-core daemons still run as
-`init_t`. No physical device has booted it.
+AVC denials** (`build/qemu-selinux-test.py --require-zero-avc --require-domains`:
+24 services active, core services healthy, `enforce=1`, 0 denials, and 10
+services reporting their own domain). Ten services are observed confined -- the
+seven core services (`nild`, `nilkeyd`, `nilbus`, `netd`, `audiod`, `powerd`,
+`nilshell`) plus `camerad`, `telephonyd` and `btd`, the last three started by
+the boot gate's test hook because they are socket-activated. `inputd` has a
+domain but is never started in a boot, so it is not in that count. The other
+supervised daemons still run as `init_t` and the boot log says so. No physical
+device has booted it.
 
 ## Context
 
@@ -110,6 +114,48 @@ All are source-derived from the kernel's own refusals and AVC output:
 - selinuxfs (`security_t`) search/write for `kernel_t`/`init_t`, and the
   `/proc/self` entries PID 1 reads back.
 
+### 6. A domain is observed, not assumed
+
+A file context plus a `typetransition` is not proof that a service changed
+domain. Two ways to check it from PID 1 were rejected:
+
+- reading `/proc/<pid>/attr/current` needs `ptrace` permission over the target
+  domain, which would undo the confinement being proven;
+- inferring from "the binary is labeled and the boot has no AVC" is wrong:
+  executing an unlabeled binary from `init_t` is allowed and produces no denial,
+  so a silently missing context would look exactly like a working transition.
+
+Instead each service writes the context it is **actually running in** into its
+own readiness marker (`nilsd::notify_ready` gains a `selinux=` line, read from
+`/proc/self/attr/current`), and `onuron.selinux_report=1` makes nilinit read the
+markers back and log `SELinux service domain: <name>=<context>`. The harness
+then compares those lines with the expected domains (`--require-domains`).
+
+Two test-only boot hooks exist for this, exactly as with `onuron.soak_secs`:
+`onuron.selinux_report=1` (read the markers) and `onuron.start_services=<names>`
+(start socket-activated services eagerly). A lazy service never runs during a
+boot, so without the second hook its domain would be a claim rather than an
+observation. Product boots stay lazy.
+
+### 7. What the first real run found
+
+- **A socket-activated service does not run at boot at all.** `camerad`,
+  `telephonyd`, `btd`, `nilupd`, `notifyd`, `nilimed`, `nilttsd`, `nilandroidd`
+  and `inputd` are started on demand. A zero-AVC boot says nothing about them,
+  which is why the domain report needed the start hook.
+- **`btd` hung on startup.** Its banner printed and then it stopped forever:
+  three `manager.lock()` calls inside one `println!` deadlock because the
+  temporary guard of the first call lives until the end of the statement. It had
+  never been started, so nothing had ever seen it. Fixed by holding one guard.
+- **An activation descriptor is labeled `init_t`.** PID 1 creates the listener,
+  so the socket carries PID 1's SID; handing it to a confined daemon produces
+  `avc: denied { read write } for comm="camerad" ... tcontext=init_t
+  tclass=unix_stream_socket`. The test hook therefore starts services *without*
+  the descriptor for now. Fixing this needs per-service socket labels
+  (`setsockcreate` before `bind`) and explicit accept/connect peer rules; until
+  then socket activation is unproven under SELinux and three daemons
+  (`camerad`, `btd`, `nilandroidd`) still ignore `LISTEN_FDS` and rebind.
+
 ## Alternatives considered
 
 - **Use the Alpine kernel and skip the probe.** Rejected: it has no SELinux; a
@@ -126,9 +172,16 @@ All are source-derived from the kernel's own refusals and AVC output:
 
 - "SELinux is enforcing" now has both a probe log and a boot log. A compiling
   policy, a shipped binary or a green unit test is still not enough.
-- The green boot is an initramfs boot. All seven core services and `inputd`
-  have domains; the other supervised daemons still run as `init_t`, so
-  "zero AVC" proves the policy and boot path, not full per-service confinement.
+- The green boot is an initramfs boot. Ten services report their own domain
+  (the seven core services plus `camerad`, `telephonyd`, `btd`); the rest report
+  `init_t`, and the boot log lists them. `inputd` has a domain but never starts
+  in a boot, so it is unobserved. "Zero AVC" proves the policy and boot path for
+  what actually ran, not full per-service confinement.
+- Socket-activated daemons are exercised through a test hook, not through the
+  real activation path: the activated listener is labeled `init_t` today, and
+  cross-domain socket IPC (`connectto`/`accept` between a client domain and a
+  daemon socket) has no policy at all. That is the next SELinux task, not a
+  working feature.
 - `rootfstype=tmpfs` is required for the QEMU initramfs: the default `rootfs`
   (ramfs) does not support `security.selinux` xattrs, so labeling cannot work
   there. A device root filesystem (ext4) uses `fs_use_xattr` and needs an
@@ -137,6 +190,7 @@ All are source-derived from the kernel's own refusals and AVC output:
   the harness skips with instructions when it is absent, and the SELinux
   workflow uses `--require-ready`/`--require-zero-avc` where the kernel exists.
 - Remaining, explicitly not claimed: a device rootfs labeled on disk, per-app
-  MCS categories, a domain for every shipped service, SELinux policy for
-  audio/camera/telephony/Bluetooth/shell/package-manager/SoftBus/Android, and
-  any hardware validation.
+  MCS categories, a domain for every shipped service, per-service socket labels
+  and peer rules for IPC, SELinux policy for the other daemons (audio, shell and
+  SoftBus have domains; camera/telephony/Bluetooth do too now; package manager,
+  update, media and Android domains do not), and any hardware validation.

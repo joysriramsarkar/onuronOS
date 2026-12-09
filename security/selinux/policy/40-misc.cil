@@ -22,6 +22,34 @@
 (allow netd_t net_conf_t (dir (read getattr search)))
 (allow netd_t net_conf_t (file (read open getattr)))
 
+;; --- camerad ----------------------------------------------------------------
+;; Scans /sys/class/video4linux, falls back to stat()ing /dev/videoN, then opens
+;; the node and issues the V4L2 ioctls (S_FMT/REQBUFS/QBUF/DQBUF/STREAMON) with
+;; the mmap buffer path (services/camerad/src/main.rs).
+(allow camerad_t sysfs_t (dir (read getattr search)))
+(allow camerad_t sysfs_t (file (read open getattr)))
+(allow camerad_t sysfs_t (lnk_file (read getattr)))
+(allow camerad_t device_t (dir (read getattr search)))
+(allow camerad_t device_t (chr_file (open read write getattr ioctl map)))
+
+;; --- telephonyd -------------------------------------------------------------
+;; Scans /sys/class/net for wwan/rmnet and /dev for cdc-wdm/ttyUSB/ttyACM modem
+;; nodes; persists the cell-broadcast alert store under /data/telephony.
+(allow telephonyd_t sysfs_t (dir (read getattr search)))
+(allow telephonyd_t sysfs_t (file (read open getattr)))
+(allow telephonyd_t sysfs_t (lnk_file (read getattr)))
+(allow telephonyd_t device_t (dir (read getattr search)))
+(allow telephonyd_t device_t (chr_file (open read write getattr ioctl)))
+(allow telephonyd_t telephony_data_t (dir (read write getattr search add_name remove_name create rmdir)))
+(allow telephonyd_t telephony_data_t (file (read write open getattr setattr create unlink rename)))
+
+;; --- btd --------------------------------------------------------------------
+;; Reads /sys/class/bluetooth and /sys/class/rfkill; the adapter is opened
+;; through the HCI socket, not a device node.
+(allow btd_t sysfs_t (dir (read getattr search)))
+(allow btd_t sysfs_t (file (read open getattr)))
+(allow btd_t sysfs_t (lnk_file (read getattr)))
+
 ;; --- powerd -----------------------------------------------------------------
 ;; Reads /sys/class/power_supply and /sys/class/backlight; set_backlight()
 ;; writes <backlight>/brightness when one exists.
