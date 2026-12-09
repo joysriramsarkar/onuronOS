@@ -6,11 +6,12 @@
 // (390x796). Every metric below was measured from the PNGs and divided by two,
 // so layout code can read directly against the reference art.
 //
-// Visual language 2.0 — "নীল-শাঁখা" (indigo ink + conch ivory + brass):
-//   dark  bg #0B0F22  card #151B33  tile #1E2542  border #2A3152
-//         text #F4EEE2  med #B6B2C4  dim #86839A  icon #E6DCC8
-//   light bg #F6F1E6  card #FFFCF5  tile #EFE7D7  border #DCD2BF
-//         text #101528  med #4A4A5E  dim #76707F  icon #6B4A12
+// Visual language 3.0 — "নীল-শাঁখা প্রো" (indigo ink + conch ivory + brass,
+// frosted-glass surfaces). Builds on 2.0 (ADR-0011/0012, ADR-0042):
+//   dark  bg #070A19  card #151B33  elevated #171C36  tile #222B4E  border #2C355A
+//         text #F4EEE2  med #B8B4C6  dim #86839A  icon #ECE4D5
+//   light bg #F6F1E6  card #FFFCF5  elevated #FFF8EB  tile #EFE7D7  border #DCD2BF
+//         text #101528  med #4A4A5E  dim #6A6577  icon #24293D
 //   accent: brass #D9A441 (dark) / #8A5B12 (light); on-accent #191207 / #FFF9EC
 //   amoled: true-black ground (#000000) with the same ivory/brass pair, for
 //           OLED power saving; surfaces lifted only by hairline borders.
@@ -19,7 +20,11 @@
 // icon tile in the same hue, so every surface had equal weight and the shell
 // read as a template. Here the ground is ink, the text is warm ivory, and brass
 // appears only where something is *on* — never as decoration. Every text pair
-// carries at least 4.5:1 contrast; measured values are in docs/design/ui-2.0.md.
+// carries at least 4.5:1 contrast; measured values are in docs/design/ui-2.0.md
+// and ADR-0042. Two values from the original 3.0 proposal were corrected after
+// measuring: light accent stays #8A5B12 (the proposed #9A6614 is 4.35:1 on the
+// paper ground) and the light/AMOLED `dim` steps were darkened/raised so they
+// clear 4.5:1 on both ground and card.
 
 use super::*;
 
@@ -49,15 +54,63 @@ impl Palette {
     }
 }
 
+/// The user's persisted theme choice. Discriminants are the on-disk
+/// `theme_scheme_v2` / `theme_mode` values (0 light, 1 dark, 2 AMOLED,
+/// 3 auto) so the enum and the prefs file can never drift apart.
+/// `auto` is not a palette: it resolves against the IST clock at apply time
+/// (06:00–18:00 light, otherwise dark) and never resolves to AMOLED.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ThemeMode {
+    Light = 0,
+    Dark = 1,
+    Amoled = 2,
+    Auto = 3,
+}
+
+impl ThemeMode {
+    /// Map a persisted/clamped mode word back to the enum. Anything
+    /// unexpected is treated as auto, matching the pre-enum fallback in
+    /// `SimState::set_theme_from_mode`.
+    pub fn from_u8(v: u8) -> Self {
+        match v.min(3) {
+            0 => ThemeMode::Light,
+            1 => ThemeMode::Dark,
+            2 => ThemeMode::Amoled,
+            _ => ThemeMode::Auto,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Resolve to a concrete palette for the given IST hour (0–23).
+    pub fn resolve(self, ist_hour: u8) -> Palette {
+        match self {
+            ThemeMode::Light => Palette::Light,
+            ThemeMode::Dark => Palette::Dark,
+            ThemeMode::Amoled => Palette::Amoled,
+            ThemeMode::Auto => {
+                if (6..18).contains(&ist_hour) {
+                    Palette::Light
+                } else {
+                    Palette::Dark
+                }
+            }
+        }
+    }
+}
+
 // ─── Canvas & layout metrics (logical px, design / 2) ────────────────────────
 pub const SW: i16 = 390;
 pub const SH: i16 = 796;
 
 pub const MARGIN: i16 = 16; // card margin
 pub const CARD_W: u16 = 358; // full-bleed card width (390 - 2*16)
-pub const CARD_R: i16 = 18;
-pub const TILE: i16 = 40; // leading icon tile
-pub const TILE_R: i16 = 14;
+pub const CARD_R: i16 = 22;
+pub const TILE: i16 = 42; // leading icon tile
+pub const TILE_R: i16 = 15;
+pub const DOCK_R: i16 = 28;
 pub const ROW_H: i16 = 72;
 pub const PAD: i16 = 16; // inner card padding
 pub const BUTTON_H: u16 = 56;
@@ -68,13 +121,27 @@ pub const STATUS_H: i16 = 34;
 #[derive(Clone, Copy)]
 pub struct T {
     pub bg: u32,
+    /// Ambient-glow tints for the frosted-glass ground wash (`ambient_glow`).
+    /// Non-text only; never used for labels.
+    pub glow_primary: u32,
+    pub glow_accent: u32,
     pub card: u32,
+    /// Raised surface for active/emphasised cards (`glass_card(..., true)`).
+    pub card_elevated: u32,
     pub tile: u32,
     pub border: u32,
+    /// 1px top hairline that gives glass cards their specular edge.
+    pub specular: u32,
+    pub dock: u32,
     pub text: u32,
     pub med: u32,
     pub dim: u32,
     pub accent: u32,
+    /// Brighter brass for borders/glows on accent fills. Non-text only.
+    pub accent_glow: u32,
+    /// Tinted wash behind accent icons/labels (accent text on it is measured
+    /// in ADR-0042).
+    pub accent_soft: u32,
     pub on_accent: u32,
     pub icon: u32,
     pub track: u32,
@@ -85,17 +152,27 @@ pub struct T {
 
 pub fn t(pal: Palette) -> T {
     match pal {
+        // নীল কালি: deep indigo ink ground, conch-ivory text, brass state.
         Palette::Dark => T {
-            bg: 0x0B0F22,
+            bg: 0x070A19,
+            glow_primary: 0x24387A,
+            glow_accent: 0xD9A441,
             card: 0x151B33,
-            tile: 0x1E2542,
-            border: 0x2A3152,
+            // Draft value #1D2545 measured 4.08:1 for `dim` text on the
+            // raised surface; #171C36 keeps the lift and clears 4.5:1.
+            card_elevated: 0x171C36,
+            tile: 0x222B4E,
+            border: 0x2C355A,
+            specular: 0x455285,
+            dock: 0x12182E,
             text: 0xF4EEE2,
-            med: 0xB6B2C4,
+            med: 0xB8B4C6,
             dim: 0x86839A,
             accent: 0xD9A441,
+            accent_glow: 0xF0C36A,
+            accent_soft: 0x2C251D,
             on_accent: 0x191207,
-            icon: 0xE6DCC8,
+            icon: 0xECE4D5,
             track: 0x232A47,
             danger: 0xE0604A,
             ok: 0x4FA97D,
@@ -103,81 +180,124 @@ pub fn t(pal: Palette) -> T {
         },
         Palette::Amoled =>
         // True-black ground for OLED panels. Surfaces lift by hairline only;
-        // the ivory/brass pair is unchanged so state contrast is identical to
-        // the ink dark theme.
+        // the ivory/brass pair tracks the ink dark theme so state contrast
+        // stays equivalent while the panel itself draws no light.
         {
             T {
                 bg: 0x000000,
-                card: 0x0F0F14,
-                tile: 0x16161D,
-                border: 0x24242E,
-                text: 0xF4EEE2,
-                med: 0xB6B2C4,
+                glow_primary: 0x19234D,
+                glow_accent: 0xE2AE4B,
+                card: 0x111218,
+                card_elevated: 0x181A24,
+                tile: 0x1B1D28,
+                border: 0x262936,
+                specular: 0x3B3F54,
+                dock: 0x0C0D12,
+                text: 0xF7F4EC,
+                med: 0xB8B4C6,
                 dim: 0x86839A,
-                accent: 0xD9A441,
-                on_accent: 0x191207,
-                icon: 0xE6DCC8,
-                track: 0x181820,
-                danger: 0xE0604A,
-                ok: 0x4FA97D,
-                warn: 0xD08A3E,
+                accent: 0xE2AE4B,
+                accent_glow: 0xF5CA72,
+                accent_soft: 0x282114,
+                on_accent: 0x140E04,
+                icon: 0xF0E8D8,
+                track: 0x1E202C,
+                danger: 0xE56B55,
+                ok: 0x52B788,
+                warn: 0xD99244,
             }
         }
+        // শাঁখা কাগজ: warm conch paper, deep ink text, antique brass.
+        // Accent stays at the measured 2.0 value #8A5B12 (5.2:1 on the
+        // ground); the brighter #9A6614 from the first 3.0 draft measured
+        // 4.35:1 there and is kept only as the non-text `accent_glow`.
         Palette::Light => T {
             bg: 0xF6F1E6,
+            glow_primary: 0xE8D5B7,
+            glow_accent: 0x9A6614,
             card: 0xFFFCF5,
+            card_elevated: 0xFFF8EB,
             tile: 0xEFE7D7,
             border: 0xDCD2BF,
+            specular: 0xFFFFFF,
+            dock: 0xFFFAF0,
             text: 0x101528,
             med: 0x4A4A5E,
-            dim: 0x76707F,
+            dim: 0x6A6577,
             accent: 0x8A5B12,
+            accent_glow: 0x9A6614,
+            accent_soft: 0xEFE1C6,
             on_accent: 0xFFF9EC,
-            icon: 0x2A2F45,
-            track: 0xE7DDC9,
-            danger: 0xA8322A,
+            icon: 0x24293D,
+            track: 0xE2D8C4,
+            danger: 0xB3342C,
             ok: 0x2A6E4F,
             warn: 0x8C5A10,
         },
     }
 }
 
+/// WCAG AAA high-contrast overrides (ADR-0042). Full token sets, not
+/// struct-update patches over the base palette, so every surface the glass
+/// primitives read (`card_elevated`, `specular`, `dock`, …) has a measured
+/// high-contrast value instead of silently inheriting the normal one.
+pub const HC_DARK_TOKENS: T = T {
+    bg: 0x000000,
+    glow_primary: 0x000000,
+    glow_accent: 0xFFD166,
+    card: 0x0A0C14,
+    card_elevated: 0x121626,
+    tile: 0x181C2E,
+    border: 0x9BA6D0,
+    specular: 0xFFFFFF,
+    dock: 0x080A12,
+    text: 0xFFFFFF,
+    med: 0xF0ECE4,
+    dim: 0xD8D4E6,
+    accent: 0xFFD166,
+    accent_glow: 0xFFE399,
+    accent_soft: 0x332A12,
+    on_accent: 0x000000,
+    icon: 0xFFFFFF,
+    track: 0x2C3352,
+    danger: 0xFF7B66,
+    ok: 0x6BE0A8,
+    warn: 0xFFB85C,
+};
+
+pub const HC_LIGHT_TOKENS: T = T {
+    bg: 0xFFFFFF,
+    glow_primary: 0xFFFFFF,
+    glow_accent: 0x6B4000,
+    card: 0xFFFFFF,
+    card_elevated: 0xFFF8EB,
+    tile: 0xEAE4D6,
+    border: 0x1A1E2E,
+    specular: 0x1A1E2E,
+    dock: 0xFFFFFF,
+    text: 0x000000,
+    med: 0x1A1E2E,
+    dim: 0x34394E,
+    accent: 0x6B4000,
+    accent_glow: 0x8A5B12,
+    accent_soft: 0xE8D8B8,
+    on_accent: 0xFFFFFF,
+    icon: 0x000000,
+    track: 0xC8BFA9,
+    danger: 0x991B1B,
+    ok: 0x14532D,
+    warn: 0x78350F,
+};
+
 /// Active palette tokens, boosted when `high_contrast` accessibility mode is on.
 pub fn tokens(pal: Palette, high_contrast: bool) -> T {
-    let base = t(pal);
     if !high_contrast {
-        return base;
+        return t(pal);
     }
     if pal.is_dark() {
-        T {
-            bg: 0x000000,
-            card: 0x0A0C14,
-            tile: 0x161A2B,
-            border: 0x8B94BA,
-            text: 0xFFFFFF,
-            med: 0xF0ECE4,
-            dim: 0xD2CEE0,
-            accent: 0xFFD166,
-            on_accent: 0x000000,
-            icon: 0xFFFFFF,
-            track: 0x2C3352,
-            ..base
-        }
+        HC_DARK_TOKENS
     } else {
-        T {
-            bg: 0xFFFFFF,
-            card: 0xFFFFFF,
-            tile: 0xEAE4D6,
-            border: 0x2A2F45,
-            text: 0x000000,
-            med: 0x1A1E2E,
-            dim: 0x34394E,
-            accent: 0x6B4000,
-            on_accent: 0xFFFFFF,
-            icon: 0x000000,
-            track: 0xC8BFA9,
-            ..base
-        }
+        HC_LIGHT_TOKENS
     }
 }
 
@@ -211,10 +331,14 @@ pub fn disc_alpha(p: &mut FramePainter, cx: f32, cy: f32, r: f32, color: u32, al
     if alpha == 0 || r <= 0.0 {
         return;
     }
+    // Centre/radius are logical; iterate device pixels so the coverage
+    // edge is computed at supersample precision (see FramePainter::ss).
+    let s = p.ss as f32;
+    let (cx, cy, r) = (cx * s, cy * s, r * s);
     let x0 = (cx - r).floor().max(0.0) as i16;
-    let x1 = (cx + r).ceil().min((SW - 1) as f32) as i16;
+    let x1 = (cx + r).ceil().min((p.dev_w() - 1) as f32) as i16;
     let y0 = (cy - r).floor().max(0.0) as i16;
-    let y1 = (cy + r).ceil().min((SH - 1) as f32) as i16;
+    let y1 = (cy + r).ceil().min((p.dev_h() - 1) as f32) as i16;
     let a_f = alpha as f32;
     for y in y0..=y1 {
         for x in x0..=x1 {
@@ -307,11 +431,76 @@ pub fn rrb(p: &mut FramePainter, x: i16, y: i16, w: u16, h: u16, r: i16, color: 
     stroke(p, &pts, 1.0, color);
 }
 
-/// A card: surface fill + 1px border, matching the reference art.
-pub fn card(p: &mut FramePainter, x: i16, y: i16, w: u16, h: u16) {
+/// Frosted-glass ground wash: two soft alpha discs over the flat `bg`.
+/// Call once after filling the background (the screens' `clear()` does).
+/// Alpha and radius are deliberately small — this is atmosphere behind
+/// content, not a gradient the content competes with. In high-contrast
+/// mode both glow tokens collapse to the ground colour, so the wash
+/// disappears instead of fighting the boosted text colours.
+pub fn ambient_glow(p: &mut FramePainter) {
     let th = tp(p);
-    rr(p, x, y, w, h, CARD_R, th.card);
-    rrb(p, x, y, w, h, CARD_R, th.border);
+    glow_disc(p, 320.0, 110.0, 155.0, th.glow_primary, 34);
+    glow_disc(p, 65.0, 510.0, 165.0, th.glow_accent, 20);
+}
+
+/// One glow disc with a quadratic radial falloff. `disc_alpha` cannot be
+/// used here: its coverage is `1` inside the radius with a 1px AA edge, so
+/// at these radii the disc silhouette reads as a hard circle drawn *on*
+/// the ground (visible in the first 3.0 exports wherever no card covers
+/// it). Fading alpha to zero at the rim removes the edge entirely.
+fn glow_disc(p: &mut FramePainter, cx: f32, cy: f32, r: f32, color: u32, alpha: u8) {
+    if alpha == 0 || r <= 0.0 {
+        return;
+    }
+    // Device-space iteration, as in `disc_alpha`.
+    let s = p.ss as f32;
+    let (cx, cy, r) = (cx * s, cy * s, r * s);
+    let x0 = (cx - r).floor().max(0.0) as i16;
+    let x1 = (cx + r).ceil().min((p.dev_w() - 1) as f32) as i16;
+    let y0 = (cy - r).floor().max(0.0) as i16;
+    let y1 = (cy + r).ceil().min((p.dev_h() - 1) as f32) as i16;
+    let a_f = alpha as f32;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d < r {
+                let f = 1.0 - d / r;
+                let a = (a_f * f * f) as u8;
+                if a > 0 {
+                    p.blend_px(x, y, color, a);
+                }
+            }
+        }
+    }
+}
+
+/// A frosted-glass card: surface fill, 1px border and a specular hairline
+/// along the top edge. `active` raises the surface to `card_elevated` and
+/// switches the border to brass — reserved for the one card that is on,
+/// selected or playing, per the 2.0 rule that brass encodes state.
+pub fn glass_card(p: &mut FramePainter, x: i16, y: i16, w: u16, h: u16, active: bool) {
+    let th = tp(p);
+    let fill = if active { th.card_elevated } else { th.card };
+    let border = if active { th.accent } else { th.border };
+    rr(p, x, y, w, h, CARD_R, fill);
+    rrb(p, x, y, w, h, CARD_R, border);
+    if w > 36 && h > 4 {
+        p.fill_rect(x + 18, y + 1, w - 36, 1, th.specular);
+    }
+}
+
+pub fn glass_card_full(p: &mut FramePainter, y: i16, h: u16, active: bool) {
+    glass_card(p, MARGIN, y, CARD_W, h, active);
+}
+
+/// A card: surface fill + 1px border, matching the reference art.
+/// Since 3.0 this is the glass card; every existing call site upgraded
+/// with the new radius, specular edge and elevated-token plumbing
+/// without touching screen geometry.
+pub fn card(p: &mut FramePainter, x: i16, y: i16, w: u16, h: u16) {
+    glass_card(p, x, y, w, h, false);
 }
 
 pub fn card_full(p: &mut FramePainter, y: i16, h: u16) {
@@ -1265,8 +1454,25 @@ pub fn status_bar(p: &mut FramePainter, state: &SimState) {
     // The status bar itself is the notification-panel handle. Suppressed on the
     // lock screen and first-boot flow so notifications cannot be reached without
     // unlocking.
-    if !matches!(state.screen, Screen::Lockscreen | Screen::Oobe(_)) {
-        p.register_button(0, 2, 200, 30, "open_control");
+    let on_locked_screen = matches!(state.screen, Screen::Lockscreen | Screen::Oobe(_));
+    // 3.0 pulse pill: while music plays, the centre of the bar shows what is
+    // playing and taps through to the Music app. It only exists while
+    // something is actually playing, and the panel handle shrinks to stop
+    // before it — hit-testing takes the first registered button, so an
+    // overlapping 200px handle would swallow every pill tap.
+    let show_pulse = state.music_playing && !on_locked_screen;
+    if !on_locked_screen {
+        let handle_w = if show_pulse { 104 } else { 200 };
+        p.register_button(0, 2, handle_w, 30, "open_control");
+    }
+    if show_pulse {
+        let (title, _, _) = state.current_media_track();
+        let title = fit_text(p, title, 10.0, true, 82);
+        rr(p, 104, 5, 112, 22, 11, th.card_elevated);
+        rrb(p, 104, 5, 112, 22, 11, th.border);
+        disc(p, 116.0, 16.0, 3.5, th.ok);
+        text(p, 126, 10, 10.0, &title, th.text, true);
+        p.register_button(104, 5, 112, 22, "app:music");
     }
 
     // Right cluster (right-to-left): battery, 4 signal bars, network generation
@@ -1495,6 +1701,63 @@ pub fn switch_card(p: &mut FramePainter, y: i16, label: &str, on: bool, id: &str
     p.register_button(MARGIN, y, CARD_W, 54, id);
 }
 
+/// Wide toggle pill for the Control Center grid (3.0). On-state is a brass
+/// fill with a soft accent halo behind the pill; off-state is a plain card
+/// with a hairline border. Brass still encodes only "on" — the label and
+/// icon colour swap with it (`on_accent` on brass, theme ink off it).
+#[allow(clippy::too_many_arguments)]
+pub fn control_pill(
+    p: &mut FramePainter,
+    x: i16,
+    y: i16,
+    w: u16,
+    h: u16,
+    ic: &str,
+    label: &str,
+    on: bool,
+    id: &str,
+) {
+    let th = tp(p);
+    if on {
+        disc_alpha(
+            p,
+            (x + w as i16 / 2) as f32,
+            (y + h as i16 / 2) as f32,
+            (w as f32) * 0.45,
+            th.accent,
+            32,
+        );
+    }
+    rr(p, x, y, w, h, 20, if on { th.accent } else { th.card });
+    rrb(
+        p,
+        x,
+        y,
+        w,
+        h,
+        20,
+        if on { th.accent_glow } else { th.border },
+    );
+    icon(
+        p,
+        ic,
+        (x + 22) as f32,
+        (y + h as i16 / 2) as f32,
+        18.0,
+        if on { th.on_accent } else { th.icon },
+    );
+    text(
+        p,
+        x + 40,
+        y + (h as i16 / 2) - 8,
+        12.5,
+        label,
+        if on { th.on_accent } else { th.text },
+        true,
+    );
+    p.register_button(x, y, w, h, id);
+}
+
 /// Slider card: label, percentage, track.
 pub fn slider_card(p: &mut FramePainter, y: i16, label: &str, pct: u8, id: &str) {
     let th = tp(p);
@@ -1502,16 +1765,19 @@ pub fn slider_card(p: &mut FramePainter, y: i16, label: &str, pct: u8, id: &str)
     text(p, MARGIN + 18, y + 14, 15.0, label, th.text, true);
     let pv = format!("{}%", to_bengali_digits(&pct.to_string()));
     text_right(p, SW - MARGIN - 18, y + 15, 14.0, &pv, th.text, true);
+    // 3.0 capsule track: a 12px pill instead of the 6px line, with the
+    // thumb riding the fill edge. Geometry of the card and the drag band
+    // in `apps::drag_slider` are unchanged.
     let bx = MARGIN + 18;
     let bw = CARD_W as i16 - 36;
-    rr(p, bx, y + 46, bw as u16, 6, 3, th.track);
-    let fw = ((bw as f32) * pct as f32 / 100.0).max(6.0) as u16;
-    rr(p, bx, y + 46, fw.min(bw as u16), 6, 3, th.accent);
+    rr(p, bx, y + 42, bw as u16, 12, 6, th.track);
+    let fw = ((bw as f32) * pct as f32 / 100.0).max(12.0) as u16;
+    rr(p, bx, y + 42, fw.min(bw as u16), 6, 6, th.accent);
     disc(
         p,
-        (bx as f32 + fw.min(bw as u16) as f32).clamp(bx as f32 + 6.0, (bx + bw) as f32 - 6.0),
-        (y + 49) as f32,
-        5.0,
+        (bx as f32 + fw.min(bw as u16) as f32).clamp(bx as f32 + 7.0, (bx + bw) as f32 - 7.0),
+        (y + 48) as f32,
+        6.5,
         0xFFF9EC,
     );
     p.register_button(MARGIN, y, CARD_W, 70, id);
@@ -1525,14 +1791,14 @@ pub fn slider_row(p: &mut FramePainter, x: i16, y: i16, w: u16, label: &str, pct
     text_right(p, x + w as i16 - 18, y + 13, 14.0, &pv, th.text, true);
     let bx = x + 18;
     let bw = w as i16 - 36;
-    rr(p, bx, y + 44, bw as u16, 6, 3, th.track);
-    let fw = ((bw as f32) * pct as f32 / 100.0).max(6.0) as u16;
-    rr(p, bx, y + 44, fw.min(bw as u16), 6, 3, th.accent);
+    rr(p, bx, y + 42, bw as u16, 12, 6, th.track);
+    let fw = ((bw as f32) * pct as f32 / 100.0).max(12.0) as u16;
+    rr(p, bx, y + 42, fw.min(bw as u16), 6, 6, th.accent);
     disc(
         p,
-        (bx as f32 + fw.min(bw as u16) as f32).clamp(bx as f32 + 6.0, (bx + bw) as f32 - 6.0),
-        (y + 47) as f32,
-        5.0,
+        (bx as f32 + fw.min(bw as u16) as f32).clamp(bx as f32 + 7.0, (bx + bw) as f32 - 7.0),
+        (y + 48) as f32,
+        6.5,
         0xFFF9EC,
     );
     p.register_button(x, y, w, 62, id);
@@ -1625,6 +1891,29 @@ pub fn keypad_tight(p: &mut FramePainter, top: i16, keys: &[&str; 12], id_prefix
     keypad_ex(p, top, keys, id_prefix, 86, 52, 21, 12, 18.0);
 }
 
+/// Circular keypad (3.0): the same 3×4 keys, caller labels and
+/// `{prefix}_{index}` ids as `keypad_ex`, drawn as discs on the same
+/// footprint (centres at x = 88/195/302, 66px row pitch). The ids are the
+/// contract — `pin_*`, `dial_*` and `oobepin_*` handlers parse the index —
+/// so only the glyphs changed shape. There is deliberately no accent
+/// "confirm" key: PIN entry auto-submits at four digits and the dialer's
+/// last key is a literal `#`, so styling either as confirm would lie
+/// about what tapping it does.
+pub fn circular_keypad(p: &mut FramePainter, top: i16, keys: &[&str; 12], id_prefix: &str) {
+    let th = tp(p);
+    for i in 0..12 {
+        let col = (i % 3) as i16;
+        let row = (i / 3) as i16;
+        let cx = 88 + col * 107;
+        let cy = top + 27 + row * 66;
+        disc(p, cx as f32, cy as f32, 27.0, th.card);
+        circle(p, cx as f32, cy as f32, 27.0, 1.0, th.border);
+        text_center(p, cx, cy - 11, 20.0, keys[i as usize], th.text, true);
+        let id = format!("{}_{}", id_prefix, i);
+        p.register_button(cx - 30, cy - 30, 60, 60, &id);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn keypad_ex(
     p: &mut FramePainter,
@@ -1670,9 +1959,9 @@ pub fn theme_selector(p: &mut FramePainter, y: i16, active: usize) {
     // (label, ground, raised card, preview border, preview text line)
     let previews: [(&str, u32, u32, u32, u32); 4] = [
         ("লাইট", 0xF6F1E6, 0xFFFCF5, 0xDCD2BF, 0x4A4A5E),
-        ("ডার্ক", 0x0B0F22, 0x151B33, 0x2A3152, 0xB6B2C4),
-        ("AMOLED", 0x000000, 0x0F0F14, 0x24242E, 0xB6B2C4),
-        ("অটো", 0x0B0F22, 0xF6F1E6, 0x2A3152, 0xF4EEE2),
+        ("ডার্ক", 0x070A19, 0x151B33, 0x2C355A, 0xB8B4C6),
+        ("AMOLED", 0x000000, 0x111218, 0x262936, 0xB8B4C6),
+        ("অটো", 0x070A19, 0xF6F1E6, 0x2C355A, 0xF4EEE2),
     ];
     let gap = 10i16;
     let w = (CARD_W as i16 - 3 * gap) / 4; // 82
@@ -1702,8 +1991,8 @@ pub fn theme_selector(p: &mut FramePainter, y: i16, active: usize) {
         let py_ = y + pv_y_off;
         if i == 3 {
             // Auto: ink ground with a paper panel on the left — both palettes.
-            rr(p, px_, py_, pv_w as u16, pv_h as u16, 7, 0x0B0F22);
-            rrb(p, px_, py_, pv_w as u16, pv_h as u16, 7, 0x2A3152);
+            rr(p, px_, py_, pv_w as u16, pv_h as u16, 7, 0x070A19);
+            rrb(p, px_, py_, pv_w as u16, pv_h as u16, 7, 0x2C355A);
             rr(
                 p,
                 px_ + 7,
@@ -2305,5 +2594,120 @@ mod tests {
             emitter.tick();
         }
         assert!(emitter.is_empty());
+    }
+
+    #[test]
+    fn theme_mode_resolve_follows_the_ist_clock_and_never_picks_amoled() {
+        assert_eq!(ThemeMode::Light.resolve(0), Palette::Light);
+        assert_eq!(ThemeMode::Dark.resolve(12), Palette::Dark);
+        assert_eq!(ThemeMode::Amoled.resolve(12), Palette::Amoled);
+        // Auto: 06:00–18:00 light, otherwise dark (ADR-0012 boundaries).
+        assert_eq!(ThemeMode::Auto.resolve(5), Palette::Dark);
+        assert_eq!(ThemeMode::Auto.resolve(6), Palette::Light);
+        assert_eq!(ThemeMode::Auto.resolve(17), Palette::Light);
+        assert_eq!(ThemeMode::Auto.resolve(18), Palette::Dark);
+        assert_eq!(ThemeMode::Auto.resolve(23), Palette::Dark);
+        // Persisted words round-trip; unexpected words fall back to auto.
+        for v in 0..=3u8 {
+            assert_eq!(ThemeMode::from_u8(v).as_u8(), v);
+        }
+        assert_eq!(ThemeMode::from_u8(99), ThemeMode::Auto);
+    }
+
+    #[test]
+    fn tokens_3_0_keep_the_measured_corrections() {
+        let dark = t(Palette::Dark);
+        assert_eq!(dark.bg, 0x070A19);
+        assert_ne!(dark.card_elevated, dark.card);
+        // Draft #1D2545 put `dim` text at 4.08:1 on the raised surface.
+        assert_eq!(dark.card_elevated, 0x171C36);
+        assert_eq!(t(Palette::Amoled).bg, 0x000000);
+        // The 3.0 draft's light accent #9A6614 measured 4.35:1 on the paper
+        // ground; the shipped accent stays at the measured 2.0 brass.
+        assert_eq!(t(Palette::Light).accent, 0x8A5B12);
+        assert_eq!(t(Palette::Light).dim, 0x6A6577);
+        // High contrast is a full token set, not the base palette patched:
+        // glass-only fields must not leak the normal palette through.
+        let hc_dark = tokens(Palette::Amoled, true);
+        assert_eq!(hc_dark.bg, 0x000000);
+        assert_eq!(hc_dark.card_elevated, HC_DARK_TOKENS.card_elevated);
+        assert_eq!(hc_dark.specular, 0xFFFFFF);
+        let hc_light = tokens(Palette::Light, true);
+        assert_eq!(hc_light.bg, 0xFFFFFF);
+        assert_eq!(hc_light.accent_soft, HC_LIGHT_TOKENS.accent_soft);
+    }
+
+    #[test]
+    fn circular_keypad_registers_the_same_ids_as_the_rectangular_one() {
+        let fonts = FontEngine::load();
+        let keys = ["১", "২", "৩", "৪", "৫", "৬", "৭", "৮", "৯", "*", "০", "#"];
+        let ids_of = |circular: bool| {
+            let mut buf = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+            let mut p =
+                FramePainter::new(&mut buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, Palette::Dark);
+            if circular {
+                circular_keypad(&mut p, 396, &keys, "pin");
+            } else {
+                keypad(&mut p, 396, &keys, "pin");
+            }
+            p.buttons.iter().map(|b| b.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids_of(true), ids_of(false));
+        assert_eq!(ids_of(true).len(), 12);
+    }
+
+    #[test]
+    fn glass_card_paints_without_registering_and_control_pill_registers() {
+        let fonts = FontEngine::load();
+        let mut buf = vec![0x070A19u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        {
+            let mut p =
+                FramePainter::new(&mut buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, Palette::Dark);
+            glass_card(&mut p, 16, 100, 200, 80, true);
+            assert!(p.buttons.is_empty(), "a surface must not invent a tap");
+            control_pill(&mut p, 16, 200, 174, 46, "wifi", "ওয়াই-ফাই", true, "tg:wifi");
+            assert_eq!(p.buttons.len(), 1);
+            assert_eq!(p.buttons[0].id, "tg:wifi");
+        }
+        let changed = buf.iter().filter(|&&px| px != 0x070A19).count();
+        assert!(
+            changed > 500,
+            "glass primitives painted almost nothing: {changed}"
+        );
+    }
+
+    #[test]
+    fn status_bar_pulse_pill_exists_only_while_music_plays() {
+        let fonts = FontEngine::load();
+        let render_ids = |playing: bool| {
+            let mut buf = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+            let mut st = SimState::new();
+            st.screen = Screen::Home;
+            st.music_playing = playing;
+            let mut p =
+                FramePainter::new(&mut buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, Palette::Dark);
+            status_bar(&mut p, &st);
+            p.buttons
+                .iter()
+                .map(|b| (b.id.clone(), b.x, b.w))
+                .collect::<Vec<_>>()
+        };
+        let idle = render_ids(false);
+        assert!(idle.iter().any(|(id, _, _)| id == "open_control"));
+        assert!(!idle.iter().any(|(id, _, _)| id == "app:music"));
+
+        let playing = render_ids(true);
+        let pill = playing
+            .iter()
+            .find(|(id, _, _)| id == "app:music")
+            .expect("playing music must surface the pulse pill");
+        assert_eq!(pill.1, 104);
+        // The panel handle stops where the pill starts, so first-match
+        // hit-testing can never route a pill tap to the control centre.
+        let handle = playing
+            .iter()
+            .find(|(id, _, _)| id == "open_control")
+            .expect("panel handle still registered");
+        assert_eq!(handle.1 + handle.2 as i16, pill.1);
     }
 }
