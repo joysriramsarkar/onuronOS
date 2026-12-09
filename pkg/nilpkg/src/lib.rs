@@ -460,8 +460,22 @@ pub fn stage_package(
 ) -> Result<PathBuf, String> {
     let stage = app_root.join(format!(".nilpkg-{:016x}", rand::random::<u64>()));
     fs::create_dir(&stage).map_err(|e| e.to_string())?;
+    // The installer runs as root but the app runs as its own uid, so the
+    // installed tree must be traversable and readable by that uid. Creating
+    // directories under a 077 umask (PID 1 sets one) would otherwise leave the
+    // payload unreadable to the app and every launch would fail EACCES.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&stage, fs::Permissions::from_mode(0o755));
+    }
     let result = (|| -> Result<(), String> {
         fs::create_dir(stage.join("bin")).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(stage.join("bin"), fs::Permissions::from_mode(0o755));
+        }
         let manifest_bytes = serde_json::to_vec_pretty(manifest).map_err(|e| e.to_string())?;
         write_file_atomic(&stage.join("manifest.json"), &manifest_bytes)?;
         let dest = stage.join("bin").join(executable);
@@ -680,6 +694,12 @@ pub fn install_local(source: &Path, app_root: &Path, key_dir: &Path) -> Result<(
     // Serialize with other nilpkg processes before touching the app root.
     let _lock = PackageLock::acquire(app_root)?;
     fs::create_dir_all(app_root).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        // Apps run as their own uid; the root must be traversable by them.
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(app_root, fs::Permissions::from_mode(0o755));
+    }
     recover_pending(app_root)?;
     let target = app_root.join(&manifest.app_id);
     if fs::symlink_metadata(&target).is_ok() {

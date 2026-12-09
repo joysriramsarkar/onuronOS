@@ -1,0 +1,15 @@
+[package]
+name = "nilapp-probe"
+version = "0.1.0"
+edition = "2021"
+description = "OnuronOS native app end-to-end probe: sign, install and launch a .nilax under its SELinux domain"
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+nilpkg = { path = "../../pkg/nilpkg" }
+nilrt = { path = "../../runtime/nilrt" }
+serde_json = "1.0"
+hex = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

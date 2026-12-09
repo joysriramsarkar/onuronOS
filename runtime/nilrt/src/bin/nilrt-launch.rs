@@ -305,6 +305,7 @@ fn main() {
         mediate_paths: strict,
         read_only_paths: vec![app_dir.to_string_lossy().into_owned()],
         memory_limit_bytes: None,
+        selinux_context: None,
     };
 
     let mut launch_args: Vec<String> = Vec::new();

@@ -86,7 +86,8 @@ SHIPPED_BINS = [
     "settings", "oobe", "hello", "launcher", "nilimed", "nilttsd",
     "logd", "clipd", "btd", "vpnd", "thermald", "alarmd",
     "userd", "crashd", "nilandroidd", "nilinstall", "nilup", "nilperf",
-    "nilsoak", "nilrt-sandbox-helper", "nilselinux", "nilipcprobe",
+    "nilsoak", "nilrt-sandbox-helper", "nilselinux", "nilipcprobe", "nilapp-probe",
+    "appcheck",
     "backupd", "dnsd", "mediad", "nilsr", "nilstore", "niltrace",
     "nilc", "nilrt-launch", "nilrecovery",
     "a11y", "backup", "bluetooth", "browser", "calculator", "camera",
@@ -116,7 +117,7 @@ OPTIONAL_BINS = [
 REQUIRED_NON_SERVICE_BINS = [
     "nilinit", "nilpkg", "settings", "oobe", "hello", "launcher",
     "nilinstall", "nilup", "nilsoak", "nilrt-sandbox-helper", "nilselinux",
-    "nilipcprobe",
+    "nilipcprobe", "nilapp-probe", "appcheck",
     "nilc", "nilrt-launch", "nilrecovery",
     "a11y", "backup", "bluetooth", "browser", "calculator", "camera",
     "display", "files", "language", "messages", "music", "notes",

@@ -1,0 +1,11 @@
+[package]
+name = "appcheck"
+version = "0.1.0"
+edition = "2021"
+description = "Headless native app payload used to verify the .nilax install/launch path"
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

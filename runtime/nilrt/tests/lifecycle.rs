@@ -92,6 +92,7 @@ fn spec(app_id: &str, data_dir: &Path) -> LaunchSpec {
         mediate_paths: false,
         read_only_paths: Vec::new(),
         memory_limit_bytes: None,
+        selinux_context: None,
     }
 }
 

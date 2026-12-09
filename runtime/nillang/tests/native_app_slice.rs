@@ -128,6 +128,7 @@ fn test_end_to_end_native_app_pipeline() {
         mediate_paths: false,
         read_only_paths: Vec::new(),
         memory_limit_bytes: None,
+        selinux_context: None,
     };
 
     // Point NILC_PATH to the cargo-built nilc binary

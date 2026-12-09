@@ -22,24 +22,36 @@
 ;; declaration names the kernel permission set.
 ;; ---------------------------------------------------------------------------
 (classorder
-  (process file dir lnk_file chr_file fifo_file sock_file fd
+  (process process2 file dir lnk_file chr_file fifo_file sock_file fd
    unix_stream_socket unix_dgram_socket netlink_socket netlink_route_socket tcp_socket udp_socket node netif
    filesystem capability capability2 security))
 
+;; `no_new_privs` (set by the app seccomp filter) and nosuid execs need this
+;; capability, or an exec transition is refused with EPERM and no AVC.
+(policycap nnp_nosuid_transition)
+
 (class process
   (fork transition sigchld sigkill signal getsched setsched dyntransition
-   setcurrent noatsecure rlimitinh siginh setsockcreate))
+   setcurrent noatsecure rlimitinh siginh setsockcreate setexec setfscreate
+   setpgid setrlimit ptrace))
+
+;; The kernel checks `process2` when an exec happens under `no_new_privs` or on
+;; a nosuid mount. Without the permission (and the policy capability below) the
+;; exec is refused with EPERM and no AVC -- which is how the app launch failed
+;; the first time it ran under the sandbox.
+(class process2
+  (nnp_transition nosuid_transition))
 
 (class file
   (ioctl read write open getattr setattr create unlink rename execute
    execute_no_trans map lock append entrypoint))
 
 (class dir
-  (ioctl read write getattr setattr search add_name remove_name rmdir create))
+  (ioctl read write getattr setattr search add_name remove_name rmdir create rename mounton))
 
 (class lnk_file (read getattr))
 
-(class chr_file (ioctl read write open getattr map))
+(class chr_file (ioctl read write open getattr map mounton))
 
 (class fifo_file (read write open getattr))
 

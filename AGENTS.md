@@ -869,6 +869,21 @@ in `etc/nilos/services.toml` (all 33). Rules:
   a single connect attempt reports a running service as unreachable and a 3 s
   read timeout expires on a service that is up. Bind before doing slow work,
   report ready after binding, and let a probe retry within a bounded window.
+- **A native app runs in `nilos_app_t`, and `no_new_privs` changes the
+  transition rule.** `nilrt` applies `LaunchSpec::selinux_context` with
+  `/proc/self/attr/exec` after the privilege drop; the sandbox always sets
+  `PR_SET_NO_NEW_PRIVS`, so an exec that changes SID needs the
+  `nnp_nosuid_transition` policy capability (`(policycap ...)`) and
+  `process2 { nnp_transition nosuid_transition }`. Without them the kernel
+  returns **EPERM with no AVC**, which reads like a broken launcher. Two more
+  traps: an app must never inherit the console (`/dev/console` and `/dev/null`
+  stay `device_t` because devtmpfs inodes created before the policy load keep the
+  filesystem SID; `genfscon` does not relabel them), so `nilrt` gives sandboxed
+  apps pipes and relays them; and an installed payload needs `fscreate` at
+  install time plus `filesystem { associate }` or it becomes `tmpfs_t` on a
+  diskless `/data` and the entrypoint rule never matches. `nilpkg` must also set
+  `0755` on the app tree — PID 1's `umask 077` otherwise leaves the payload
+  unreadable to the app's uid.
 - **One mutex guard per `println!`.** `btd` hung in its first real start because
   `manager.lock().unwrap()` appeared twice in one `println!`; the temporary
   guard lives to the end of the statement, so the second lock deadlocked. A

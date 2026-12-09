@@ -1,0 +1,108 @@
+;; policy/25-app-domain.cil — The native application domain.
+;;
+;; An installed `.nilax` payload runs as `nilos_app_t`, reached with an explicit
+;; `setexeccon` from the launcher (nilrt writes /proc/self/attr/exec before
+;; execve). That is what confines an app whose file lives at an arbitrary
+;; installed path: the payload is `nilos_app_data_t`, and the app domain is the
+;; only thing that may execute it as itself.
+;;
+;; The app gets *nothing* from the service baseline in 10-domains.cil: it is not
+;; a member of the `domain` attribute. Everything below is the complete grant
+;; set, which is why the list is short.
+
+;; The launcher (PID 1 in the bring-up image, nilrt-launch in a UI session) may
+;; set the exec context and transition into the app domain.
+(allow init_t self (process (setexec)))
+;; nilrt's path-mediation supervisor hands the seccomp listener to the parent
+;; over a Unix datagram socketpair; a strict launch refuses to continue without
+;; it, so the launcher needs this.
+(allow init_t self (unix_dgram_socket (create bind connect read write getattr setattr sendto recvfrom)))
+;; The sandbox mounts /proc, /tmp, /sys and /dev/shm into the app's mount
+;; namespace and makes its tree private; the mountpoint inodes are the host
+;; directories when the package ships no rootfs.
+(allow init_t rootfs_t (dir (mounton)))
+(allow init_t tmpfs_t (dir (mounton)))
+(allow init_t proc_t (dir (mounton)))
+(allow init_t sysfs_t (dir (mounton)))
+(allow init_t devpts_t (dir (mounton)))
+;; The sandbox creates /dev/shm inside the app's namespace and mounts a private
+;; tmpfs there; /dev is devtmpfs (device_t).
+(allow init_t device_t (dir (read write getattr search add_name create)))
+(allow init_t device_t (dir (mounton)))
+;; The installer chmods the app root it just created (which can be the plain
+;; tmpfs /data on a diskless boot).
+(allow init_t tmpfs_t (dir (setattr)))
+;; The sandbox masks device nodes by bind-mounting /dev/null over them.
+(allow init_t device_t (chr_file (mounton)))
+;; Mounting inside the namespace creates inodes on those filesystems; each new
+;; inode must be associated with the filesystem SID it lands on.
+(allow device_t self (filesystem (associate)))
+(allow proc_t self (filesystem (associate)))
+(allow sysfs_t self (filesystem (associate)))
+(allow devpts_t self (filesystem (associate)))
+;; The sandbox puts the app in its own process group.
+(allow init_t self (process (setpgid)))
+;; ...and drops it to the per-app uid/gid before exec.
+(allow init_t self (capability (setuid setgid)))
+(allow init_t self (process (setrlimit)))
+;; Installing a package labels what it creates as app data (`fscreate`), so the
+;; payload carries the app's type on any filesystem -- including the tmpfs /data
+;; of a diskless QEMU boot, where the kernel would otherwise stamp tmpfs_t.
+(allow init_t self (process (setfscreate)))
+;; The sandbox sets `no_new_privs` (for seccomp) and may execute from a nosuid
+;; mount, so the transition needs the process2 permissions as well as
+;; `transition`; the policy declares the nnp_nosuid_transition capability.
+(allow init_t nilos_app_t (process (transition noatsecure rlimitinh siginh)))
+(allow init_t nilos_app_t (process2 (nnp_transition nosuid_transition)))
+;; Installing a package writes /data/app; the payload is executed from there.
+(allow init_t nilos_app_data_t (dir (read write getattr setattr search add_name remove_name create rmdir rename)))
+(allow init_t nilos_app_data_t (file (read write open getattr setattr create unlink rename execute map)))
+(allow init_t nilos_app_data_t (sock_file (create unlink rename getattr)))
+;; Package staging and the install lock live in the app root.
+(allow init_t nilos_app_data_t (file (lock)))
+;; Labeling a newly created inode requires the type to be associated with the
+;; filesystem it lands on (tmpfs in the diskless QEMU boot, ext4 on a device).
+(allow nilos_app_data_t tmpfs_t (filesystem (associate)))
+(allow nilos_app_data_t fs_t (filesystem (associate)))
+;; The app itself: execute its own payload, read its own context, write to the
+;; console it inherited. No device, no /sys, no /data store, no network.
+(allow nilos_app_t nilos_app_data_t (dir (read getattr search)))
+(allow nilos_app_t nilos_app_data_t (file (entrypoint read open getattr execute map)))
+;; Inherited descriptors: the console was opened by the kernel before the policy
+;; existed (kernel_t), and the payload descriptor before the transition (init_t).
+(allow nilos_app_t self (fd (use)))
+(allow nilos_app_t kernel_t (fd (use)))
+(allow nilos_app_t init_t (fd (use)))
+;; The sandbox masks devices with a null node; the app's stdio may land on an
+;; unlabeled one.
+(allow nilos_app_t unlabeled_t (chr_file (read write open getattr)))
+;; The launcher relays the app's stdout/stderr through a pipe (the console is a
+;; device node an app may not open).
+(allow nilos_app_t pipe_t (fifo_file (read write open getattr)))
+(allow nilos_app_t devnull_t (fd (use)))
+;; Reaching its own payload means traversing the root directory.
+(allow nilos_app_t rootfs_t (dir (search getattr read)))
+;; The path-mediation supervisor resolves the app's paths through
+;; /proc/<pid>/root, which needs ptrace-mode read over the app.
+(allow init_t self (capability (sys_ptrace)))
+(allow init_t nilos_app_t (process (ptrace)))
+;; nilrt's path-mediation supervisor resolves the app's paths through
+;; /proc/<pid>/root, so the launcher needs to traverse the app's proc entries.
+(allow init_t nilos_app_t (dir (search getattr read)))
+(allow init_t nilos_app_t (file (read open getattr)))
+(allow init_t nilos_app_t (lnk_file (read getattr)))
+(allow nilos_app_t proc_t (dir (search getattr read)))
+;; Inside its PID namespace `/proc/self` resolves to `/proc/1`, which carries the
+;; app's own domain as its label.
+(allow nilos_app_t self (dir (search getattr read)))
+(allow nilos_app_t self (file (read open getattr)))
+(allow nilos_app_t self (lnk_file (read getattr)))
+(allow nilos_app_t proc_t (file (read open getattr)))
+(allow nilos_app_t proc_t (lnk_file (read getattr)))
+;; The console descriptor was opened before the policy existed, so its file SID
+;; is rootfs_t; relabeling the inode cannot change an open descriptor.
+(allow nilos_app_t rootfs_t (chr_file (write getattr)))
+(allow nilos_app_t console_t (chr_file (write open getattr)))
+(allow nilos_app_t devnull_t (chr_file (read write open getattr)))
+;; The sandbox drops to a per-app uid; the app owns nothing it needs to set.
+(allow nilos_app_t self (process (sigchld signal getsched setsched)))

@@ -221,6 +221,16 @@ class SelinuxPolicyTests(unittest.TestCase):
             )
         self.assertGreater(checked, 0, "no confined socket-activated service found")
 
+    def test_app_domain_is_not_a_service_domain(self):
+        """The app must not inherit the service baseline: it is not a member of
+        the `domain` attribute, so every capability it has is listed in
+        25-app-domain.cil."""
+        attr = re.search(r"\(typeattributeset\s+domain\s*\(([^)]*)\)", self.text, re.S)
+        self.assertIsNotNone(attr)
+        self.assertNotIn("nilos_app_t", attr.group(1).split())
+        self.assertIn("(type nilos_app_t)", self.text)
+        self.assertIn("(allow init_t nilos_app_t (process (transition", self.text)
+
     def test_every_supervised_service_has_a_domain_and_a_context(self):
         """A daemon without a domain inherits init_t; without a filecon the
         transition cannot fire. Both are silent, so assert both here."""

@@ -69,6 +69,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "appcheck"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "argon2"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1293,6 +1300,17 @@ dependencies = [
  "nilsd",
  "nix 0.27.1",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nilapp-probe"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "libc",
+ "nilpkg",
+ "nilrt",
  "serde_json",
 ]
 

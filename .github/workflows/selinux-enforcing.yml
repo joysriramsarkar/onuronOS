@@ -86,4 +86,4 @@ jobs:
           python3 build/mkinitramfs.py
 
       - name: Enforcing boot with zero AVC denials
-        run: python3 build/qemu-selinux-test.py --kernel "$HOME/kbuild/selinux/bzImage" --require-zero-avc --require-domains --require-ipc
+        run: python3 build/qemu-selinux-test.py --kernel "$HOME/kbuild/selinux/bzImage" --require-zero-avc --require-domains --require-ipc --require-app

@@ -10,8 +10,8 @@ It is an inventory, not legal advice. It does not decide whether any combination
 
 | Item | Count |
 |---|---|
-| Rust packages (workspace + transitive) | 361 |
-| — workspace-owned | 88 |
+| Rust packages (workspace + transitive) | 363 |
+| — workspace-owned | 90 |
 | — third-party | 273 |
 | Non-Rust components | 7 |
 | Bundled assets | 14 |
@@ -136,6 +136,7 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | allocator-api2 | 0.2.21 | MIT OR Apache-2.0 | no | — | https://github.com/zakarumych/allocator-api2 |
 | android-host | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | animdemo | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| appcheck | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | argon2 | 0.5.3 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/password-hashes/tree/master/argon2 |
 | ash | 0.37.3+1.3.251 | MIT OR Apache-2.0 | no | — | https://github.com/MaikKlein/ash |
 | audiod | 0.1.0 | AGPL-3.0-only | yes | — | — |
@@ -266,6 +267,7 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | nilagent | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilandroid-client | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilandroidd | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| nilapp-probe | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | nilaudio | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilauth | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilbus | 0.1.0 | AGPL-3.0-only | yes | — | — |
