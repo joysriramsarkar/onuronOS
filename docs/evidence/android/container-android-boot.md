@@ -12,7 +12,7 @@ Android compatibility.
 |---|---|
 | Kernel | Linux 6.6.110 x86_64 from `build/android/build-binderfs-kernel.sh` (binderfs + USER_NS enabled); `binderfs-probe.py --require-ready` green on this exact bzImage before the run |
 | System image | Waydroid LineageOS 20.0 x86_64 VANILLA `lineage-20.0-20260927-VANILLA-waydroid_x86_64-system.zip`, 847449341 bytes, sha256 `053552725bf4ae25e2d3f7e6f1947203294aa9d73dc17fe1f3abe646e5d3bd8a` |
-| Vendor image | Waydroid LineageOS 20.0 x86_64 MAINLINE `lineage-20.0-20261022-MAINLINE-...` pair date `20260927`, 189818687 bytes, sha256 `d911b8353f6c807b94790b1c41c67e863a9f3dcd1cf3ec0232351398235afd7a` |
+| Vendor image | Waydroid LineageOS 20.0 x86_64 MAINLINE `lineage-20.0-20260927-MAINLINE-waydroid_x86_64-vendor.zip`, 189818687 bytes, sha256 `d911b8353f6c807b94790b1c41c67e863a9f3dcd1cf3ec0232351398235afd7a` |
 | Base initramfs | `out/qemu-x86_64/nilos-initramfs.cpio.gz` (`mkinitramfs.py`), merged with the extracted trees under `/android-src/{rootfs,system,vendor,data}` |
 | Guest | QEMU x86_64, 4096 MB, `onuron.selinux=off selinux=0` (see "SELinux" below), service `android-real` = `container-bootstrap --allow-no-userns --tmpfs-mb=3072` |
 
@@ -84,13 +84,36 @@ What this proves, narrowly:
 
 ## What remains open (next steps, in order)
 
-- Device nodes in the container are a **product decision**, not test
-  scaffolding: binder (`/dev/binder`, `hwbinder`, `vbinder` via
-  binderfs), `/dev/kmsg` for init logging, `/dev/null`, pts. The
-  current isolation policy forbids kmsg/input/mem/port; binder wiring
-  needs its own ADR-level decision (ADR-0017 step 3+).
+- Device nodes in the container: binder/null/etc. now created (second
+  run below); whether they stay visible across Android init's own
+  devtmpfs mount is the open product question, as is any kmsg
+  exposure beyond the bring-up gate (ADR-0017 step 3+).
 - Why init exits 129 needs its logs: with a kmsg node (if decided) or a
   logd socket, the first-stage failure reason becomes visible.
+
+## Second run (2026-12-10, device nodes added)
+
+`nilandroidd` now creates device nodes on the container `/dev` tmpfs
+(`create_container_dev_nodes`): null/zero/full/random/urandom, binder
+devices bind-mounted from a binderfs mount at `/run/binderfs`, and
+`/dev/kmsg` only behind the explicit bring-up gate
+`ONURON_ANDROID_ALLOW_KMSG=1` (mirrors the existing no-userns gate;
+the isolation profile still forbids kmsg as a mount source). The
+compat kernel now pre-creates `binder,hwbinder,vbinder`
+(`CONFIG_ANDROID_BINDER_DEVICES`).
+
+Measured: binderfs mount **succeeds** (an earlier `ENODEV` was the
+filesystem type name — it is registered as `binder`, not `binderfs`;
+verified with a standalone guest probe in initial/cloned/user
+namespaces), the kmsg warning fires, Android linker+init still
+execute, and init still exits 129 before any banner — and still
+nothing reaches the serial log even with the kmsg node created
+before exec. Leading hypothesis (unproven): first-stage init mounts
+devtmpfs over `/dev`, hiding the tmpfs nodes (kmsg and binder binds
+alike) before it logs or opens binder. Visible next step: establish
+node visibility across init's own devtmpfs mount (Waydroid/LXC solve
+this in their launch ordering); until then no init log channel
+exists to name the 129 cause.
 - `user namespaces unavailable; container runs with HOST ROOT` — the
   degraded bring-up mode was required (initramfs-root chroot refuses
   userns creation; see `build/android/README.md`). A real-rootfs image

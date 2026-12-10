@@ -76,6 +76,7 @@ impl Default for DeviceAccessPolicy {
         allowed.insert(PathBuf::from("/dev/ashmem"));
         allowed.insert(PathBuf::from("/dev/binder"));
         allowed.insert(PathBuf::from("/dev/hwbinder"));
+        allowed.insert(PathBuf::from("/dev/vbinder"));
         allowed.insert(PathBuf::from("/dev/vndbinder"));
 
         Self {
@@ -196,6 +197,12 @@ mod tests {
         assert!(profile.is_device_permitted(Path::new("/dev/null")));
         assert!(profile.is_device_permitted(Path::new("/dev/urandom")));
         assert!(profile.is_device_permitted(Path::new("/dev/binder")));
+        assert!(profile.is_device_permitted(Path::new("/dev/hwbinder")));
+        assert!(profile.is_device_permitted(Path::new("/dev/vbinder")));
+        // kmsg stays forbidden at the policy level; the bring-up env
+        // gate in spawn is the only way a node ever appears, and it is
+        // not a mount source the plan cross-check accepts.
+        assert!(!profile.is_device_permitted(Path::new("/dev/kmsg")));
     }
 
     #[test]

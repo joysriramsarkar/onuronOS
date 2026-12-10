@@ -514,10 +514,13 @@ Tasks:
       extracted (`build/android/extract-image.py`) and booted under
       nilinit supervision (`container-android-boot-test.py`); Android
       linker+init execute, init exits 129 before its first-stage banner,
-      zygote not reached. Blockers recorded in
-      `docs/evidence/android/container-android-boot.md`: no container
-      device nodes exist (binder/kmsg are a product decision), the
-      attempt ran degraded (no userns, kernel `selinux=0`).
+      zygote not reached. Second run added container device nodes
+      (binderfs mount + binder/null binds; kmsg only behind the
+      `ONURON_ANDROID_ALLOW_KMSG` bring-up gate) — init still exits
+      129 with no visible log, hypothesis: its devtmpfs mount hides
+      the tmpfs nodes. Blockers recorded in
+      `docs/evidence/android/container-android-boot.md`; the attempt
+      ran degraded (no userns, kernel `selinux=0`).
 - [ ] P1-5.3 Supervised launch through `nilinit` (not a test PID 1), with a
       failure/restart policy.
 - [ ] P1-5.4 Graphics bridge: Android surface → Wayland `wl_shm`/dmabuf →

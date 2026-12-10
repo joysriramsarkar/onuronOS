@@ -126,7 +126,7 @@ def services_with_android(repo_services_text):
     entry = (
         "\n[[services]]\n"
         f'name = "{SERVICE_NAME}"\n'
-        'exec = "/usr/bin/container-bootstrap --allow-no-userns --tmpfs-mb=3072"\n'
+        'exec = "/usr/bin/container-bootstrap --allow-no-userns --allow-kmsg --tmpfs-mb=3072"\n'
         'restart = "never"\n'
     )
     return repo_services_text.rstrip() + "\n" + entry
