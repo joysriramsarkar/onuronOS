@@ -615,8 +615,9 @@ device safely.
   ids). The simulator pays two glow blends per frame and ~4× pixel work for
   2× supersampling — fine on a desktop, a design input for the panel path.
 - **Done when:**
-  - `nilsim --selftest` passes 37/37 with 721 taps handled through the single
-    `shell_tap` dispatcher (every registered control handled, by construction).
+  - `nilsim --selftest` passes 37/37 with 2129 taps handled through the single
+    `shell_tap` dispatcher across all three palettes (every registered
+    control handled in every palette, by construction).
   - Tokens match `etc/nilos/design-tokens.json` values that pass WCAG
     measurement (light accent `#8A5B12` 5.20:1, not the draft's 4.35:1 step),
     enforced by an automatic Rust↔JSON consistency test

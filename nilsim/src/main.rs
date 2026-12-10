@@ -9237,19 +9237,6 @@ fn run_selftest() -> i32 {
         let fonts = FontEngine::load();
         let mut wv = WebViewCtx::headless();
         let mut buf = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        let mut walk = SimState::new();
-        walk.load_prefs();
-        walk.refresh_storage();
-        // Seed the state so list-based screens register their per-item
-        // controls (the Recents rail needs at least one card).
-        walk.record_recent_app(
-            "app_phone",
-            "ফোন ও ডায়ালার",
-            "VoLTE HD কল ও পরিচিতি",
-            COLOR_GREEN,
-        );
-        walk.call_active = true;
-
         let variants: Vec<Screen> = vec![
             Screen::Lockscreen,
             Screen::Home,
@@ -9293,32 +9280,54 @@ fn run_selftest() -> i32 {
         ];
         let mut total = 0usize;
         let mut unhandled: Vec<String> = Vec::new();
-        for scr in &variants {
-            walk.screen = scr.clone();
-            buf.fill(0);
-            let pal = walk.palette();
-            let ids: Vec<String> = {
-                let mut painter =
-                    FramePainter::new(&mut buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, pal);
-                painter.high_contrast = walk.high_contrast;
-                painter.text_scale = walk.text_scale();
-                paint_screen(&mut painter, &walk);
-                std::mem::take(&mut painter.buttons)
-                    .iter()
-                    .map(|b| b.id.clone())
-                    .collect()
-            };
-            for id in ids {
-                total += 1;
-                if !shell_tap(&mut walk, &id, 200, &mut wv) {
-                    unhandled.push(format!("{}: {}", screen_tag(scr), id));
-                }
-                // A tap may navigate away; the walk stays on this screen.
+        // Theme regression: the walkthrough runs once per resolved palette,
+        // each pass starting from freshly seeded state, so a screen that
+        // only registers/handles its controls correctly in the default
+        // dark palette fails here instead of on a user's light/AMOLED theme.
+        for theme in [ui::Palette::Dark, ui::Palette::Light, ui::Palette::Amoled] {
+            let mut walk = SimState::new();
+            walk.load_prefs();
+            walk.refresh_storage();
+            walk.amoled = theme == ui::Palette::Amoled;
+            walk.dark_mode = theme.is_dark();
+            // Seed the state so list-based screens register their per-item
+            // controls (the Recents rail needs at least one card).
+            walk.record_recent_app(
+                "app_phone",
+                "ফোন ও ডায়ালার",
+                "VoLTE HD কল ও পরিচিতি",
+                COLOR_GREEN,
+            );
+            walk.call_active = true;
+            for scr in &variants {
                 walk.screen = scr.clone();
+                buf.fill(0);
+                let pal = walk.palette();
+                let ids: Vec<String> = {
+                    let mut painter =
+                        FramePainter::new(&mut buf, SCREEN_WIDTH, SCREEN_HEIGHT, &fonts, pal);
+                    painter.high_contrast = walk.high_contrast;
+                    painter.text_scale = walk.text_scale();
+                    paint_screen(&mut painter, &walk);
+                    std::mem::take(&mut painter.buttons)
+                        .iter()
+                        .map(|b| b.id.clone())
+                        .collect()
+                };
+                for id in ids {
+                    total += 1;
+                    if !shell_tap(&mut walk, &id, 200, &mut wv) {
+                        unhandled.push(format!("{}:{}: {}", theme.name(), screen_tag(scr), id));
+                    }
+                    // A tap may navigate away; the walk stays on this screen.
+                    walk.screen = scr.clone();
+                }
             }
         }
         check(
-            &format!("walkthrough: every registered control is handled ({total} taps)"),
+            &format!(
+                "walkthrough: every registered control is handled in all 3 palettes ({total} taps)"
+            ),
             unhandled.is_empty(),
         );
         if !unhandled.is_empty() {

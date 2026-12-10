@@ -53,7 +53,7 @@ merged; counts are from that run, re-run §8 before quoting them as current):
 | QEMU x86_64 boot | `build/qemu-smoke.py` PASS, 33 services active |
 | QEMU aarch64 boot | `aarch64-qemu` CI job |
 | SELinux enforcing boot | `build/qemu-selinux-test.py --require-zero-avc --require-domains --require-ipc --require-app`: `enforce=1`, 336 labels, **0 AVCs**, 33/33 self-reported domains, 9 activation sockets Ping/Pong, 4 shell clients, signed `.nilax` app in `nilos_app_t` (CI: `selinux-enforcing.yml`) |
-| Simulator shell behaviour | `cargo run -p nilsim -- --selftest`: 37/37 checks, 721 taps handled (UI 3.0, ADR-0042) |
+| Simulator shell behaviour | `cargo run -p nilsim -- --selftest`: 37/37 checks, 2129 taps handled across all three palettes (UI 3.0, ADR-0042) |
 | Persistent data across reboot | `build/qemu-persistence-test.py` |
 | Recovery | `build/qemu-recovery-test.py` (flag, counter, in-place reset, corrupt disk) |
 | fscrypt v2 | `build/fscrypt-probe.py` (unlock, lock eviction, reboot) |
@@ -688,7 +688,7 @@ bash tools/mkdocs.sh --check
 bash security/selinux/build.sh --check
 python3 build/gen-sbom.py --output docs/sbom.cdx.json --check
 python3 build/gen-third-party.py --check
-cargo run -p nilsim -- --selftest                  # 37/37, 721 taps (UI 3.0)
+cargo run -p nilsim -- --selftest                  # 37/37, 2129 taps / 3 palettes (UI 3.0)
 python3 build/check-reproducible.py --real-disk
 python3 build/qemu-smoke.py
 python3 build/qemu-persistence-test.py
