@@ -223,6 +223,7 @@ impl TelephonyManager {
             network_type: self.network_type.clone(),
             active_calls: self.active_calls.clone(),
             unread_sms_count: self.sms_inbox.len(),
+            is_simulated: !self.is_hardware,
         }
     }
 
@@ -700,7 +701,8 @@ fn run_unix_socket_server(manager: Arc<Mutex<TelephonyManager>>, sock_path: Path
         "[telephonyd] Listening for IPC connections on {}",
         sock_path.display()
     );
-    let _ = nilsd::notify_ready("telephonyd", Some(TELEPHONY_SOCK_PATH));
+    let ready_path = sock_path.to_string_lossy();
+    let _ = nilsd::notify_ready("telephonyd", Some(&ready_path));
 
     let policy = nilsd::auth::load_default_policy();
     for stream in listener.incoming() {
@@ -739,7 +741,13 @@ fn main() {
 
     #[cfg(unix)]
     {
-        let sock_path = PathBuf::from(TELEPHONY_SOCK_PATH);
+        // Env override mirrors powerd/netd: integration tests start a real
+        // telephonyd on a private socket. Only the address changes.
+        let sock_path = std::env::var("ONURON_TELEPHONY_SOCKET")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(TELEPHONY_SOCK_PATH));
         let mgr = Arc::clone(&_manager);
         thread::spawn(move || {
             run_unix_socket_server(mgr, sock_path);

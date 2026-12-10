@@ -369,16 +369,16 @@ hardware = "not-validated"
 name = "Bluetooth Subsystem (btd)"
 tier = "functional-prototype"
 tested = "automated"
-details = "Linux sysfs /sys/class/bluetooth/ & RFKILL adapter discovery, device pairing state, scan discovery"
-evidence = ["services/btd/"]
+details = "Linux sysfs /sys/class/bluetooth/ & RFKILL adapter discovery, device pairing state, scan discovery. Typed client `runtime/nilbt` (strict + infallible accessors, `BtStatePayload.is_simulated` reported by the daemon when no adapter exists) with a real-daemon round-trip test"
+evidence = ["services/btd/", "runtime/nilbt/", "protocol/src/lib.rs"]
 simulated = false
 
 [[entries]]
 name = "Cellular Telephony Daemon (telephonyd)"
 tier = "functional-prototype"
 tested = "automated"
-details = "Modem detection via sysfs & dev nodes (/dev/ttyUSB*, /dev/cdc-wdm*), SIM state management, VoLTE registration, call lifecycle, SMS store; Indian ERSS (`112`, `100`, `101`, `102`, `108`, etc.) & global (`911`, `999`, `110`, `119`, `000`, `111`) emergency classifier with lockscreen/no-SIM bypass routing; OASIS CAP 1.2 XML/JSON & 3GPP TS 23.041 cell-broadcast parser (NDMA Sachet area/expiry/dedup atomic store, `AT+CSCB?`, IPC `0x0410..=0x0415`); `ServiceStatusPayload.is_simulated` & emergency routing report simulated baseband when modem hardware is absent [SIMULATED]"
-evidence = ["services/telephonyd/src/main.rs", "services/telephonyd/src/emergency.rs", "services/telephonyd/src/cell_broadcast.rs"]
+details = "Modem detection via sysfs & dev nodes (/dev/ttyUSB*, /dev/cdc-wdm*), SIM state management, VoLTE registration, call lifecycle, SMS store; Indian ERSS (`112`, `100`, `101`, `102`, `108`, etc.) & global (`911`, `999`, `110`, `119`, `000`, `111`) emergency classifier with lockscreen/no-SIM bypass routing; OASIS CAP 1.2 XML/JSON & 3GPP TS 23.041 cell-broadcast parser (NDMA Sachet area/expiry/dedup atomic store, `AT+CSCB?`, IPC `0x0410..=0x0415`); `ServiceStatusPayload.is_simulated` & emergency routing report simulated baseband when modem hardware is absent [SIMULATED]. Typed client `runtime/nilphone` (strict + infallible accessors, `TelephonyStatePayload.is_simulated` = no modem hardware) with a real-daemon round-trip test"
+evidence = ["services/telephonyd/src/main.rs", "services/telephonyd/src/emergency.rs", "services/telephonyd/src/cell_broadcast.rs", "runtime/nilphone/", "protocol/src/lib.rs"]
 simulated = true
 
 [[entries]]

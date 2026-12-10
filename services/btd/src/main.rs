@@ -25,6 +25,10 @@ pub struct BluetoothManager {
     pub discovering: bool,
     pub paired_devices: Vec<BtDevicePayload>,
     pub discovered_devices: Vec<BtDevicePayload>,
+    /// Whether a real adapter was found at startup. Without one the
+    /// manager runs on seeded software state, which `get_state` reports
+    /// as simulated so clients never present it as hardware.
+    pub hardware_present: bool,
 }
 
 impl Default for BluetoothManager {
@@ -43,6 +47,7 @@ impl BluetoothManager {
             discovering: false,
             paired_devices: Vec::new(),
             discovered_devices: Vec::new(),
+            hardware_present: found,
         };
 
         // Seed with sample paired devices if in simulator/prototype mode
@@ -92,6 +97,7 @@ impl BluetoothManager {
             address: self.address.clone(),
             discovering: self.discovering,
             connected_devices: connected,
+            is_simulated: !self.hardware_present,
         }
     }
 
@@ -279,11 +285,18 @@ fn main() {
 
     #[cfg(unix)]
     {
-        let sock_path = PathBuf::from(BT_SOCK_PATH);
-        match nilsd::first_listener_or_bind(BT_SOCK_PATH) {
+        // Env override mirrors powerd/netd: integration tests start a real
+        // btd on a private socket. Only the address changes.
+        let sock_path = std::env::var("ONURON_BT_SOCKET")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(BT_SOCK_PATH));
+        match nilsd::first_listener_or_bind(&sock_path.to_string_lossy()) {
             Ok(listener) => {
                 println!("[btd] Listening for IPC at {}", sock_path.display());
-                let _ = nilsd::notify_ready("btd", Some(BT_SOCK_PATH));
+                let ready_path = sock_path.to_string_lossy();
+                let _ = nilsd::notify_ready("btd", Some(&ready_path));
                 let mgr = Arc::clone(&manager);
                 thread::spawn(move || {
                     let policy = nilsd::auth::load_default_policy();

@@ -128,11 +128,16 @@ Tasks:
       runs the real `serve_with_policy` loop and exchanges a framed Ping/Pong.
 - [ ] P0-1.4b Typed client crates per daemon (or one generated client) so the
       shell/apps can call them without hand-rolling frames. Exists today:
-      `runtime/nilpower`, `nilnet`, `nilauth`, `nilnotify`, `nilaudio`,
+      `runtime/nilpower`, `nilnet`, `nilphone` (telephonyd state),
+      `nilbt` (btd state), `nilauth`, `nilnotify`, `nilaudio`,
       `nilcam`, `nilbus-client`, `nilandroid-client` (plus `nilmsg` for the
       Matrix path and the Wayland seat's internal `inputd` bridge). Missing:
-      typed clients for `inputd` (as a shell-facing client), `telephonyd`,
-      `btd`, `nilupd`, `nilperf`, and the six framed daemons below.
+      typed clients for `inputd` (as a shell-facing client),
+      `nilupd`, `nilperf`, and the six framed daemons below. The telephony/
+      bluetooth clients carry strict + infallible accessors and real-daemon
+      round-trip tests like `powerd_ipc.rs`; their state payloads gained
+      `is_simulated` (daemon-reported, serde-defaulted) with pessimistic
+      `Default` impls in `protocol`.
       *Task ID: SEC-2. Acceptance: one strict (`try_*`) + one infallible
       accessor per client, IPC round-trip tests like
       `runtime/nilpower/tests/powerd_ipc.rs`, and a boot-log client call for
