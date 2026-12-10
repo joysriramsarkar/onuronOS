@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+nilprotocol = { path = "../protocol" }
+nilsr-client = { path = "../runtime/nilsr" }
 nilrt = { path = "../runtime/nilrt" }
 nilhal = { path = "../runtime/nilhal" }
 nilbus-client = { path = "../runtime/nilbus-client" }
