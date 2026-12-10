@@ -1712,6 +1712,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nilupdate"
+version = "0.1.0"
+dependencies = [
+ "nilprotocol",
+]
+
+[[package]]
 name = "nilwdt"
 version = "0.1.0"
 dependencies = [

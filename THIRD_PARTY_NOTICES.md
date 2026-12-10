@@ -10,8 +10,8 @@ It is an inventory, not legal advice. It does not decide whether any combination
 
 | Item | Count |
 |---|---|
-| Rust packages (workspace + transitive) | 366 |
-| — workspace-owned | 93 |
+| Rust packages (workspace + transitive) | 367 |
+| — workspace-owned | 94 |
 | — third-party | 273 |
 | Non-Rust components | 7 |
 | Bundled assets | 14 |
@@ -304,6 +304,7 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | nilui-gpu | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilup | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilupd | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| nilupdate | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilwdt | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilweb | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nix | 0.24.3 | MIT | no | — | https://github.com/nix-rust/nix |

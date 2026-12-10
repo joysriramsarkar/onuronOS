@@ -196,25 +196,14 @@ pub(crate) struct PendingUpdate {
     pub(crate) tree: String,
 }
 
-/// State of an individual boot slot according to the boot control system.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct BootSlotInfo {
-    pub slot: String,
-    pub is_active: bool,
-    pub is_successful: bool,
-    pub tries_remaining: u8,
-    pub is_bootable: bool,
-}
+// Wire types live in `nilprotocol` (shared with runtime/nilupdate);
+// re-exported here under the names this crate has always used.
+pub use nilprotocol::{BootControlStatus, BootSlotInfo, UpdateSlotStatus, UpdateStatusPayload};
 
-/// Boot control status view.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct BootControlStatus {
-    pub current_slot: String,
-    pub fallback_slot: String,
-    pub is_simulated: bool,
-    pub backend_name: String,
-    pub slots: Vec<BootSlotInfo>,
-}
+/// Whole-install status view (`UpdateStatusPayload` in `nilprotocol`).
+pub type Status = UpdateStatusPayload;
+/// Per-slot status view (`UpdateSlotStatus` in `nilprotocol`).
+pub type SlotStatus = UpdateSlotStatus;
 
 /// Abstraction for platform boot-control operations.
 pub trait BootControl: Send + Sync {
@@ -399,33 +388,6 @@ impl BootControl for SimulatedBootControl {
     fn is_simulated(&self) -> bool {
         true
     }
-}
-
-/// Per-slot view for `nilupd status`.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct SlotStatus {
-    pub slot: String,
-    pub active: bool,
-    pub version: Option<String>,
-    /// Image digest for an image slot; file-list digest for a payload slot.
-    pub image_sha256: Option<String>,
-    /// `"image"` or `"payload"`.
-    #[serde(default)]
-    pub format: String,
-}
-
-/// Whole-install view for `nilupd status`.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct Status {
-    pub active_slot: String,
-    /// Image digest for an image slot; file-list digest for a payload slot.
-    pub running_image_sha256: String,
-    #[serde(default)]
-    pub running_format: String,
-    pub pending: bool,
-    pub slots: Vec<SlotStatus>,
-    #[serde(default)]
-    pub boot_control: Option<BootControlStatus>,
 }
 
 /// Default install root for the system image. Development hosts keep it under
@@ -1260,6 +1222,7 @@ pub fn status(install_root: &std::path::Path) -> Result<Status, String> {
         pending: install_root.join(PENDING_FILE).exists(),
         slots,
         boot_control,
+        is_simulated: false,
     })
 }
 
@@ -1328,15 +1291,22 @@ pub fn run_daemon() -> ! {
         let root_ipc = install_root.clone();
         let key_ipc = key_dir.clone();
         std::thread::spawn(move || {
-            let listener = match nilsd::first_listener_or_bind("/run/onuron/update.sock") {
+            // Env override mirrors powerd/netd: tests/tools may bind a
+            // private socket. Only the address changes; the root-only IPC
+            // policy still gates who may connect.
+            let sock_path = std::env::var("ONURON_UPDATE_SOCKET")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "/run/onuron/update.sock".to_string());
+            let listener = match nilsd::first_listener_or_bind(&sock_path) {
                 Ok(l) => l,
                 Err(e) => {
-                    eprintln!("[nilupd] Failed to bind IPC socket /run/onuron/update.sock: {e}");
+                    eprintln!("[nilupd] Failed to bind IPC socket {sock_path}: {e}");
                     return;
                 }
             };
-            println!("\x1b[1;32m[nilupd] [  OK  ]\x1b[0m IPC Server listening on /run/onuron/update.sock");
-            let _ = nilsd::notify_ready("nilupd", Some("/run/onuron/update.sock"));
+            println!("\x1b[1;32m[nilupd] [  OK  ]\x1b[0m IPC Server listening on {sock_path}");
+            let _ = nilsd::notify_ready("nilupd", Some(&sock_path));
 
             let policy = nilsd::auth::load_default_policy();
             for stream in listener.incoming() {

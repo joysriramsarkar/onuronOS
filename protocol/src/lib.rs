@@ -759,6 +759,78 @@ impl Default for SystemPerfSnapshot {
     }
 }
 
+// ─── Update payloads (nilupd, 0x0500) ───────────────────────────────────────
+// Moved from services/nilupd's lib so typed clients
+// (runtime/nilupdate) and the daemon share one definition. nilupd
+// re-exports these as `Status`/`SlotStatus` aliases.
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct BootSlotInfo {
+    pub slot: String,
+    pub is_active: bool,
+    pub is_successful: bool,
+    pub tries_remaining: u8,
+    pub is_bootable: bool,
+}
+
+/// Boot control status view.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct BootControlStatus {
+    pub current_slot: String,
+    pub fallback_slot: String,
+    pub is_simulated: bool,
+    pub backend_name: String,
+    pub slots: Vec<BootSlotInfo>,
+}
+
+/// Per-slot view for `nilupd status`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct UpdateSlotStatus {
+    pub slot: String,
+    pub active: bool,
+    pub version: Option<String>,
+    /// Image digest for an image slot; file-list digest for a payload slot.
+    pub image_sha256: Option<String>,
+    /// `"image"` or `"payload"`.
+    #[serde(default)]
+    pub format: String,
+}
+
+/// Whole-install view for `nilupd status`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct UpdateStatusPayload {
+    pub active_slot: String,
+    /// Image digest for an image slot; file-list digest for a payload slot.
+    pub running_image_sha256: String,
+    #[serde(default)]
+    pub running_format: String,
+    pub pending: bool,
+    pub slots: Vec<UpdateSlotStatus>,
+    #[serde(default)]
+    pub boot_control: Option<BootControlStatus>,
+    /// True only for a client-side fallback payload (nilupd unreachable);
+    /// a daemon-produced status is real install state, flagged false.
+    #[serde(default)]
+    pub is_simulated: bool,
+}
+
+impl Default for UpdateStatusPayload {
+    /// Empty placeholder for "update status unknown": no active slot
+    /// claimed, nothing pending. Typed clients return this (flagged
+    /// simulated) when nilupd is unreachable — never a fabricated slot.
+    fn default() -> Self {
+        Self {
+            active_slot: String::new(),
+            running_image_sha256: String::new(),
+            running_format: String::new(),
+            pending: false,
+            slots: Vec::new(),
+            boot_control: None,
+            is_simulated: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceReadyPayload {
     pub service_name: String,

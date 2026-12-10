@@ -1840,6 +1840,13 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:cargo/nilupdate@0.1.0",
+      "name": "nilupdate",
+      "purl": "pkg:cargo/nilupdate@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
       "bom-ref": "pkg:cargo/nilwdt@0.1.0",
       "name": "nilwdt",
       "purl": "pkg:cargo/nilwdt@0.1.0",
