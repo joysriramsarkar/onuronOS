@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""build/fajita/build_fajita.py -- OnePlus 6T (fajita) boot image pipeline.
+"""build/fajita/build_fajita.py -- SDM845 device boot image pipeline.
 
-One canonical path:
+One canonical path, parameterised by a target spec
+(``targets/<id>/target.toml``; fajita by default, beryllium via
+``build/fajita/build-beryllium.sh``):
 
     target spec -> kernel config merge -> Image.gz + DTB -> initramfs
                 -> Android boot header v2 -> verify -> SHA-256 -> manifest
@@ -11,10 +13,15 @@ second builder and no placeholder image: every missing input is reported with
 the exact path or command needed, the process exits non-zero, and no `boot.img`
 is left behind.
 
+Device facts (id, codename, DTB variants, offsets, appended-vs-field DTB) come
+only from the spec + its kernel lock, never from this file: a wrong guess here
+would silently produce an image for the wrong phone. See ADR-0029 (fajita) and
+ADR-0043 (second SDM845 candidate, beryllium).
+
 What this does NOT do: it does not flash or boot anything, it does not build a
 userspace rootfs (pass `--rootfs`/`--initramfs`), and it does not claim that the
-v2 `dtb` field is honoured by the fajita bootloader. See
-`docs/adr/0029-fajita-boot-image.md`.
+v2 `dtb` field is honoured by any bootloader (fajita may need the appended-DTB
+fallback; beryllium uses appended DTB per its deviceinfo).
 
 `--check` validates the spec and the packer without a kernel tree, toolchain,
 firmware or device; CI runs it.
@@ -144,6 +151,20 @@ def load_spec(path: str) -> Dict[str, Any]:
         partitions[name] = dict(entry)
         partitions[name]["size_int"] = _partition_size(entry)
 
+    variants: List[Dict[str, Any]] = []
+    for entry in cfg.get("variants", []):
+        if not entry.get("name"):
+            raise BuildError(f"variant entry without a name in {path}")
+        variants.append(dict(entry))
+    if not variants and device.get("dtb"):
+        variants = [{"name": str(device.get("codename", "default")), "dtb": device.get("dtb")}]
+
+    append_raw = bootimg.get("append_dtb", False)
+    if isinstance(append_raw, str):
+        append_dtb = append_raw.strip().lower() in ("true", "1", "yes")
+    else:
+        append_dtb = bool(append_raw)
+
     return {
         "path": os.path.abspath(path),
         "base_dir": base_dir,
@@ -154,6 +175,8 @@ def load_spec(path: str) -> Dict[str, Any]:
         "bootimg": bootimg,
         "kernel": kernel,
         "firmware": firmware,
+        "variants": variants,
+        "append_dtb": append_dtb,
         "partitions": partitions,
         "bootimg_ints": {
             "header_version": _as_int(bootimg.get("header_version", 2), "bootimg.header_version"),
@@ -171,6 +194,47 @@ def load_spec(path: str) -> Dict[str, Any]:
     }
 
 
+def select_variant(spec: Dict[str, Any], requested: Optional[str]) -> Dict[str, Any]:
+    """Pick the DTB variant for this build.
+
+    A spec with several variants (beryllium: Tianma vs EBBG panels) must never
+    silently pick one: the wrong DTB means a blank display, so the builder has
+    to name the variant it is packing for.
+    """
+    variants = spec.get("variants") or []
+    if not variants:
+        raise BuildError(f"spec {_rel(spec['path'])} declares no DTB variant (device.dtb missing)")
+    names = [str(v.get("name")) for v in variants]
+    if requested:
+        for variant in variants:
+            if str(variant.get("name")) == requested:
+                return variant
+        raise BuildError(
+            f"unknown DTB variant {requested!r} for {spec['target'].get('id')}; "
+            f"declared variants: {', '.join(names)}"
+        )
+    if len(variants) > 1:
+        raise BuildError(
+            f"spec declares {len(variants)} DTB variants ({', '.join(names)}); "
+            "pass --dtb-variant <name> for the exact device/panel being built "
+            "(a wrong variant boots with a blank display)"
+        )
+    return variants[0]
+
+
+def lock_variants(spec: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Variants from the kernel lock (single-entry for pre-variant locks)."""
+    lock_path = os.path.join(spec["base_dir"], spec["kernel"].get("source_lock", ""))
+    lock = _read_toml(lock_path)
+    declared = lock.get("variants") or []
+    if declared:
+        return [dict(v) for v in declared]
+    ksec = lock.get("kernel", {})
+    return [{"name": str(spec["device"].get("codename", "default")),
+             "dts": ksec.get("dts", ""), "dtb": ksec.get("dtb", ""),
+             "dts_content_sha256": ksec.get("dts_content_sha256", "")}]
+
+
 def validate_spec(spec: Dict[str, Any]) -> List[str]:
     """Return a list of human-readable spec errors (empty means valid)."""
     errors: List[str] = []
@@ -178,8 +242,12 @@ def validate_spec(spec: Dict[str, Any]) -> List[str]:
     device = spec["device"]
     boot = spec["bootimg_ints"]
 
-    if target.get("id") != "oneplus-fajita":
-        errors.append(f"target.id is {target.get('id')!r}, expected 'oneplus-fajita'")
+    expected_id = os.path.basename(spec["base_dir"])
+    if target.get("id") != expected_id:
+        errors.append(
+            f"target.id is {target.get('id')!r}, expected {expected_id!r} "
+            f"(the targets/<id>/ directory holding this spec)"
+        )
     if target.get("architecture") not in ("arm64", "aarch64"):
         errors.append(
             f"target.architecture is {target.get('architecture')!r}, expected 'arm64'"
@@ -188,11 +256,19 @@ def validate_spec(spec: Dict[str, Any]) -> List[str]:
         errors.append(
             f"target.image_format is {target.get('image_format')!r}, expected 'boot.img'"
         )
-    if device.get("codename") != "fajita":
-        errors.append(f"device.codename is {device.get('codename')!r}, expected 'fajita'")
-    expected_dtb = "qcom/sdm845-oneplus-fajita.dtb"
-    if device.get("dtb") != expected_dtb:
-        errors.append(f"device.dtb is {device.get('dtb')!r}, expected {expected_dtb!r}")
+    if not device.get("codename"):
+        errors.append("device.codename is missing")
+    variant_names = set()
+    for variant in spec.get("variants") or []:
+        vname = str(variant.get("name", ""))
+        if vname in variant_names:
+            errors.append(f"duplicate DTB variant {vname!r} in the spec")
+        variant_names.add(vname)
+        vdtb = str(variant.get("dtb", ""))
+        if not vdtb.endswith(".dtb"):
+            errors.append(f"variant {vname!r} dtb is {vdtb!r}, expected a .dtb path")
+    if not variant_names:
+        errors.append("no DTB variant declared (device.dtb or [[variants]] missing)")
 
     if boot["header_version"] != 2:
         errors.append(
@@ -202,7 +278,7 @@ def validate_spec(spec: Dict[str, Any]) -> List[str]:
     if boot["page_size"] != 4096:
         errors.append(
             f"bootimg.page_size is {boot['page_size']}, expected 4096 "
-            "(fajita deviceinfo_flash_pagesize)"
+            "(postmarketOS deviceinfo_flash_pagesize for these SDM845 targets)"
         )
     if not spec["cmdline"]:
         errors.append("bootimg.cmdline is empty")
@@ -239,13 +315,31 @@ def validate_spec(spec: Dict[str, Any]) -> List[str]:
         try:
             lock = _read_toml(lock_path)
             ksec = lock.get("kernel", {})
-            for key in ("repository", "tag", "commit", "dts", "dtb"):
+            for key in ("repository", "tag", "commit"):
                 if not ksec.get(key):
                     errors.append(f"kernel lock {_rel(lock_path)} has no kernel.{key}")
+            if not ksec.get("dts") and not lock.get("variants"):
+                errors.append(f"kernel lock {_rel(lock_path)} has no kernel.dts and no [[variants]]")
             commit = str(ksec.get("commit", ""))
             if commit and (len(commit) != 40 or any(c not in "0123456789abcdef" for c in commit.lower())):
                 errors.append(
                     f"kernel lock commit {commit!r} is not a 40-character git SHA"
+                )
+            lock_variant_names = set()
+            for entry in lock.get("variants", []) or []:
+                lname = str(entry.get("name", ""))
+                lock_variant_names.add(lname)
+                for key in ("dts", "dtb"):
+                    if not entry.get(key):
+                        errors.append(f"kernel lock variant {lname!r} has no {key}")
+                sha = str(entry.get("dts_content_sha256", ""))
+                if sha and (len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha.lower())):
+                    errors.append(f"kernel lock variant {lname!r} dts_content_sha256 is not a SHA-256")
+            spec_variant_names = {str(v.get("name")) for v in spec.get("variants") or []}
+            if lock_variant_names and spec_variant_names and lock_variant_names != spec_variant_names:
+                errors.append(
+                    f"kernel lock variants {sorted(lock_variant_names)} do not match "
+                    f"spec variants {sorted(spec_variant_names)}"
                 )
         except BuildError as exc:
             errors.append(str(exc))
@@ -375,7 +469,7 @@ def _run(cmd: List[str], cwd: str) -> None:
         )
 
 
-def resolve_kernel(args, spec: Dict[str, Any], out_dir: str) -> Dict[str, Any]:
+def resolve_kernel(args, spec: Dict[str, Any], out_dir: str, variant: Dict[str, Any]) -> Dict[str, Any]:
     """Return {image_path, dtb_path, build_record} for a prebuilt or built kernel."""
     if args.kernel_image or args.dtb:
         if not (args.kernel_image and args.dtb):
@@ -393,20 +487,25 @@ def resolve_kernel(args, spec: Dict[str, Any], out_dir: str) -> Dict[str, Any]:
                 "mode": "prebuilt",
                 "image": image,
                 "dtb": dtb,
+                "variant": str(variant.get("name")),
                 "pinned_commit": _pinned_commit(spec),
                 "actual_commit": None,
                 "note": "prebuilt kernel/dtb supplied; no kernel build was run",
             },
         }
 
-    kernel_src = args.kernel_src or os.environ.get("FAJITA_KERNEL_SRC")
+    codename = str(spec["device"].get("codename", "")).upper()
+    kernel_src = (
+        args.kernel_src
+        or os.environ.get(f"{codename}_KERNEL_SRC")
+        or os.environ.get("ONURON_KERNEL_SRC")
+        or os.environ.get("FAJITA_KERNEL_SRC")
+    )
     if not kernel_src:
+        lock_rel = _rel(os.path.join(spec["base_dir"], spec["kernel"].get("source_lock", "")))
         raise BuildError(
             "kernel source not supplied: pass --kernel-src PATH or set "
-            "FAJITA_KERNEL_SRC. The pinned tree is "
-            "https://gitlab.com/sdm845-mainline/linux tag sdm845-6.11 "
-            "(commit 2fa43795f607c67020ac78662e12ecb89a9d737c); see "
-            "targets/oneplus-fajita/kernel/source.lock"
+            f"{codename}_KERNEL_SRC. The pinned tree is recorded in {lock_rel}"
         )
     kernel_src = os.path.abspath(kernel_src)
     if not os.path.isdir(kernel_src):
@@ -421,24 +520,33 @@ def resolve_kernel(args, spec: Dict[str, Any], out_dir: str) -> Dict[str, Any]:
 
     lock = _read_toml(os.path.join(spec["base_dir"], spec["kernel"]["source_lock"]))
     ksec = lock.get("kernel", {})
-    dts_rel = ksec.get("dts", "arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dts")
-    dtb_rel = ksec.get("dtb", "arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dtb")
-    dtb_target = ksec.get("dtb_make_target", dtb_rel)
+    lock_variant = next(
+        (v for v in lock_variants(spec) if str(v.get("name")) == str(variant.get("name"))),
+        lock_variants(spec)[0],
+    )
+    dts_rel = lock_variant.get("dts") or "arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dts"
+    dtb_rel = lock_variant.get("dtb") or variant.get("dtb", "")
+    dtb_target = (
+        lock_variant.get("dtb_make_target")
+        or ksec.get("dtb_make_target")
+        or variant.get("dtb_make_target")
+        or dtb_rel
+    )
+    lock_rel = _rel(os.path.join(spec["base_dir"], spec["kernel"]["source_lock"]))
     dts_path = os.path.join(kernel_src, dts_rel)
     if not os.path.isfile(dts_path):
         raise BuildError(
             f"device tree source not found: {dts_path}. The pinned tree "
-            "(sdm845-mainline sdm845-6.11) contains "
+            f"({ksec.get('repository', 'see lock')} tag {ksec.get('tag', '?')}) contains "
             f"{dts_rel}; check that --kernel-src points at it"
         )
-    expected_dts_sha = ksec.get("dts_content_sha256")
+    expected_dts_sha = lock_variant.get("dts_content_sha256")
     dts_sha = sha256_file(dts_path)
     if expected_dts_sha and dts_sha != expected_dts_sha:
         raise BuildError(
             f"device tree source does not match the pinned hash: {dts_path} "
             f"is sha256 {dts_sha}, expected {expected_dts_sha} "
-            "(targets/oneplus-fajita/kernel/source.lock). Use the sdm845-6.11 "
-            "checkout, not a modified tree"
+            f"({lock_rel}). Use the pinned checkout, not a modified tree"
         )
 
     objdir = os.path.join(out_dir, "kernel-build")
@@ -488,7 +596,7 @@ def resolve_kernel(args, spec: Dict[str, Any], out_dir: str) -> Dict[str, Any]:
     if actual_commit and pinned and actual_commit != pinned:
         print(
             f"[WARN] kernel source HEAD {actual_commit} does not match the pin "
-            f"{pinned} (targets/oneplus-fajita/kernel/source.lock)"
+            f"{pinned} ({lock_rel})"
         )
 
     return {
@@ -499,6 +607,7 @@ def resolve_kernel(args, spec: Dict[str, Any], out_dir: str) -> Dict[str, Any]:
             "mode": "built",
             "image": _hash_record(image_path, "kernel image", source="built"),
             "dtb": _hash_record(dtb_path, "device tree blob", source="built"),
+            "variant": str(variant.get("name")),
             "toolchain": toolchain,
             "objdir": _rel(objdir),
             "dts_sha256": dts_sha,
@@ -534,10 +643,10 @@ def resolve_initramfs(args, out_dir: str) -> Dict[str, Any]:
         record = _hash_record(target, "initramfs", source="rootfs:" + _rel(rootfs))
         return {"path": target, "record": record, "rootfs": _rel(rootfs)}
     raise BuildError(
-        "no userspace rootfs supplied: pass --rootfs DIR (a fajita aarch64 "
-        "rootfs) or --initramfs FILE. build/build.py refuses image_format="
-        "'boot.img' targets, so this pipeline does not fabricate a rootfs or "
-        "pack an empty initramfs"
+        "no userspace rootfs supplied: pass --rootfs DIR (an aarch64 rootfs "
+        "for this target) or --initramfs FILE. build/build.py refuses "
+        "image_format='boot.img' targets, so this pipeline does not fabricate "
+        "a rootfs or pack an empty initramfs"
     )
 
 
@@ -547,20 +656,20 @@ def resolve_firmware(spec: Dict[str, Any], firmware_dir: Optional[str]) -> Dict[
     package = manifest.get("package", {})
     entries = manifest.get("files", [])
 
+    pkg_name = str(package.get("name", "firmware package"))
     if not firmware_dir:
         raise BuildError(
             "firmware directory not supplied: pass --firmware-dir DIR containing "
             "the files listed in "
             + _rel(manifest_path)
-            + " (source package "
-            + str(package.get("name", "firmware-oneplus-sdm845"))
-            + "). No placeholder firmware is generated."
+            + f" (source package {pkg_name}). No placeholder firmware is generated."
         )
     firmware_dir = os.path.abspath(firmware_dir)
     if not os.path.isdir(firmware_dir):
         raise BuildError(f"firmware directory not found: {firmware_dir}")
 
     missing = []
+    mismatched = []
     records = []
     for entry in entries:
         rel_path = entry["path"].lstrip("/")
@@ -568,31 +677,43 @@ def resolve_firmware(spec: Dict[str, Any], firmware_dir: Optional[str]) -> Dict[
         if not os.path.isfile(full) or os.path.getsize(full) == 0:
             missing.append(full)
             continue
+        actual_sha = sha256_file(full)
+        expected_sha = str(entry.get("sha256", "")).strip().lower()
+        if expected_sha and expected_sha != actual_sha:
+            mismatched.append(
+                f"{rel_path}: manifest sha256 {expected_sha}, file is {actual_sha}"
+            )
+            continue
         records.append(
             {
                 "path": rel_path,
-                "sha256": sha256_file(full),
+                "sha256": actual_sha,
                 "size_bytes": os.path.getsize(full),
                 "purpose": entry.get("purpose", ""),
-                "verified": False,
+                "verified": bool(entry.get("verified", False)),
             }
+        )
+    if mismatched:
+        raise BuildError(
+            "firmware sha256 mismatch against the manifest:\n  - "
+            + "\n  - ".join(mismatched)
+            + "\nRecord expected hashes with build/record-firmware.py after "
+            "reviewing the source; never paste a hash from an unreviewed download."
         )
     if missing:
         raise BuildError(
             "firmware files are missing (empty files count as missing):\n  - "
             + "\n  - ".join(missing)
-            + "\nSource package: "
-            + str(package.get("name", "firmware-oneplus-sdm845"))
-            + " from "
-            + str(package.get("repository", "targets/oneplus-fajita/firmware/manifest.toml"))
+            + f"\nSource package: {pkg_name} from "
+            + str(package.get("repository", _rel(manifest_path)))
         )
 
     return {
         "dir": _rel(firmware_dir),
-        "package": package.get("name", "firmware-oneplus-sdm845"),
+        "package": package.get("name", pkg_name),
         "version": package.get("version"),
         "commit": package.get("commit"),
-        "verified": False,
+        "verified": bool(package.get("verified", False)),
         "in_initramfs": False,
         "note": (
             "Firmware is validated and hashed but not injected into the "
@@ -616,24 +737,35 @@ def run_check(args) -> int:
         return 1
 
     # Prove the packer itself round-trips and is deterministic, without a kernel.
-    kernel = b"ONURON-FAJITA-CHECK-KERNEL" * 7
-    ramdisk = b"ONURON-FAJITA-CHECK-INITRAMFS" * 11
-    dtb = b"ONURON-FAJITA-CHECK-DTB" * 5
-    first = BOOTIMG.pack(kernel, ramdisk, dtb, spec["cmdline"], name=spec["name"])
-    second = BOOTIMG.pack(kernel, ramdisk, dtb, spec["cmdline"], name=spec["name"])
+    kernel = b"ONURON-DEVICE-CHECK-KERNEL" * 7
+    ramdisk = b"ONURON-DEVICE-CHECK-INITRAMFS" * 11
+    dtb = b"\xd0\x0d\xfe\xed" + b"ONURON-DEVICE-CHECK-DTB" * 5
+    append_dtb = bool(spec.get("append_dtb"))
+    first = BOOTIMG.pack(kernel, ramdisk, dtb, spec["cmdline"], name=spec["name"], append_dtb=append_dtb)
+    second = BOOTIMG.pack(kernel, ramdisk, dtb, spec["cmdline"], name=spec["name"], append_dtb=append_dtb)
     if first != second:
         print("[FAIL] packer is not deterministic", file=sys.stderr)
         return 1
     info = BOOTIMG.verify(first)
-    if info["header_version"] != 2 or info["dtb_data"] != dtb:
+    if info["header_version"] != 2:
+        print("[FAIL] packer round-trip mismatch", file=sys.stderr)
+        return 1
+    if append_dtb:
+        if info["dtb_size"] != 0 or info["kernel_data"] != kernel + dtb:
+            print("[FAIL] appended-DTB round-trip mismatch", file=sys.stderr)
+            return 1
+    elif info["dtb_data"] != dtb:
         print("[FAIL] packer round-trip mismatch", file=sys.stderr)
         return 1
 
+    codename = spec["device"].get("codename", "?")
     print(f"[OK] spec: {_rel(spec['path'])} (sha256 {spec['sha256'][:16]}...)")
     print(
         f"[OK] boot header v2, page {spec['bootimg_ints']['page_size']}, "
-        f"cmdline {spec['cmdline']!r}"
+        f"cmdline {spec['cmdline']!r}, append_dtb={append_dtb}"
     )
+    variant_names = ", ".join(str(v.get("name")) for v in spec.get("variants") or [])
+    print(f"[OK] DTB variants: {variant_names}")
     for name in spec["device"].get("boot_partitions", ["boot_a", "boot_b"]):
         entry = spec["partitions"][name]
         print(
@@ -643,7 +775,7 @@ def run_check(args) -> int:
     print("[OK] kernel source lock, config fragment and firmware manifest are present")
     print("[OK] packer round-trip + deterministic rebuild passed")
     print(
-        "[OK] fajita --check passed. Nothing was built, flashed or booted; "
+        f"[OK] {codename} --check passed. Nothing was built, flashed or booted; "
         "device_boot=not_run"
     )
     return 0
@@ -662,6 +794,11 @@ def run_build(args) -> int:
             print(f"[FAIL] {error}", file=sys.stderr)
         return 1
 
+    variant = select_variant(spec, getattr(args, "dtb_variant", None))
+    append_dtb = spec.get("append_dtb", False)
+    if getattr(args, "append_dtb", None) is not None:
+        append_dtb = bool(args.append_dtb)
+
     out_dir = os.path.abspath(
         args.out or os.path.join(TOP, spec["target"].get("output_dir", "out/oneplus-fajita"))
     )
@@ -672,7 +809,7 @@ def run_build(args) -> int:
     if os.path.exists(boot_path):
         os.remove(boot_path)
 
-    kernel = resolve_kernel(args, spec, out_dir)
+    kernel = resolve_kernel(args, spec, out_dir, variant)
     initramfs = resolve_initramfs(args, out_dir)
     firmware = resolve_firmware(spec, args.firmware_dir)
 
@@ -696,6 +833,7 @@ def run_build(args) -> int:
         page_size=boot["page_size"],
         header_version=boot["header_version"],
         os_version=boot["os_version"],
+        append_dtb=append_dtb,
     )
     info = BOOTIMG.verify(image)
 
@@ -720,6 +858,7 @@ def run_build(args) -> int:
             "page_size": info["page_size"],
             "cmdline": info["cmdline"],
             "name": info["name"],
+            "append_dtb": append_dtb,
             "image_id": info["id"].hex(),
             "components": {
                 "kernel": kernel["record"]["image"]
@@ -735,12 +874,17 @@ def run_build(args) -> int:
 
     manifest = {
         "schema": 1,
-        "target": "oneplus-fajita",
+        "target": spec["target"].get("id"),
         "device": {
             "codename": spec["device"].get("codename"),
             "model": spec["device"].get("model"),
             "soc": spec["device"].get("soc"),
-            "dtb": spec["device"].get("dtb"),
+            "dtb": variant.get("dtb"),
+            "variant": {
+                "name": variant.get("name"),
+                "panel": variant.get("panel", ""),
+                "touch": variant.get("touch", ""),
+            },
         },
         "spec": {"path": _rel(spec["path"]), "sha256": spec["sha256"]},
         "artifacts": artifacts,
@@ -776,7 +920,10 @@ def run_build(args) -> int:
             "touch": "not_run",
             "firmware_load": "not_run",
             "network": "not_run",
-            "reason": "no OnePlus 6T device is available in this environment",
+            "reason": (
+                f"no {spec['device'].get('model', 'target')} device is available "
+                "in this environment"
+            ),
         },
     }
 
@@ -786,7 +933,10 @@ def run_build(args) -> int:
         handle.write("\n")
 
     print("=========================================================")
-    print("  fajita boot.img assembled (NOT flashed, NOT booted)")
+    print(
+        f"  {spec['device'].get('codename', 'device')} boot.img assembled "
+        f"(variant {variant.get('name')}, NOT flashed, NOT booted)"
+    )
     print("=========================================================")
     print(f"  boot.img : {_rel(boot_path)} ({len(image)} bytes)")
     print(f"  sha256   : {boot_sha}")
@@ -802,7 +952,19 @@ def main(argv=None) -> int:
     parser.add_argument("--kernel-src", help="pinned kernel source tree")
     parser.add_argument("--kernel-image", help="prebuilt Image.gz (skips the kernel build)")
     parser.add_argument("--dtb", help="prebuilt sdm845-oneplus-fajita.dtb")
-    parser.add_argument("--rootfs", help="fajita aarch64 rootfs directory to package")
+    parser.add_argument("--rootfs", help="aarch64 rootfs directory to package for this target")
+    parser.add_argument(
+        "--dtb-variant",
+        default=None,
+        help="DTB variant name from the spec (required when the spec declares several)",
+    )
+    parser.add_argument(
+        "--append-dtb",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="append the DTB to the kernel instead of the v2 dtb field "
+        "(default: the spec's bootimg.append_dtb)",
+    )
     parser.add_argument("--initramfs", help="prebuilt initramfs.cpio.gz")
     parser.add_argument("--firmware-dir", help="directory containing lib/firmware/...")
     parser.add_argument("--out", help="output directory (default: target output_dir)")

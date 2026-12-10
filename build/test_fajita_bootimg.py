@@ -316,5 +316,43 @@ class CliTests(unittest.TestCase):
             self.assertIn("matches the payload", verified.stdout)
 
 
+class AppendDtbTests(unittest.TestCase):
+    """Append-DTB layout (beryllium; fajita ADR-0029 fallback)."""
+
+    KERNEL = b"K" * 5000
+    RAMDISK = b"R" * 7000
+    DTB = b"\xd0\x0d\xfe\xed" + b"D" * 9000
+
+    def test_appended_dtb_roundtrips_with_empty_dtb_field(self):
+        image = mkbootimg.pack(
+            self.KERNEL, self.RAMDISK, self.DTB, "console=ttyMSM0,115200",
+            name="beryllium", append_dtb=True,
+        )
+        info = mkbootimg.verify(image)
+        self.assertEqual(info["dtb_size"], 0)
+        self.assertEqual(info["dtb_data"], b"")
+        self.assertEqual(info["kernel_data"], self.KERNEL + self.DTB)
+        self.assertEqual(info["ramdisk_data"], self.RAMDISK)
+
+    def test_appended_and_field_layouts_differ(self):
+        field = mkbootimg.pack(self.KERNEL, self.RAMDISK, self.DTB, "x", name="beryllium")
+        appended = mkbootimg.pack(
+            self.KERNEL, self.RAMDISK, self.DTB, "x", name="beryllium", append_dtb=True
+        )
+        self.assertNotEqual(field, appended)
+        self.assertEqual(mkbootimg.verify(field)["dtb_data"], self.DTB)
+
+    def test_tampered_appended_dtb_fails_verification(self):
+        image = bytearray(
+            mkbootimg.pack(self.KERNEL, self.RAMDISK, self.DTB, "x", append_dtb=True)
+        )
+        # Flip the last DTB byte inside the appended kernel component.
+        info = mkbootimg.parse(bytes(image))
+        pos = info["kernel_offset"] + len(self.KERNEL) + len(self.DTB) - 1
+        image[pos] ^= 0xFF
+        with self.assertRaises(mkbootimg.BootImageError):
+            mkbootimg.verify(bytes(image))
+
+
 if __name__ == "__main__":
     unittest.main()

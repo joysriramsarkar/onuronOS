@@ -780,21 +780,36 @@ per-binary `present`/`sha256` plus `not_run` verification statuses with a
 reason. `runtime/nilrt` is a library, not a shipped executable — do not re-add
 it to the required list.
 
-### Reference device: one image, one phone
+### Reference devices: one image per phone, two SDM845 candidates
 
-`targets/oneplus-fajita/` is the only device image. It is for the OnePlus 6T
-(`fajita`, SDM845) and will not boot `enchilada`, carrier variants or any other
-SDM845 phone: the DTB, partition layout and bootloader policy are per-device.
+`targets/oneplus-fajita/` (OnePlus 6T) is the primary reference device and
+`targets/poco-f1/` (Xiaomi POCO F1, `beryllium`) is a second bring-up
+candidate on the same pipeline (ADR-0043). Each image is for its exact phone
+(and, for POCO F1, its exact panel variant) only: the DTB, partition layout
+and bootloader policy are per-device, and a fajita image will not boot
+`enchilada`, carrier variants, a `beryllium`, or vice versa.
 
 - `build/fajita/mkbootimg.py` is the canonical packer (Android header v2,
   4096-byte pages, SHA-1 `id` over kernel/ramdisk/second/recovery_dtbo/dtb,
-  deterministic). It has a `--verify` mode; a produced image must round-trip.
-- `build/fajita/build_fajita.py` refuses to produce anything without a kernel
-  tree, toolchain, DTB, rootfs and firmware. `flashing_allowed` stays `false`
-  and `build_manifest.json` records `device_boot: not_run` until a phone
-  actually boots. Never hand-edit that field.
-- `flash-fajita.sh` is a dry-run by default and needs `--confirm`, `--slot`, a
-  matching sha256 **and** `flashing_allowed=true` to write.
+  deterministic, plus the append-DTB layout beryllium uses). It has a
+  `--verify` mode; a produced image must round-trip.
+- `build/fajita/build_fajita.py` is the generic SDM845 pipeline, parameterised
+  by spec (id must match its `targets/<id>/` directory; device facts come
+  from the spec + kernel lock, never from the script). It refuses to produce
+  anything without a kernel tree, toolchain, DTB, rootfs and firmware;
+  `flashing_allowed` stays `false` and `build_manifest.json` records
+  `device_boot: not_run` until a phone actually boots. Never hand-edit that
+  field. A spec with several DTB variants (beryllium: `tianma`/`ebbg`) must
+  be built with an explicit `--dtb-variant` — never guess a panel.
+- `build/collect-device-info.py` reads GPT partition sizes (and product/slot/
+  unlocked) from a real device over fastboot into an evidence JSON; its
+  output is always `verified_on_device: false` until a maintainer confirms
+  it. `build/record-firmware.py` pins per-file `sha256` into a firmware
+  manifest (leaving `verified` untouched); the pipeline refuses a file whose
+  hash mismatches a recorded one. Neither tool invents values.
+- `flash-fajita.sh` / `flash-beryllium.sh` are dry-run by default and need
+  `--confirm`, `--slot`, a matching sha256 **and** `flashing_allowed=true`
+  to write.
 - No `vbmeta.img` is built, and disabling verity is not a verified-boot design.
   Partition sizes are not GPT reads — get them with
   `fastboot getvar partition-size:<name>`.

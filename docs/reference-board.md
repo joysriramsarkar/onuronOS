@@ -33,10 +33,18 @@ kernel pin, config fragment, firmware manifest and boot-image pipeline now exist
 `targets/oneplus-fajita/` and `build/fajita/` (ADR-0029), and the packer/pipeline are verified in
 software. **No physical device is flashed or booted yet; status remains PLANNED / NOT RUN.**
 
-> **One device, one image.** This project has exactly one physical bring-up target: the OnePlus 6T
-> (`fajita`). `out/oneplus-fajita/boot.img` is for that phone only. It does not boot the OnePlus 6
-> (`enchilada`), carrier/regional variants, or any other SDM845 phone — the DTB, partition table,
-> bootloader and firmware differ. There is no "generic ARM64 phone image".
+**Second physical bring-up candidate (planned, not validated): Xiaomi POCO F1 (`beryllium`, Snapdragon 845).**
+Added 2026-12-10 (ADR-0043) on the same generic SDM845 pipeline: spec, dual-panel DTB variants
+(`tianma`/`ebbg` — `--dtb-variant` is mandatory), appended-DTB layout per its deviceinfo, kernel
+lock, config fragment and 15-file firmware manifest under `targets/poco-f1/`. Fajita remains the
+primary reference; beryllium is a second candidate, not a second support claim. EBBG touch has no
+driver symbol in the pinned 6.11 config (open gap, §4b rung 6).
+
+> **One image per phone (and per panel).** `out/oneplus-fajita/boot.img` is for the OnePlus 6T
+> only; `out/poco-f1/boot.img` is for a POCO F1 of the panel variant recorded in its build
+> manifest only. Neither boots the OnePlus 6 (`enchilada`), carrier/regional variants, the other
+> phone, or the other panel — DTB, partition table, bootloader and firmware differ. There is no
+> "generic ARM64 phone image".
 
 
 > Invariant: QEMU is the CI reference target. A physical device is only claimed
@@ -144,13 +152,13 @@ file, test or command that a reader can run.
 | 10 | The fajita DTB built from the pinned DTS | [x] | same evidence file: `sdm845-oneplus-fajita.dtb`, `e90732b3…0fabf377` |
 | 11 | An arm64 userspace initramfs packaged | [x] | `build/mkinitramfs.py --target qemu-aarch64` (41,931,395 B, `2ccce2b5…747f2`); this is the generic arm64 flavour, not a fajita rootfs |
 | 12 | `boot.img` assembled from real kernel + DTB + arm64 initramfs | [x] | `out/oneplus-fajita/boot-parts-only.img` (55,967,744 B) verifies with `mkbootimg.py verify`; it is parts-only and not flashable |
-| 13 | Firmware blobs with recorded checksums | [ ] | `firmware/manifest.toml` lists 19 files with `verified = false` |
+| 13 | Firmware blobs with recorded checksums | [ ] | `firmware/manifest.toml` lists 19 files with `verified = false`; `build/record-firmware.py` now pins per-file `sha256` (review-then-flip-verified) but no reviewed firmware set exists yet to record from |
 | 14 | A fajita-specific rootfs (`/data` on UFS, device services, firmware in the image) | [ ] | the generic arm64 initramfs has no UFS/`/data` layout |
 | 15 | A flashable image (firmware + `vbmeta`/AVB decision) | [ ] | blocked on 13–14; no `vbmeta.img` is produced |
 | 16 | Bootloader unlock on the device | [ ] | not run; carrier variants may refuse; unlock wipes userdata |
 | 17 | Flash `boot.img` to the inactive slot | [ ] | not run; `FLASHING.md` describes the sequence, no device |
 | 18 | Kernel boots and prints on `ttyMSM0` | [ ] | not run |
-| 19 | fajita bootloader honours the v2 `dtb` field | [ ] | unknown; postmarketOS appends the DTB instead (ADR-0029) |
+| 19 | fajita bootloader honours the v2 `dtb` field | [ ] | unknown on hardware; postmarketOS appends the DTB instead (ADR-0029). The append-DTB fallback is now implemented in the packer/pipeline (`--append-dtb`, tested in `test_fajita_bootimg.py::AppendDtbTests`) — rung 19 stays open until a device answers it |
 | 20 | initramfs reaches `nilinit` | [ ] | not run |
 | 21 | Display panel lights via msm DPU/DSI | [ ] | not run; no `/dev/dri` panel has been driven (AGENTS.md §13) |
 | 22 | Synaptics RMI4 touch events reach `inputd` | [ ] | not run; DTS uses `rmi4_f12` |
@@ -162,6 +170,28 @@ file, test or command that a reader can run.
 Rungs 1–12 are software claims: the spec, packer, real kernel/DTB build, arm64
 initramfs and the assembled (parts-only) image. Nothing above rung 12 has run on
 a phone, and `docs/adr/0029-fajita-boot-image.md` lists what is still missing.
+
+## 4b. Bring-up ladder (Xiaomi POCO F1 / beryllium, ADR-0043)
+
+Same legend. Beryllium shares fajita's generic pipeline; the differences are
+the two panel variants and the appended-DTB layout.
+
+| # | Rung | Done? | Evidence |
+|---|---|---|---|
+| B1 | Machine-checked beryllium spec (arm64, boot.img, partitions, sourced-or-unknown sizes) | [x] | `targets/poco-f1/target.toml`; `build-beryllium.sh --check` |
+| B2 | Two panel DTB variants declared; builder refuses to guess (`--dtb-variant` mandatory) | [x] | `[[variants]] tianma/ebbg`; `test_poco_f1_pipeline.py::VariantRuleTests` |
+| B3 | Kernel pinned with both variant DTS hashes (+ common dtsi) | [x] | `targets/poco-f1/kernel/source.lock` (sdm845-mainline `2fa43795…`) |
+| B4 | Config fragment with both panel drivers; EBBG-touch gap recorded | [x] | `kernel/config.fragment` (`NT36672A=y`, `EBBG_FT8719=y`; no `focaltech,ft8719` touch symbol in pinned config) |
+| B5 | Append-DTB boot image from synthetic inputs, verifying, manifest records variant | [x] | `test_poco_f1_pipeline.py::SuccessPathTests`; `test_fajita_bootimg.py::AppendDtbTests` |
+| B6 | Firmware manifest (15 files) with hash recording tooling | [x] tooling / [ ] hashes | `firmware/manifest.toml` (`verified=false`); `build/record-firmware.py` (no reviewed set recorded yet) |
+| B7 | Panel variant of the physical unit identified and recorded | [ ] | needs the unit; wiki method in `targets/poco-f1/FLASHING.md` |
+| B8 | GPT partition sizes read from the device | [ ] | `build/collect-device-info.py` (output always unreviewed until a maintainer confirms) |
+| B9 | Bootloader unlock (Xiaomi Mi Unlock wait, then `fastboot flashing unlock`) | [ ] | not run; erases userdata |
+| B10 | Kernel built from the pinned tree for a chosen variant | [ ] | pipeline built-mode path exists (shared with fajita rung 9); no beryllium build recorded yet |
+| B11 | Flash + serial boot to `nilinit` (`console=ttyMSM0,115200`) | [ ] | not run |
+| B12 | Panel lights (correct variant), touch events to `inputd` | [ ] | not run; EBBG touch additionally blocked on a driver (B4) |
+| B13 | Battery / Wi-Fi / modem / suspend | [ ] | not run |
+| B14 | Stock restore path exercised (OTA re-flash; EDL is account-authorised on Xiaomi — do not promise it) | [ ] | not run |
 
 ## 5. What remains before the physical target can be claimed supported
 

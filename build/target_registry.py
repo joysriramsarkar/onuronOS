@@ -18,6 +18,7 @@ CANONICAL_TARGETS = [
     "qemu-aarch64",
     "android-host-arm64",
     "oneplus-fajita",
+    "poco-f1",
 ]
 
 ALIASES = {
@@ -30,6 +31,10 @@ ALIASES = {
     "aarch64": "qemu-aarch64",
     "arm64": "qemu-aarch64",
     "fajita": "oneplus-fajita",
+    "beryllium": "poco-f1",
+    "poco": "poco-f1",
+    "pocophone-f1": "poco-f1",
+    "xiaomi-beryllium": "poco-f1",
     "s25": "android-host-arm64",
     "android-host": "android-host-arm64",
 }

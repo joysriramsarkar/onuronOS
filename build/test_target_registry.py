@@ -23,6 +23,7 @@ class TestTargetRegistry(unittest.TestCase):
         self.assertEqual(target_registry.resolve_target("aarch64-qemu", warn=False), "qemu-aarch64")
         self.assertEqual(target_registry.resolve_target("arm64-generic", warn=False), "qemu-aarch64")
         self.assertEqual(target_registry.resolve_target("fajita", warn=False), "oneplus-fajita")
+        self.assertEqual(target_registry.resolve_target("beryllium", warn=False), "poco-f1")
         self.assertEqual(target_registry.resolve_target("s25", warn=False), "android-host-arm64")
 
     def test_unknown_target_raises(self):
@@ -47,6 +48,7 @@ class TestTargetRegistry(unittest.TestCase):
         self.assertFalse(target_registry.is_flashing_allowed("qemu-aarch64"))
         self.assertFalse(target_registry.is_flashing_allowed("android-host-arm64"))
         self.assertFalse(target_registry.is_flashing_allowed("oneplus-fajita"))
+        self.assertFalse(target_registry.is_flashing_allowed("poco-f1"))
 
     def test_triples_and_output_dirs(self):
         self.assertEqual(
@@ -63,6 +65,9 @@ class TestTargetRegistry(unittest.TestCase):
         )
         out_dir = target_registry.get_target_output_dir("oneplus-fajita")
         self.assertTrue(out_dir.endswith(os.path.join("out", "oneplus-fajita")))
+        self.assertTrue(
+            target_registry.get_target_output_dir("poco-f1").endswith(os.path.join("out", "poco-f1"))
+        )
 
     def test_is_flashing_allowed_cli(self):
         import subprocess

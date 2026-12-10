@@ -16,6 +16,9 @@ set -euo pipefail
 
 TOP="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 IMAGE="$TOP/out/oneplus-fajita/boot.img"
+TARGET_ID="oneplus-fajita"
+PRODUCT_EXPECTED="fajita"
+DEVICE_LABEL="OnePlus 6T (fajita)"
 SLOT=""
 EXPECTED_SHA=""
 DTBO=""
@@ -29,6 +32,9 @@ usage() {
 Usage: build/fajita/flash-fajita.sh --slot a|b --sha256 <hex> [options]
 
 Options:
+  --target-id ID        canonical target id (default: oneplus-fajita)
+  --product NAME        expected fastboot product (default: fajita)
+  --label TEXT          human device label for messages
   --image PATH          boot.img to flash (default: out/oneplus-fajita/boot.img)
   --sha256 HEX          required; must match the image exactly
   --dtbo PATH           optional dtbo.img (this pipeline does NOT produce one)
@@ -44,6 +50,9 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --target-id) TARGET_ID="$2"; shift 2 ;;
+    --product) PRODUCT_EXPECTED="$2"; shift 2 ;;
+    --label) DEVICE_LABEL="$2"; shift 2 ;;
     --image) IMAGE="$2"; shift 2 ;;
     --slot) SLOT="$2"; shift 2 ;;
     --sha256) EXPECTED_SHA="$2"; shift 2 ;;
@@ -91,11 +100,11 @@ DEVICE_COUNT="$(printf '%s\n' "$DEVICES" | grep -c '[[:alnum:]]' || true)"
 [[ "$DEVICE_COUNT" -eq 1 ]] || fail "expected exactly one fastboot device, found $DEVICE_COUNT. Disconnect the others."
 
 PRODUCT="$(fastboot getvar product 2>&1 | awk -F': *' '/^product:/{print $2; exit}')"
-if [[ "$PRODUCT" != "fajita" ]]; then
+if [[ "$PRODUCT" != "$PRODUCT_EXPECTED" ]]; then
   if [[ "$ALLOW_UNVERIFIED" -eq 0 ]]; then
-    fail "connected product is '${PRODUCT:-unknown}', not 'fajita'. This image is for the OnePlus 6T only."
+    fail "connected product is '${PRODUCT:-unknown}', not '${PRODUCT_EXPECTED}'. This image is for the ${DEVICE_LABEL} only."
   fi
-  echo "[WARN] product is '${PRODUCT:-unknown}', not 'fajita' (--allow-unverified); plan only."
+  echo "[WARN] product is '${PRODUCT:-unknown}', not '${PRODUCT_EXPECTED}' (--allow-unverified); plan only."
 fi
 
 CURRENT_SLOT="$(fastboot getvar current-slot 2>&1 | awk -F': *' '/current-slot:/{print $2; exit}')"
@@ -130,7 +139,7 @@ if [[ "$CURRENT_SLOT" == "$SLOT" ]]; then
 fi
 
 echo "========================================================="
-echo " fajita flash plan (slot ${SLOT})"
+echo " ${PRODUCT_EXPECTED} flash plan (slot ${SLOT}, ${DEVICE_LABEL})"
 echo " boot.img sha256 verified: ${ACTUAL_SHA}"
 echo "========================================================="
 echo "fastboot flash ${BOOT_PART} \"$IMAGE\""
@@ -149,11 +158,11 @@ if [[ "$CONFIRM" -eq 0 ]]; then
 fi
 
 FLASHING_ALLOWED=0
-if python3 "$TOP/build/target_registry.py" is-flashing-allowed oneplus-fajita >/dev/null 2>&1; then
+if python3 "$TOP/build/target_registry.py" is-flashing-allowed "$TARGET_ID" >/dev/null 2>&1; then
   FLASHING_ALLOWED=1
 fi
 if [[ "$FLASHING_ALLOWED" -eq 0 ]]; then
-  echo "[FAIL] targets/oneplus-fajita/target.toml has flashing_allowed = false." >&2
+  echo "[FAIL] targets/${TARGET_ID}/target.toml has flashing_allowed = false." >&2
   echo "       The maintainer has not approved physical flashing; this is a dry run." >&2
   exit 2
 fi
@@ -164,8 +173,8 @@ if [[ "$EXECUTE" -eq 0 ]]; then
 fi
 
 echo "This will write to ${BOOT_PART}${DTBO:+, ${DTBO_PART}}${VBMETA:+, ${VBMETA_PART}} and set slot ${SLOT}."
-read -r -p "Type exactly 'FLASH fajita ${SLOT}' to continue: " CONFIRMATION
-if [[ "$CONFIRMATION" != "FLASH fajita ${SLOT}" ]]; then
+read -r -p "Type exactly 'FLASH ${PRODUCT_EXPECTED} ${SLOT}' to continue: " CONFIRMATION
+if [[ "$CONFIRMATION" != "FLASH ${PRODUCT_EXPECTED} ${SLOT}" ]]; then
   echo "[REFUSED] confirmation did not match; nothing was flashed."
   exit 2
 fi

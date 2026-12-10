@@ -450,6 +450,23 @@ Tasks:
       `nilinit` → display → touch → storage → battery → Wi-Fi → suspend.
       (The ladder and its evidence table exist in `docs/reference-board.md`;
       every rung above "pipeline assembles an image" is still NOT RUN.)
+- [x] P1-4.6 Device-readiness tooling (no device needed): appended-DTB packer
+      layout (`--append-dtb`, ADR-0029 fallback + beryllium requirement),
+      `build/collect-device-info.py` (fastboot GPT reads → unreviewed evidence
+      JSON), `build/record-firmware.py` (pin firmware sha256 → pipeline
+      refuses mismatches). Firmware hashes and GPT sizes themselves stay
+      unrecorded until a reviewed source/unit exists.
+- [x] P1-4.7 POCO F1 (beryllium) target built out (ADR-0043): spec with two
+      mandatory panel variants (`--dtb-variant`), kernel lock with both DTS
+      pins, config fragment (EBBG-touch driver gap recorded, not hidden),
+      15-file firmware manifest, FLASHING.md + dry-run flash wrapper.
+      *Task ID: HW-B. Depends on: a physical unit for rungs B7+ (reference-board
+      §4b). Acceptance so far: `--check` green, variant-refusal and
+      appended-DTB packaging tests green, `flashing_allowed=false`.*
+- [ ] P1-4.8 Beryllium bring-up rungs B7–B14 (panel identification → GPT reads
+      → unlock → kernel build → flash → serial → panel/touch → radio). Each
+      rung needs its log under `docs/evidence/poco-f1/`; EBBG touch stays
+      blocked until a `focaltech,ft8719` driver exists in the pinned kernel.
 - [ ] P1-4.4 `docs/evidence/oneplus-fajita/` gets real logs and a hardware
       matrix row per capability; no row is VALIDATED until the log exists.
       Partition sizes are still not GPT reads — fill them from

@@ -1,0 +1,57 @@
+# targets/poco-f1/kernel/source.lock
+#
+# Pinned kernel source for the Xiaomi POCO F1 (beryllium). Same upstream tree
+# as fajita (postmarketOS `linux-postmarketos-qcom-sdm845` builds from the
+# sdm845-mainline fork), different DTS files: beryllium has two panel-variant
+# DTS wrappers including sdm845-xiaomi-beryllium-common.dtsi. Every value
+# below was fetched; none is guessed.
+#
+# Fetched 2026-12-10:
+#   GitLab API files (sdm845-mainline/linux @ tag sdm845-6.11, commit
+#   2fa43795f607c67020ac78662e12ecb89a9d737c):
+#     sdm845-xiaomi-beryllium-tianma.dts   blob 0ca1997f934f2d295c32f5aaa34c539ff42369e3
+#                                          sha256 735bad95b635fcd3adc66221cf4ccb6f0585d09d7a4668884a70f06eacd1b8f4
+#     sdm845-xiaomi-beryllium-ebbg.dts     blob 74b4284b5f5980a86992ddf0685e3be9dea28289
+#                                          sha256 a374bbbba320e5ea2c4ef0f4029c68c843f46be1654db8c36aeccdbde7202634
+#     sdm845-xiaomi-beryllium-common.dtsi  blob 07f28efd446f22999738f16e9e5df1089a257bfa
+#                                          sha256 1681c4db791059bc4cb0dbb2a3c5e83c2794863f490be87aa34312964b3daebb
+#   postmarketOS device-xiaomi-beryllium APKBUILD (pmaports
+#   817ed870e92a64963d926354fb74c75090811fcc): kernel package is
+#   linux-postmarketos-qcom-sdm845; deviceinfo_append_dtb="true";
+#   deviceinfo_dtb_tianma / deviceinfo_dtb_ebbg name the two DTBs.
+
+[kernel]
+repository = "https://gitlab.com/sdm845-mainline/linux"
+tag = "sdm845-6.11"
+commit = "2fa43795f607c67020ac78662e12ecb89a9d737c"
+package = "linux-postmarketos-qcom-sdm845"
+package_version = "6.11.0"
+pmaports_repository = "https://gitlab.com/postmarketOS/pmaports"
+pmaports_commit = "817ed870e92a64963d926354fb74c75090811fcc"
+defconfig = "arch/arm64/configs/defconfig"
+defconfig_target = "defconfig"
+config_fragment = "kernel/config.fragment"
+common_dtsi = "arch/arm64/boot/dts/qcom/sdm845-xiaomi-beryllium-common.dtsi"
+common_dts_sha256 = "1681c4db791059bc4cb0dbb2a3c5e83c2794863f490be87aa34312964b3daebb"
+
+[[variants]]
+name = "tianma"
+dts = "arch/arm64/boot/dts/qcom/sdm845-xiaomi-beryllium-tianma.dts"
+dtb = "arch/arm64/boot/dts/qcom/sdm845-xiaomi-beryllium-tianma.dtb"
+dtb_blob = "0ca1997f934f2d295c32f5aaa34c539ff42369e3"
+dts_content_sha256 = "735bad95b635fcd3adc66221cf4ccb6f0585d09d7a4668884a70f06eacd1b8f4"
+dtb_make_target = "qcom/sdm845-xiaomi-beryllium-tianma.dtb"
+
+[[variants]]
+name = "ebbg"
+dts = "arch/arm64/boot/dts/qcom/sdm845-xiaomi-beryllium-ebbg.dts"
+dtb = "arch/arm64/boot/dts/qcom/sdm845-xiaomi-beryllium-ebbg.dtb"
+dtb_blob = "74b4284b5f5980a86992ddf0685e3be9dea28289"
+dts_content_sha256 = "a374bbbba320e5ea2c4ef0f4029c68c843f46be1654db8c36aeccdbde7202634"
+dtb_make_target = "qcom/sdm845-xiaomi-beryllium-ebbg.dtb"
+
+[verification]
+checkout = "git clone https://gitlab.com/sdm845-mainline/linux && git -C linux checkout 2fa43795f607c67020ac78662e12ecb89a9d737c"
+dts_check_tianma = "git -C linux rev-parse HEAD:arch/arm64/boot/dts/qcom/sdm845-xiaomi-beryllium-tianma.dts"
+expect_dts_blob_tianma = "0ca1997f934f2d295c32f5aaa34c539ff42369e3"
+build = "./build/fajita/build-beryllium.sh --kernel-src ../linux --dtb-variant tianma --rootfs <rootfs> --firmware-dir <firmware> --out out/poco-f1"
