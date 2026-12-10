@@ -1683,6 +1683,16 @@
       "license": "AGPL-3.0-only",
       "license_file": null,
       "license_source": "repository LICENSE (AGPL-3.0-only); Cargo.toml declares no license",
+      "name": "nildns",
+      "repository": null,
+      "source": null,
+      "version": "0.1.0",
+      "workspace": true
+    },
+    {
+      "license": "AGPL-3.0-only",
+      "license_file": null,
+      "license_source": "repository LICENSE (AGPL-3.0-only); Cargo.toml declares no license",
       "name": "nilhal",
       "repository": null,
       "source": null,
@@ -3883,11 +3893,11 @@
   "summary": {
     "assets": 14,
     "non_rust_components": 7,
-    "rust_packages": 367,
+    "rust_packages": 368,
     "third_party_packages": 273,
     "unknown_licenses": 0,
     "vendored_sources": 7,
-    "workspace_packages": 94
+    "workspace_packages": 95
   },
   "unknown_licenses": [],
   "vendored_sources": [

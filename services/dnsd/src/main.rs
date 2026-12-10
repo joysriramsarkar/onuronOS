@@ -3,11 +3,9 @@
 // local hosts table resolution, and in-memory TTL caching for OnuronOS networking.
 // IPC: nilprotocol frames on /run/nilos/dns.sock (message range 0x0E00).
 
-use nilprotocol::{Frame, MessageType};
-
-const MSG_PING: u16 = 0x0001;
-const MSG_STATUS_REQUEST: u16 = 0x0005;
-use serde::{Deserialize, Serialize};
+use nilprotocol::{
+    DnsInsertRequest, DnsResolveRequest, DnsResolveResult, DnsResolverStats, Frame, MessageType,
+};
 use std::collections::HashMap;
 use std::fs;
 use std::net::Ipv4Addr;
@@ -18,49 +16,14 @@ pub const DNS_SOCK_PATH: &str = "/run/nilos/dns.sock";
 pub const HOSTS_PATH: &str = "/etc/hosts";
 pub const DEFAULT_UPSTREAM_DOT: &str = "1.1.1.1:853";
 
-pub const DNS_RESOLVE: u16 = 0x0E01;
-pub const DNS_INSERT_CACHE: u16 = 0x0E02;
-pub const DNS_STATS: u16 = 0x0E03;
-pub const DNS_RESOLVE_RESULT: u16 = 0x0E04;
-pub const DNS_INSERT_RESULT: u16 = 0x0E05;
-pub const DNS_STATS_RESULT: u16 = 0x0E06;
+// Message codes are the `MessageType::Dns*` discriminants in
+// `nilprotocol` (0x0E01..=0x0E06); `handle_frame` matches on the enum
+// so daemon and clients share one definition.
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct DnsResolveRequest {
-    pub domain: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct DnsResolveResult {
-    pub found: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ip: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct DnsInsertRequest {
-    pub domain: String,
-    pub ip: String,
-    #[serde(default = "default_ttl")]
-    pub ttl_secs: u32,
-}
-
-fn default_ttl() -> u32 {
-    300
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DnsCacheEntry {
     pub ip: Ipv4Addr,
     pub expires_at_ts: u64,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct DnsResolverStats {
-    pub cached_entries: usize,
-    pub cache_hits: u64,
-    pub cache_misses: u64,
-    pub hosts_overrides_count: usize,
 }
 
 /// Encodes a domain name into RFC 1035 wire-format labels
@@ -315,18 +278,19 @@ impl DnsService {
             cache_hits: st.cache_hits,
             cache_misses: st.cache_misses,
             hosts_overrides_count: st.hosts.len(),
+            is_simulated: false,
         }
     }
 
     /// Answer one framed IPC request. Pure enough to unit-test without a socket.
     pub fn handle_frame(&self, frame: &Frame) -> Frame {
-        match frame.message_type {
-            MSG_PING => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
-            DNS_RESOLVE => match frame.parse_json::<DnsResolveRequest>() {
+        match MessageType::from(frame.message_type) {
+            MessageType::Ping => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
+            MessageType::DnsResolve => match frame.parse_json::<DnsResolveRequest>() {
                 Ok(req) => {
                     let ip = self.resolve(&req.domain, now_secs());
                     nilsd::ipc::json_frame(
-                        DNS_RESOLVE_RESULT,
+                        u16::from(MessageType::DnsResolveResult),
                         frame.request_id,
                         &DnsResolveResult {
                             found: ip.is_some(),
@@ -339,12 +303,12 @@ impl DnsService {
                     format!("invalid resolve payload: {e}"),
                 ),
             },
-            DNS_INSERT_CACHE => match frame.parse_json::<DnsInsertRequest>() {
+            MessageType::DnsInsertCache => match frame.parse_json::<DnsInsertRequest>() {
                 Ok(req) => match req.ip.parse::<Ipv4Addr>() {
                     Ok(ip) => {
                         self.insert_cache(&req.domain, ip, req.ttl_secs, now_secs());
                         nilsd::ipc::json_frame(
-                            DNS_INSERT_RESULT,
+                            u16::from(MessageType::DnsInsertResult),
                             frame.request_id,
                             &serde_json::json!({ "inserted": true }),
                         )
@@ -359,12 +323,14 @@ impl DnsService {
                     format!("invalid insert payload: {e}"),
                 ),
             },
-            DNS_STATS | MSG_STATUS_REQUEST => {
-                nilsd::ipc::json_frame(DNS_STATS_RESULT, frame.request_id, &self.get_stats())
-            }
-            other => nilsd::ipc::error_frame(
+            MessageType::DnsStats | MessageType::ServiceStatusRequest => nilsd::ipc::json_frame(
+                u16::from(MessageType::DnsStatsResult),
                 frame.request_id,
-                format!("unknown dnsd message type {other:#06x}"),
+                &self.get_stats(),
+            ),
+            _ => nilsd::ipc::error_frame(
+                frame.request_id,
+                format!("unknown dnsd message type {:#06x}", frame.message_type),
             ),
         }
     }
@@ -390,9 +356,15 @@ fn main() {
 
     #[cfg(unix)]
     {
+        // Env override mirrors powerd/netd: integration tests start a real
+        // dnsd on a private socket. Only the address changes.
+        let sock_path = std::env::var("ONURON_DNS_SOCKET")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DNS_SOCK_PATH.to_string());
         let svc = Arc::clone(&service);
         std::thread::spawn(move || {
-            nilsd::ipc::serve("dnsd", DNS_SOCK_PATH, move |frame| svc.handle_frame(frame))
+            nilsd::ipc::serve("dnsd", &sock_path, move |frame| svc.handle_frame(frame))
         });
     }
 
@@ -502,8 +474,8 @@ mod ipc_tests {
         let req = DnsResolveRequest {
             domain: "localhost".to_string(),
         };
-        let resp = svc.handle_frame(&Frame::with_json(DNS_RESOLVE, 1, &req).unwrap());
-        assert_eq!(resp.message_type, DNS_RESOLVE_RESULT);
+        let resp = svc.handle_frame(&Frame::with_json(MessageType::DnsResolve, 1, &req).unwrap());
+        assert_eq!(resp.message_type, u16::from(MessageType::DnsResolveResult));
         let result: DnsResolveResult = resp.parse_json().unwrap();
         assert!(result.found);
         assert_eq!(result.ip.as_deref(), Some("127.0.0.1"));
@@ -513,14 +485,15 @@ mod ipc_tests {
             ip: "10.0.0.7".to_string(),
             ttl_secs: 60,
         };
-        let resp = svc.handle_frame(&Frame::with_json(DNS_INSERT_CACHE, 2, &insert).unwrap());
-        assert_eq!(resp.message_type, DNS_INSERT_RESULT);
+        let resp =
+            svc.handle_frame(&Frame::with_json(MessageType::DnsInsertCache, 2, &insert).unwrap());
+        assert_eq!(resp.message_type, u16::from(MessageType::DnsInsertResult));
 
         let req = DnsResolveRequest {
             domain: "example.test".to_string(),
         };
         let result: DnsResolveResult = svc
-            .handle_frame(&Frame::with_json(DNS_RESOLVE, 3, &req).unwrap())
+            .handle_frame(&Frame::with_json(MessageType::DnsResolve, 3, &req).unwrap())
             .parse_json()
             .unwrap();
         assert_eq!(result.ip.as_deref(), Some("10.0.0.7"));
