@@ -1927,41 +1927,42 @@ impl Client {
                 })?;
                 let size = super::input::KEYMAP_XKB_V1.len() as u32 + 1;
                 self.objects.insert(id, ObjectKind::Keyboard);
-                // The keymap must precede any `key` event: a client that has
-                // not received it cannot translate a keycode.
-                self.emit(keyboard_keymap_event(
-                    id,
-                    keyboard_keymap_format::XKB_V1,
-                    fd,
-                    size,
-                ))?;
-                // Repeat is the client's job on Wayland; these are the rate and
-                // delay it should use.
-                self.emit(keyboard_repeat_info_event(id, 25, 600))?;
-                let enter = {
-                    let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+                // Register before emitting, and hold the input lock across
+                // the emits: the keymap must precede any `key` event (a
+                // client that has not received it cannot translate a
+                // keycode), and a concurrent injection must find the object
+                // registered yet stay behind the keymap on the wire. Same
+                // ordering rule as the seat bind above.
+                {
+                    // Clone the Arc so the guard does not borrow `self`
+                    // while `emit(&mut self)` runs below.
+                    let input_arc = std::sync::Arc::clone(&self.input);
+                    let mut input = input_arc.lock().unwrap_or_else(|e| e.into_inner());
                     input.client_mut(self.id).keyboard = Some(id);
-                    match input.keyboard_focus {
-                        Some(focus) if focus.client == self.id => {
-                            let keys = input.pressed_keycodes_on_wire();
-                            let serial = input.next_serial();
-                            let modifiers = input.modifiers;
-                            let modifiers_serial = input.next_serial();
-                            Some((serial, focus.object, keys, modifiers, modifiers_serial))
-                        }
-                        _ => None,
-                    }
-                };
-                if let Some((serial, surface, keys, m, modifiers_serial)) = enter {
-                    self.emit(keyboard_enter_event(id, serial, surface, &keys))?;
-                    self.emit(keyboard_modifiers_event(
+                    self.emit(keyboard_keymap_event(
                         id,
-                        modifiers_serial,
-                        m.depressed,
-                        m.latched,
-                        m.locked,
-                        m.group,
+                        keyboard_keymap_format::XKB_V1,
+                        fd,
+                        size,
                     ))?;
+                    // Repeat is the client's job on Wayland; these are the rate and
+                    // delay it should use.
+                    self.emit(keyboard_repeat_info_event(id, 25, 600))?;
+                    if let Some(focus) = input.keyboard_focus.filter(|f| f.client == self.id) {
+                        let keys = input.pressed_keycodes_on_wire();
+                        let serial = input.next_serial();
+                        let modifiers = input.modifiers;
+                        let modifiers_serial = input.next_serial();
+                        self.emit(keyboard_enter_event(id, serial, focus.object, &keys))?;
+                        self.emit(keyboard_modifiers_event(
+                            id,
+                            modifiers_serial,
+                            modifiers.depressed,
+                            modifiers.latched,
+                            modifiers.locked,
+                            modifiers.group,
+                        ))?;
+                    }
                 }
                 Ok(())
             }
@@ -2600,13 +2601,18 @@ impl Client {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .capabilities();
-                self.emit(seat_capabilities_event(new_id, caps))?;
-                self.emit(seat_name_event(new_id, "onuron-seat0"))?;
+                // Register before announcing the seat: a client may act on
+                // the capabilities event immediately, and a concurrent
+                // `set_device_present` broadcast iterates registered seats
+                // only. Registering after the emit loses that broadcast
+                // (the client then waits for an event that never comes).
                 self.input
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .client_mut(self.id)
                     .seat = Some(new_id);
+                self.emit(seat_capabilities_event(new_id, caps))?;
+                self.emit(seat_name_event(new_id, "onuron-seat0"))?;
             }
             ObjectKind::Output => {
                 self.emit(output_geometry_event(
