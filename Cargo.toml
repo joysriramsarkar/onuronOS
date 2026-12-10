@@ -51,6 +51,8 @@ members = [
   "runtime/nilperf-client",
   "runtime/nilupdate",
   "runtime/nildns",
+  "runtime/nilbackup",
+  "runtime/nilmedia",
   "runtime/nilweb",
   "runtime/nilmsg",
   "runtime/nilauth",

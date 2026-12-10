@@ -1602,6 +1602,13 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:cargo/nilbackup@0.1.0",
+      "name": "nilbackup",
+      "purl": "pkg:cargo/nilbackup@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
       "bom-ref": "pkg:cargo/nilbt@0.1.0",
       "name": "nilbt",
       "purl": "pkg:cargo/nilbt@0.1.0",
@@ -1682,6 +1689,13 @@
       "bom-ref": "pkg:cargo/nillang@0.1.0",
       "name": "nillang",
       "purl": "pkg:cargo/nillang@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/nilmedia@0.1.0",
+      "name": "nilmedia",
+      "purl": "pkg:cargo/nilmedia@0.1.0",
       "type": "library",
       "version": "0.1.0"
     },

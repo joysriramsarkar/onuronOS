@@ -3,11 +3,10 @@
 // and images by MIME type, maintains the indexed catalog, and serves media queries.
 // IPC: nilprotocol frames on /run/nilos/media.sock (message range 0x0F00).
 
-use nilprotocol::{Frame, MessageType};
-
-const MSG_PING: u16 = 0x0001;
-const MSG_STATUS_REQUEST: u16 = 0x0005;
-use serde::{Deserialize, Serialize};
+use nilprotocol::{
+    Frame, MediaCatalogStats, MediaItem, MediaQueryRequest, MediaQueryResult, MediaRescanRequest,
+    MediaRescanResult, MediaType, MessageType,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -15,36 +14,10 @@ use std::time::Duration;
 
 pub const MEDIA_SOCK_PATH: &str = "/run/nilos/media.sock";
 pub const MEDIA_INDEX_PATH: &str = "/data/media/index.json";
-pub const MEDIA_QUERY: u16 = 0x0F01;
-pub const MEDIA_STATS: u16 = 0x0F02;
-pub const MEDIA_RESCAN: u16 = 0x0F03;
-pub const MEDIA_QUERY_RESULT: u16 = 0x0F04;
-pub const MEDIA_STATS_RESULT: u16 = 0x0F05;
-pub const MEDIA_RESCAN_RESULT: u16 = 0x0F06;
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct MediaQueryRequest {
-    #[serde(default)]
-    pub search: Option<String>,
-    #[serde(default)]
-    pub media_type: Option<MediaType>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct MediaQueryResult {
-    pub items: Vec<MediaItem>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct MediaRescanRequest {
-    #[serde(default)]
-    pub paths: Option<Vec<String>>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct MediaRescanResult {
-    pub indexed: usize,
-}
+// Message codes are the `MessageType::Media*` discriminants in
+// `nilprotocol` (0x0F01..=0x0F06); `handle_frame` matches on the enum
+// so daemon and clients share one definition.
 
 pub const DEFAULT_MEDIA_SCAN_DIRS: &[&str] = &[
     "/data/media",
@@ -54,34 +27,6 @@ pub const DEFAULT_MEDIA_SCAN_DIRS: &[&str] = &[
     "/sdcard/Movies",
     "/sdcard/Download",
 ];
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MediaType {
-    Audio,
-    Video,
-    Image,
-    Other,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct MediaItem {
-    pub id: u64,
-    pub path: String,
-    pub file_name: String,
-    pub media_type: MediaType,
-    pub size_bytes: u64,
-    pub mime_type: String,
-    pub modified_ts: u64,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct MediaCatalogStats {
-    pub total_items: usize,
-    pub total_audio: usize,
-    pub total_video: usize,
-    pub total_image: usize,
-    pub total_bytes: u64,
-}
 
 /// Detects MediaType and MIME string from file extension
 pub fn classify_media_file(filename: &str) -> Option<(MediaType, &'static str)> {
@@ -268,18 +213,19 @@ impl MediaService {
             total_video,
             total_image,
             total_bytes,
+            is_simulated: false,
         }
     }
 
     /// Answer one framed IPC request. Pure enough to unit-test without a socket.
     pub fn handle_frame(&self, frame: &Frame) -> Frame {
-        match frame.message_type {
-            MSG_PING => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
-            MEDIA_QUERY => match frame.parse_json::<MediaQueryRequest>() {
+        match MessageType::from(frame.message_type) {
+            MessageType::Ping => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
+            MessageType::MediaQuery => match frame.parse_json::<MediaQueryRequest>() {
                 Ok(req) => {
                     let items = self.query(req.search.as_deref(), req.media_type);
                     nilsd::ipc::json_frame(
-                        MEDIA_QUERY_RESULT,
+                        u16::from(MessageType::MediaQueryResult),
                         frame.request_id,
                         &MediaQueryResult { items },
                     )
@@ -288,7 +234,7 @@ impl MediaService {
                     nilsd::ipc::error_frame(frame.request_id, format!("invalid query payload: {e}"))
                 }
             },
-            MEDIA_RESCAN => {
+            MessageType::MediaRescan => {
                 let paths = frame
                     .parse_json::<MediaRescanRequest>()
                     .ok()
@@ -302,19 +248,21 @@ impl MediaService {
                 let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
                 self.rescan_paths(&refs);
                 nilsd::ipc::json_frame(
-                    MEDIA_RESCAN_RESULT,
+                    u16::from(MessageType::MediaRescanResult),
                     frame.request_id,
                     &MediaRescanResult {
                         indexed: self.get_stats().total_items,
                     },
                 )
             }
-            MEDIA_STATS | MSG_STATUS_REQUEST => {
-                nilsd::ipc::json_frame(MEDIA_STATS_RESULT, frame.request_id, &self.get_stats())
-            }
-            other => nilsd::ipc::error_frame(
+            MessageType::MediaStats | MessageType::ServiceStatusRequest => nilsd::ipc::json_frame(
+                u16::from(MessageType::MediaStatsResult),
                 frame.request_id,
-                format!("unknown mediad message type {other:#06x}"),
+                &self.get_stats(),
+            ),
+            _ => nilsd::ipc::error_frame(
+                frame.request_id,
+                format!("unknown mediad message type {:#06x}", frame.message_type),
             ),
         }
     }
@@ -340,11 +288,15 @@ fn main() {
 
     #[cfg(unix)]
     {
+        // Env override mirrors powerd/netd: integration tests start a real
+        // mediad on a private socket. Only the address changes.
+        let sock_path = std::env::var("ONURON_MEDIA_SOCKET")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| MEDIA_SOCK_PATH.to_string());
         let svc = Arc::clone(&service);
         std::thread::spawn(move || {
-            nilsd::ipc::serve("mediad", MEDIA_SOCK_PATH, move |frame| {
-                svc.handle_frame(frame)
-            })
+            nilsd::ipc::serve("mediad", &sock_path, move |frame| svc.handle_frame(frame))
         });
     }
 
@@ -431,8 +383,9 @@ mod ipc_tests {
         let rescan = MediaRescanRequest {
             paths: Some(vec![tmp.to_string_lossy().to_string()]),
         };
-        let resp = svc.handle_frame(&Frame::with_json(MEDIA_RESCAN, 1, &rescan).unwrap());
-        assert_eq!(resp.message_type, MEDIA_RESCAN_RESULT);
+        let resp =
+            svc.handle_frame(&Frame::with_json(MessageType::MediaRescan, 1, &rescan).unwrap());
+        assert_eq!(resp.message_type, u16::from(MessageType::MediaRescanResult));
         let result: MediaRescanResult = resp.parse_json().unwrap();
         assert_eq!(result.indexed, 1, "only the mp3 is media");
 
@@ -440,7 +393,7 @@ mod ipc_tests {
             search: Some("song".to_string()),
             media_type: Some(MediaType::Audio),
         };
-        let resp = svc.handle_frame(&Frame::with_json(MEDIA_QUERY, 2, &query).unwrap());
+        let resp = svc.handle_frame(&Frame::with_json(MessageType::MediaQuery, 2, &query).unwrap());
         let result: MediaQueryResult = resp.parse_json().unwrap();
         assert_eq!(result.items.len(), 1);
         assert_eq!(result.items[0].file_name, "song.mp3");

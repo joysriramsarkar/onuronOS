@@ -166,6 +166,12 @@ pub enum MessageType {
     SoftBusHandoffResult = 0x0C04,
     SoftBusClipboardSync = 0x0C05,
 
+    // Backup (backupd, 0x0D00 range — formerly daemon-local raw codes)
+    BackupCreate = 0x0D01,
+    BackupStatus = 0x0D02,
+    BackupCreateResult = 0x0D03,
+    BackupStatusResult = 0x0D04,
+
     // DNS (dnsd, 0x0E00 range — formerly daemon-local raw codes)
     DnsResolve = 0x0E01,
     DnsInsertCache = 0x0E02,
@@ -174,6 +180,14 @@ pub enum MessageType {
     DnsInsertResult = 0x0E05,
     DnsStatsResult = 0x0E06,
 
+    // Media (mediad, 0x0F00 range — formerly daemon-local raw codes)
+    MediaQuery = 0x0F01,
+    MediaStats = 0x0F02,
+    MediaRescan = 0x0F03,
+    MediaQueryResult = 0x0F04,
+    MediaStatsResult = 0x0F05,
+    MediaRescanResult = 0x0F06,
+
     // Perf (nilperf, 0x1300 range — formerly daemon-local raw codes)
     PerfStatus = 0x1301,
     PerfSnapshot = 0x1302,
@@ -181,6 +195,13 @@ pub enum MessageType {
     PerfLaunchResult = 0x1304,
     PerfRecordFrame = 0x1305,
     PerfFrameResult = 0x1306,
+
+    // TTS (nilttsd, 0x1400 range). nilttsd originally squatted on
+    // mediad's 0x0F01/0x0F02 as Custom codes; when MediaQuery/MediaStats
+    // took those values in this enum, `From<u16>` shadowed them and
+    // broke nilttsd's handler. TTS now owns 0x1400.
+    TtsSpeak = 0x1401,
+    TtsSpeakResult = 0x1402,
 
     // Unknown/Custom
     Custom(u16),
@@ -254,18 +275,30 @@ impl From<u16> for MessageType {
             0x0C03 => MessageType::SoftBusHandoffTask,
             0x0C04 => MessageType::SoftBusHandoffResult,
             0x0C05 => MessageType::SoftBusClipboardSync,
+            0x0D01 => MessageType::BackupCreate,
+            0x0D02 => MessageType::BackupStatus,
+            0x0D03 => MessageType::BackupCreateResult,
+            0x0D04 => MessageType::BackupStatusResult,
             0x0E01 => MessageType::DnsResolve,
             0x0E02 => MessageType::DnsInsertCache,
             0x0E03 => MessageType::DnsStats,
             0x0E04 => MessageType::DnsResolveResult,
             0x0E05 => MessageType::DnsInsertResult,
             0x0E06 => MessageType::DnsStatsResult,
+            0x0F01 => MessageType::MediaQuery,
+            0x0F02 => MessageType::MediaStats,
+            0x0F03 => MessageType::MediaRescan,
+            0x0F04 => MessageType::MediaQueryResult,
+            0x0F05 => MessageType::MediaStatsResult,
+            0x0F06 => MessageType::MediaRescanResult,
             0x1301 => MessageType::PerfStatus,
             0x1302 => MessageType::PerfSnapshot,
             0x1303 => MessageType::PerfRecordLaunch,
             0x1304 => MessageType::PerfLaunchResult,
             0x1305 => MessageType::PerfRecordFrame,
             0x1306 => MessageType::PerfFrameResult,
+            0x1401 => MessageType::TtsSpeak,
+            0x1402 => MessageType::TtsSpeakResult,
             other => MessageType::Custom(other),
         }
     }
@@ -339,18 +372,30 @@ impl From<MessageType> for u16 {
             MessageType::SoftBusHandoffTask => 0x0C03,
             MessageType::SoftBusHandoffResult => 0x0C04,
             MessageType::SoftBusClipboardSync => 0x0C05,
+            MessageType::BackupCreate => 0x0D01,
+            MessageType::BackupStatus => 0x0D02,
+            MessageType::BackupCreateResult => 0x0D03,
+            MessageType::BackupStatusResult => 0x0D04,
             MessageType::DnsResolve => 0x0E01,
             MessageType::DnsInsertCache => 0x0E02,
             MessageType::DnsStats => 0x0E03,
             MessageType::DnsResolveResult => 0x0E04,
             MessageType::DnsInsertResult => 0x0E05,
             MessageType::DnsStatsResult => 0x0E06,
+            MessageType::MediaQuery => 0x0F01,
+            MessageType::MediaStats => 0x0F02,
+            MessageType::MediaRescan => 0x0F03,
+            MessageType::MediaQueryResult => 0x0F04,
+            MessageType::MediaStatsResult => 0x0F05,
+            MessageType::MediaRescanResult => 0x0F06,
             MessageType::PerfStatus => 0x1301,
             MessageType::PerfSnapshot => 0x1302,
             MessageType::PerfRecordLaunch => 0x1303,
             MessageType::PerfLaunchResult => 0x1304,
             MessageType::PerfRecordFrame => 0x1305,
             MessageType::PerfFrameResult => 0x1306,
+            MessageType::TtsSpeak => 0x1401,
+            MessageType::TtsSpeakResult => 0x1402,
             MessageType::Custom(c) => c,
         }
     }
@@ -700,6 +745,79 @@ impl Default for TelephonyStatePayload {
     }
 }
 
+// ─── Media payloads (mediad, 0x0F00) ────────────────────────────────────────
+// Moved from services/mediad so typed clients (runtime/nilmedia) and
+// the daemon share one definition.
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaType {
+    Audio,
+    Video,
+    Image,
+    Other,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct MediaItem {
+    pub id: u64,
+    pub path: String,
+    pub file_name: String,
+    pub media_type: MediaType,
+    pub size_bytes: u64,
+    pub mime_type: String,
+    pub modified_ts: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct MediaQueryRequest {
+    #[serde(default)]
+    pub search: Option<String>,
+    #[serde(default)]
+    pub media_type: Option<MediaType>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct MediaQueryResult {
+    pub items: Vec<MediaItem>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct MediaRescanRequest {
+    #[serde(default)]
+    pub paths: Option<Vec<String>>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct MediaRescanResult {
+    pub indexed: usize,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct MediaCatalogStats {
+    pub total_items: usize,
+    pub total_audio: usize,
+    pub total_video: usize,
+    pub total_image: usize,
+    pub total_bytes: u64,
+    /// True only for a client-side fallback (mediad unreachable).
+    #[serde(default)]
+    pub is_simulated: bool,
+}
+
+impl Default for MediaCatalogStats {
+    /// Zeroed placeholder, flagged simulated.
+    fn default() -> Self {
+        Self {
+            total_items: 0,
+            total_audio: 0,
+            total_video: 0,
+            total_image: 0,
+            total_bytes: 0,
+            is_simulated: true,
+        }
+    }
+}
+
 // ─── Perf payloads (nilperf, 0x1300) ────────────────────────────────────────
 // These lived in the nilperf binary crate; they moved here so typed
 // clients (runtime/nilperf-client) and the daemon share one definition
@@ -774,6 +892,59 @@ impl Default for SystemPerfSnapshot {
             },
             recent_launches: Vec::new(),
             timestamp_secs: 0,
+            is_simulated: true,
+        }
+    }
+}
+
+// ─── Backup payloads (backupd, 0x0D00) ──────────────────────────────────────
+// Moved from services/backupd so typed clients (runtime/nilbackup) and
+// the daemon share one definition.
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct BackupCreateRequest {
+    #[serde(default)]
+    pub app_ids: Vec<String>,
+    pub data_hex: String,
+    pub key_hex: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct BackupCreateResult {
+    pub path: String,
+    pub manifest: BackupManifest,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct BackupManifest {
+    pub backup_id: String,
+    pub timestamp: u64,
+    pub os_version: String,
+    pub app_ids: Vec<String>,
+    pub payload_size_bytes: u64,
+    pub checksum_sha256: String,
+    pub encrypted: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct BackupStatus {
+    pub last_backup_id: Option<String>,
+    pub last_backup_timestamp: Option<u64>,
+    pub total_backups_count: usize,
+    pub backup_storage_used_bytes: u64,
+    /// True only for a client-side fallback (backupd unreachable).
+    #[serde(default)]
+    pub is_simulated: bool,
+}
+
+impl Default for BackupStatus {
+    /// "No backups known" placeholder, flagged simulated.
+    fn default() -> Self {
+        Self {
+            last_backup_id: None,
+            last_backup_timestamp: None,
+            total_backups_count: 0,
+            backup_storage_used_bytes: 0,
             is_simulated: true,
         }
     }
