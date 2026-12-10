@@ -129,11 +129,12 @@ Tasks:
 - [ ] P0-1.4b Typed client crates per daemon (or one generated client) so the
       shell/apps can call them without hand-rolling frames. Exists today:
       `runtime/nilpower`, `nilnet`, `nilphone` (telephonyd state),
-      `nilbt` (btd state), `nilauth`, `nilnotify`, `nilaudio`,
+      `nilbt` (btd state), `nilupdate` (nilupd status, read-only),
+      `nilauth`, `nilnotify`, `nilaudio`,
       `nilcam`, `nilbus-client`, `nilandroid-client` (plus `nilmsg` for the
       Matrix path and the Wayland seat's internal `inputd` bridge). Missing:
-      typed clients for `inputd` (as a shell-facing client),
-      `nilupd`, and the six framed daemons below. The telephony/
+      typed clients for `inputd` (as a shell-facing client)
+      and the six framed daemons below. The telephony/
       bluetooth/perf clients carry strict + infallible accessors and
       real-daemon round-trip tests like `powerd_ipc.rs`; their state
       payloads gained `is_simulated` (daemon-reported, serde-defaulted)

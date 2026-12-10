@@ -49,6 +49,7 @@ members = [
   "runtime/nilphone",
   "runtime/nilbt",
   "runtime/nilperf-client",
+  "runtime/nilupdate",
   "runtime/nilweb",
   "runtime/nilmsg",
   "runtime/nilauth",
