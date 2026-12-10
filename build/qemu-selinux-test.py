@@ -91,6 +91,8 @@ APP_PAYLOAD = re.compile(r"APP: payload=(\S+)")
 APP_PROBE = re.compile(r"APP PROBE: ([a-z]+(?:-[a-z]+)?)=(\S+)")
 APP_POWER_OK = re.compile(r"APP POWER: ok\b")
 APP_POWER_DENIED = re.compile(r"APP POWER: denied\b")
+APP_NET_OK = re.compile(r"APP NET: ok\b")
+APP_NET_DENIED = re.compile(r"APP NET: denied\b")
 # Services nilinit starts eagerly and that write a readiness marker. Each must
 # report its own domain; a service that silently stayed in init_t would print
 # `init_t` here and fail the gate.
@@ -196,6 +198,10 @@ def parse_serial(text):
             result["app"]["power_ok"] = "ok"
         if APP_POWER_DENIED.search(line):
             result["app"]["power_denied"] = "denied"
+        if APP_NET_OK.search(line):
+            result["app"]["net_ok"] = "ok"
+        if APP_NET_DENIED.search(line):
+            result["app"]["net_denied"] = "denied"
         avc = AVC.search(line)
         if avc:
             perms = avc.group(1).split()
@@ -429,6 +435,16 @@ def main(argv=None):
                 "the ungranted app was not denied by the broker "
                 "(no 'APP POWER: denied' line)"
             )
+        if app.get("net_ok") != "ok":
+            failures.append(
+                "the granted app did not complete a broker request to netd "
+                "(no 'APP NET: ok' line)"
+            )
+        if app.get("net_denied") != "denied":
+            failures.append(
+                "the ungranted app was not denied by the broker "
+                "(no 'APP NET: denied' line)"
+            )
         if app.get("launch-granted") != "ok" or app.get("launch-denied") != "ok":
             failures.append("the app IPC probe launches did not both succeed as processes")
     if domains:
@@ -458,7 +474,7 @@ def main(argv=None):
     if options.require_app:
         print("[OK] a .nilax app installed and ran in nilos_app_t with an isolated uid")
     if options.require_app_ipc:
-        print("[OK] a confined app completed a granted powerd request via the broker and was denied without the grant")
+        print("[OK] a confined app completed granted powerd and netd requests via the broker and was denied without the grants")
     return EXIT_OK
 
 

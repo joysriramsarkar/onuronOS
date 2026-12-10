@@ -144,7 +144,7 @@ Tasks:
       + `socket_label`. Add activation where the daemon respects `LISTEN_FDS`
       (`nilsd::first_listener_or_bind`), otherwise record the decision and
       rationale in an ADR. Note `dnsd` (not `nildns`).
-- [x] P0-1.6 **App→service broker — first slice implemented and boot-proven** (ADR-0044; `power.read`→powerd: launcher-issued per-uid grant file checked by nilsd at accept, sandbox socket visibility incl. pivot pre-bind, SELinux connectto; `--require-app-ipc` gate proves granted=ok / ungranted=denied with zero AVCs). Adding service rows to the table is per-service follow-up. **App→service broker** (new, top of the 2026-12-10 order;
+- [x] P0-1.6 **App→service broker implemented and boot-proven, two slices** (ADR-0044 + 2026-12-10 amendment; `power.read`→powerd and `network.state`→netd: launcher-issued per-uid grant file checked by nilsd at accept, sandbox socket visibility incl. pivot pre-bind, SELinux connectto; `--require-app-ipc` gate proves granted=ok / ungranted=denied for both rows with zero AVCs). Broker peers are restricted to read-only message sets per daemon (no wakelocks, no wifi scans); grant files are age-bounded at 24 h in nilsd and swept by nilinit at boot. Adding further service rows is per-service follow-up. **App→service broker** (new, top of the 2026-12-10 order;
       *Task ID: SEC-1, Priority P0, no dependencies*). Design + implement:
       a granted permission maps to (a) a socket visible inside the sandbox
       rootfs, (b) a per-app uid the target service's policy accepts (extend
@@ -388,7 +388,7 @@ Tasks:
       (`tools/nilapp-probe`, `nilrt` `selinux_context`, `nnp_nosuid_transition`
       capability + `process2` rules). `nilos_app_t` is deliberately not in the
       service `domain` attribute; `25-app-domain.cil` holds its whole grant set.
-- [x] P1-2.2c A confined app *talks* to a service (first slice): P0-1.6/SEC-1 broker with `power.read`→powerd boot-proven (`--require-app-ipc`, zero AVCs; ADR-0044). A confined app *talks* to a service: the P0-1.6/SEC-1
+- [x] P1-2.2c A confined app *talks* to a service: P0-1.6/SEC-1 broker with `power.read`→powerd and `network.state`→netd boot-proven read-only (`--require-app-ipc`, zero AVCs; ADR-0044 as amended). A confined app *talks* to a service: the P0-1.6/SEC-1
       broker (permission grant → per-app uid accepted by the service → socket
       visible in the sandbox → scoped `connectto`). Not a missing label.
 - [x] P1-2.3 Wire the SELinux QEMU harness to CI and fail on AVC denials for
