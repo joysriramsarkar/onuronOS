@@ -512,15 +512,17 @@ Tasks:
       `ONURON_ANDROID_ALLOW_NO_USERNS` bring-up flag from the default path.
       Attempted (2026-12-10): Waydroid LineageOS 20 x86_64 system+vendor
       extracted (`build/android/extract-image.py`) and booted under
-      nilinit supervision (`container-android-boot-test.py`); Android
-      linker+init execute, init exits 129 before its first-stage banner,
-      zygote not reached. Second run added container device nodes
-      (binderfs mount + binder/null binds; kmsg only behind the
-      `ONURON_ANDROID_ALLOW_KMSG` bring-up gate) — init still exits
-      129 with no visible log, hypothesis: its devtmpfs mount hides
-      the tmpfs nodes. Blockers recorded in
+      nilinit supervision (`container-android-boot-test.py`). Third
+      run: init passes first+second stage, binder serves
+      transactions, zygote starts, init exits 129 ~25 s into second
+      stage (tail printk-ratelimited). Root causes bisected and
+      fixed en route: 4 GiB guest RAM wall truncates the initramfs
+      unpack mid-archive; MS_NODEV on the /dev tmpfs kills init
+      pre-banner; pre-creating kmsg/random/urandom aborts first
+      stage (init creates them). Recorded in
       `docs/evidence/android/container-android-boot.md`; the attempt
-      ran degraded (no userns, kernel `selinux=0`).
+      ran degraded (no userns, kernel `selinux=0`). Next: name the
+      post-zygote fatal, then framework/graphics bring-up.
 - [ ] P1-5.3 Supervised launch through `nilinit` (not a test PID 1), with a
       failure/restart policy.
 - [ ] P1-5.4 Graphics bridge: Android surface → Wayland `wl_shm`/dmabuf →

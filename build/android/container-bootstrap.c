@@ -130,30 +130,45 @@ int main(int argc, char **argv) {
     // a real Android rootfs needs more. Test scaffolding only.
     const char *tmpfs_size = "size=64m";
     char size_buf[64];
+    int no_copy = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--allow-no-userns") == 0) {
             setenv("ONURON_ANDROID_ALLOW_NO_USERNS", "1", 1);
         } else if (strcmp(argv[i], "--allow-kmsg") == 0) {
             setenv("ONURON_ANDROID_ALLOW_KMSG", "1", 1);
+        } else if (strcmp(argv[i], "--no-copy") == 0) {
+            // Skip the tmpfs staging copy: hand nilandroidd the baked
+            // layout in place. nilandroidd's enter_container_root has
+            // an anchor-bind retry for the locked initramfs root, so
+            // the copy is only needed when that path is unavailable.
+            // (A multi-GB copy under emulation takes longer than the
+            // boot it enables.)
+            no_copy = 1;
         } else if (strncmp(argv[i], "--tmpfs-mb=", 11) == 0) {
             snprintf(size_buf, sizeof(size_buf), "size=%sm", argv[i] + 11);
             tmpfs_size = size_buf;
         }
     }
 
-    mkdir("/run", 0755);
-    mkdir(DST, 0755);
-    if (mount("tmpfs", DST, "tmpfs", 0, tmpfs_size) != 0) {
-        fprintf(stderr, "bootstrap: mount tmpfs at %s: %s\n", DST, strerror(errno));
-        return 1;
+    const char *base = DST;
+    if (no_copy) {
+        fprintf(stderr, "bootstrap: --no-copy, launching from %s in place\n", SRC);
+        base = SRC;
+    } else {
+        mkdir("/run", 0755);
+        mkdir(DST, 0755);
+        if (mount("tmpfs", DST, "tmpfs", 0, tmpfs_size) != 0) {
+            fprintf(stderr, "bootstrap: mount tmpfs at %s: %s\n", DST, strerror(errno));
+            return 1;
+        }
+        fprintf(stderr, "bootstrap: copying %s -> %s\n", SRC, DST);
+        if (copy_tree(SRC, DST) != 0) {
+            fprintf(stderr, "bootstrap: copying the stub layout failed\n");
+            return 1;
+        }
+        fprintf(stderr, "bootstrap: layout copied\n");
     }
-    fprintf(stderr, "bootstrap: copying %s -> %s\n", SRC, DST);
-    if (copy_tree(SRC, DST) != 0) {
-        fprintf(stderr, "bootstrap: copying the stub layout failed\n");
-        return 1;
-    }
-    fprintf(stderr, "bootstrap: layout copied\n");
-    char *child_argv[] = {(char *)NILANDROIDD, "--launch-once", (char *)DST, NULL};
+    char *child_argv[] = {(char *)NILANDROIDD, "--launch-once", (char *)base, NULL};
     execv(NILANDROIDD, child_argv);
     fprintf(stderr, "bootstrap: exec %s: %s\n", NILANDROIDD, strerror(errno));
     return 1;

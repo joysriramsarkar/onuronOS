@@ -15,9 +15,11 @@
 //   * Lifecycle state is derived from the real child process, not a flag.
 //
 // Security boundaries are unchanged and non-negotiable (see isolation.rs):
-// the container never gets /dev/input, /dev/mem or DRM master, and gets
-// /dev/kmsg only behind the explicit bring-up env gate (see
-// `create_container_dev_nodes`).
+// the container never gets /dev/input, /dev/kmsg, /dev/mem or DRM master.
+// Android init owns /dev (it mounts its own tmpfs there in first
+// stage); nilandroidd deliberately does not pre-mount or pre-populate
+// it — a pre-mounted tmpfs /dev kills init before its first log line
+// (measured; see the NOTE at the old node-creation site).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -122,16 +124,15 @@ pub struct ContainerMount {
 ///    `/proc/<pid>/root`.
 ///  * `/sys` is a read-only sysfs so Android's own hardware discovery works
 ///    against its own namespace view, but nothing is writable.
-///  * `/dev` is a fresh tmpfs; device nodes are created deliberately afterwards.
-///    The host `/dev` is never bind-mounted in.
+///  * `/dev` is a fresh tmpfs mounted WITHOUT MS_NODEV (with NODEV,
+///    Android init dies before its first log line — measured; see
+///    the evidence doc). Init reuses it and creates the nodes it
+///    owns (kmsg/random/urandom); the nodes below are the ones it
+///    expects pre-created. The host `/dev` is never bind-mounted in.
 ///  * `/data`, `/system`, `/vendor` are bind mounts from the container's own
 ///    storage, so the container can never see the OnuronOS `/system`.
 ///  * `/dev/input`, `/dev/kmsg`, `/dev/mem`, `/dev/port` are explicitly absent
 ///    from the plan; `isolation.rs` also rejects them at policy level.
-///    Device *nodes* on the otherwise-empty /dev tmpfs are created after
-///    the mounts (`create_container_dev_nodes`): the always-safe
-///    null/zero/full/random/urandom, binder devices from a binderfs
-///    mount, and `/dev/kmsg` only behind the explicit bring-up env gate.
 pub fn plan_container_mounts(layout: &ContainerLayout) -> Vec<ContainerMount> {
     let ro = |source: &str, target: &str, fstype: Option<&str>| ContainerMount {
         source: source.to_string(),
@@ -154,12 +155,20 @@ pub fn plan_container_mounts(layout: &ContainerLayout) -> Vec<ContainerMount> {
             fatal: true,
         },
         ro("sysfs", "/sys", Some("sysfs")),
+        // /dev is a tmpfs WITHOUT MS_NODEV. The flag is load-bearing:
+        // with NODEV, Android init dies before its first log line
+        // (bisected: banner + second stage without NODEV, instant
+        // SIGHUP death with it — device opens under /dev fail). Init
+        // reuses a pre-mounted tmpfs /dev and creates the nodes it
+        // owns there (kmsg/random/urandom — pre-creating those makes
+        // its mknod fail EEXIST and aborts first stage, also
+        // measured); see create_container_dev_nodes.
         ContainerMount {
             source: "tmpfs".into(),
             target: "/dev".into(),
             fstype: Some("tmpfs".into()),
             read_only: false,
-            no_dev: true,
+            no_dev: false,
             no_suid: true,
             fatal: true,
         },
@@ -812,19 +821,17 @@ fn mount_procfs() -> Result<(), String> {
     .map_err(|e| format!("mount proc: {e}"))
 }
 
-/// Create the container's `/dev` entries on its fresh tmpfs (called in
-/// the PID-1 child, after `/proc` is mounted). Non-fatal by design:
-/// a missing node is logged and the launch continues — Android
-/// userspace reports what it cannot open; a failed *setup* must not
-/// be confused with a failed mount plan, which stays fatal.
+/// Create the `/dev` entries Android init expects to find on its
+/// tmpfs (called in the PID-1 child, after `/proc` is mounted).
+/// Non-fatal by design: a missing node is logged and the launch
+/// continues — the mount plan stays the fatal path.
 ///
-/// Nodes: the always-safe null/zero/full/random/urandom (also in the
-/// isolation allowlist), binder devices bind-mounted from a binderfs
-/// mount (kernels without binderfs simply get none, with a warning),
-/// and `/dev/kmsg` **only** behind `ONURON_ANDROID_ALLOW_KMSG` — the
-/// isolation profile forbids raw kmsg (it exposes the host kernel
-/// log); the bring-up gate exists so first-stage init logs can be
-/// seen during development, mirroring `ONURON_ANDROID_ALLOW_NO_USERNS`.
+/// Deliberately NOT created: kmsg/random/urandom. First-stage init
+/// creates those itself (measured: pre-creating them makes its
+/// mknod fail with EEXIST, which it counts as first-stage errors
+/// and aborts). null/zero/full and the binder devices are expected
+/// pre-created (Waydroid's LXC config mounts the same set) and init
+/// does not create them.
 #[cfg(target_os = "linux")]
 fn create_container_dev_nodes() {
     use nix::mount::{mount, MsFlags};
@@ -832,10 +839,9 @@ fn create_container_dev_nodes() {
 
     let node = |path: &str, major: u64, minor: u64, mode: u32| {
         let _ = std::fs::remove_file(path);
-        let kind = SFlag::S_IFCHR;
         match mknod(
             path,
-            kind,
+            SFlag::S_IFCHR,
             Mode::from_bits_truncate(mode),
             makedev(major, minor),
         ) {
@@ -846,8 +852,6 @@ fn create_container_dev_nodes() {
     node("/dev/null", 1, 3, 0o666);
     node("/dev/zero", 1, 5, 0o666);
     node("/dev/full", 1, 7, 0o666);
-    node("/dev/random", 1, 8, 0o666);
-    node("/dev/urandom", 1, 9, 0o666);
 
     // Binder devices: mount binderfs, then bind-mount its device files
     // onto /dev where Android expects them. The /run/binderfs mount
@@ -886,14 +890,6 @@ fn create_container_dev_nodes() {
         Err(e) => eprintln!(
             "[nilandroidd] warning: binderfs mount failed ({e}); container has no binder devices"
         ),
-    }
-
-    if std::env::var_os("ONURON_ANDROID_ALLOW_KMSG").is_some() {
-        eprintln!(
-            "[nilandroidd] WARNING: ONURON_ANDROID_ALLOW_KMSG set; container gets \
-             /dev/kmsg (host kernel log) — bring-up mode only"
-        );
-        node("/dev/kmsg", 1, 11, 0o660);
     }
 }
 
@@ -1019,7 +1015,11 @@ mod tests {
         let targets: Vec<&str> = plan.iter().map(|m| m.target.as_str()).collect();
 
         // The container gets its own /dev tmpfs, never the host's /dev.
+        // It must NOT carry MS_NODEV (init dies before its first log
+        // line with it — measured) and the host /dev is never a source.
         assert!(targets.contains(&"/dev"));
+        let dev_entry = plan.iter().find(|m| m.target == "/dev").unwrap();
+        assert!(!dev_entry.no_dev, "/dev tmpfs must allow device opens");
         assert!(!plan.iter().any(|m| m.source == "/dev"));
 
         // No plan entry may source or target a forbidden device.
