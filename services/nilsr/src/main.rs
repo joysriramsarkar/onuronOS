@@ -5,16 +5,13 @@
 
 use nilprotocol::{Frame, MessageType};
 
-const MSG_PING: u16 = 0x0001;
-const MSG_STATUS_REQUEST: u16 = 0x0005;
-use serde::{Deserialize, Serialize};
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const SR_SOCK_PATH: &str = "/run/nilos/sr.sock";
 
-// Message types (protocol 0x1000 range; MessageType::Custom on the client side).
+// Message types (protocol 0x1000 range; MessageType::Sr* in nilprotocol).
 pub const SR_ANNOUNCE: u16 = 0x1001;
 pub const SR_NEXT: u16 = 0x1002;
 pub const SR_FOCUS: u16 = 0x1003;
@@ -24,84 +21,11 @@ pub const SR_ANNOUNCEMENT: u16 = 0x1006;
 pub const SR_STATUS_INFO: u16 = 0x1007;
 pub const SR_EXPANDED_TEXT: u16 = 0x1008;
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct SrAnnounceRequest {
-    pub text: String,
-    #[serde(default)]
-    pub priority: Option<AnnouncementPriority>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct SrFocusRequest {
-    pub node: AccessibilityNode,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct SrExpandRequest {
-    pub text: String,
-    #[serde(default)]
-    pub lang: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct SrExpandedText {
-    pub text: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct SrStatusInfo {
-    pub enabled: bool,
-    pub queued: usize,
-    pub history_len: usize,
-    pub lang: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct AccessibilityNode {
-    pub id: u64,
-    pub role: String, // "button", "checkbox", "slider", "heading", "text", "icon", "input"
-    pub label: String,
-    #[serde(default)]
-    pub hint: Option<String>,
-    #[serde(default)]
-    pub value: Option<String>,
-    #[serde(default)]
-    pub focused: bool,
-    #[serde(default)]
-    pub checked: Option<bool>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum AnnouncementPriority {
-    Polite = 1,
-    Assertive = 2,
-    Interrupt = 3,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct AnnouncementItem {
-    pub priority: AnnouncementPriority,
-    pub order: u64,
-    pub text: String,
-    pub lang: String,
-}
-
-impl Eq for AnnouncementItem {}
-
-impl PartialOrd for AnnouncementItem {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for AnnouncementItem {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // High priority first, then earlier order first
-        self.priority
-            .cmp(&other.priority)
-            .then_with(|| other.order.cmp(&self.order))
-    }
-}
+// Wire payloads live in nilprotocol (shared with runtime/nilsr).
+pub use nilprotocol::{
+    AccessibilityNode, AnnouncementItem, AnnouncementPriority, SrAnnounceRequest, SrExpandRequest,
+    SrExpandedText, SrFocusRequest, SrStatusInfo,
+};
 
 /// Translates standard mobile icons and emoji symbols to spoken labels
 pub fn expand_icons_to_words(text: &str, lang: &str) -> String {
@@ -295,39 +219,47 @@ impl ScreenReaderService {
 
     /// Answer one framed IPC request. Pure enough to unit-test without a socket.
     pub fn handle_frame(&self, frame: &Frame) -> Frame {
-        match frame.message_type {
-            MSG_PING => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
-            SR_ANNOUNCE => match frame.parse_json::<SrAnnounceRequest>() {
+        match MessageType::from(frame.message_type) {
+            MessageType::Ping => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
+            MessageType::SrAnnounce => match frame.parse_json::<SrAnnounceRequest>() {
                 Ok(req) => {
                     let priority = req.priority.unwrap_or(AnnouncementPriority::Polite);
                     self.post_announcement(&req.text, priority);
-                    nilsd::ipc::json_frame(SR_STATUS_INFO, frame.request_id, &self.status_info())
+                    nilsd::ipc::json_frame(
+                        u16::from(MessageType::SrStatusInfo),
+                        frame.request_id,
+                        &self.status_info(),
+                    )
                 }
                 Err(e) => nilsd::ipc::error_frame(
                     frame.request_id,
                     format!("invalid announce payload: {e}"),
                 ),
             },
-            SR_FOCUS => match frame.parse_json::<SrFocusRequest>() {
+            MessageType::SrFocus => match frame.parse_json::<SrFocusRequest>() {
                 Ok(req) => {
                     self.on_focus_node(&req.node);
-                    nilsd::ipc::json_frame(SR_STATUS_INFO, frame.request_id, &self.status_info())
+                    nilsd::ipc::json_frame(
+                        u16::from(MessageType::SrStatusInfo),
+                        frame.request_id,
+                        &self.status_info(),
+                    )
                 }
                 Err(e) => {
                     nilsd::ipc::error_frame(frame.request_id, format!("invalid focus payload: {e}"))
                 }
             },
-            SR_NEXT => nilsd::ipc::json_frame(
-                SR_ANNOUNCEMENT,
+            MessageType::SrNext => nilsd::ipc::json_frame(
+                u16::from(MessageType::SrAnnouncement),
                 frame.request_id,
                 &self.pop_next_announcement(),
             ),
-            SR_EXPAND_ICONS => match frame.parse_json::<SrExpandRequest>() {
+            MessageType::SrExpandIcons => match frame.parse_json::<SrExpandRequest>() {
                 Ok(req) => {
                     let lang = req.lang.unwrap_or_else(|| self.current_lang());
                     let text = expand_icons_to_words(&req.text, &lang);
                     nilsd::ipc::json_frame(
-                        SR_EXPANDED_TEXT,
+                        u16::from(MessageType::SrExpandedText),
                         frame.request_id,
                         &SrExpandedText { text },
                     )
@@ -337,12 +269,14 @@ impl ScreenReaderService {
                     format!("invalid expand payload: {e}"),
                 ),
             },
-            SR_STATUS | MSG_STATUS_REQUEST => {
-                nilsd::ipc::json_frame(SR_STATUS_INFO, frame.request_id, &self.status_info())
-            }
+            MessageType::SrStatus | MessageType::ServiceStatusRequest => nilsd::ipc::json_frame(
+                u16::from(MessageType::SrStatusInfo),
+                frame.request_id,
+                &self.status_info(),
+            ),
             other => nilsd::ipc::error_frame(
                 frame.request_id,
-                format!("unknown nilsr message type {other:#06x}"),
+                format!("unknown nilsr message type {:#06x}", u16::from(other)),
             ),
         }
     }
@@ -354,6 +288,7 @@ impl ScreenReaderService {
             queued: st.queue.len(),
             history_len: st.history.len(),
             lang: st.current_lang.clone(),
+            is_simulated: false,
         }
     }
 
@@ -383,8 +318,12 @@ fn main() {
     #[cfg(unix)]
     {
         let svc = Arc::clone(&sr);
+        let sock_path = std::env::var("ONURON_SR_SOCKET")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| SR_SOCK_PATH.to_string());
         std::thread::spawn(move || {
-            nilsd::ipc::serve("nilsr", SR_SOCK_PATH, move |frame| svc.handle_frame(frame))
+            nilsd::ipc::serve("nilsr", &sock_path, move |frame| svc.handle_frame(frame))
         });
     }
 

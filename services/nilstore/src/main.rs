@@ -3,9 +3,11 @@
 // over nilprotocol frames on /run/nilos/store.sock (message range 0x1100).
 use nilprotocol::{Frame, MessageType};
 
-const MSG_PING: u16 = 0x0001;
-const MSG_STATUS_REQUEST: u16 = 0x0005;
-use serde::{Deserialize, Serialize};
+// Wire payloads live in nilprotocol (shared with runtime/nilstore).
+pub use nilprotocol::{
+    StoreChunk, StoreGetRequest, StoreHasResult, StorePutRequest, StorePutResult, StoreStats,
+};
+
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
@@ -22,34 +24,6 @@ pub const STORE_PUT_RESULT: u16 = 0x1105;
 pub const STORE_CHUNK: u16 = 0x1106;
 pub const STORE_HAS_RESULT: u16 = 0x1107;
 pub const STORE_STATS_RESULT: u16 = 0x1108;
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct StorePutRequest {
-    pub data_hex: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct StorePutResult {
-    pub hash: String,
-    pub size: usize,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct StoreGetRequest {
-    pub hash: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct StoreChunk {
-    pub found: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data_hex: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct StoreStats {
-    pub cached_chunks: usize,
-}
 
 #[derive(Debug, Clone)]
 pub struct ChunkStore {
@@ -126,15 +100,15 @@ impl ChunkStore {
 
     /// Answer one framed IPC request. Pure enough to unit-test without a socket.
     pub fn handle_frame(&self, frame: &Frame) -> Frame {
-        match frame.message_type {
-            MSG_PING => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
-            STORE_PUT => match frame.parse_json::<StorePutRequest>() {
+        match MessageType::from(frame.message_type) {
+            MessageType::Ping => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
+            MessageType::StorePut => match frame.parse_json::<StorePutRequest>() {
                 Ok(req) => match decode_hex(&req.data_hex) {
                     Some(data) if data.len() <= MAX_CHUNK_BYTES => {
                         let hash = sha256_hex(&data);
                         match self.store_chunk(&hash, &data) {
                             Ok(()) => nilsd::ipc::json_frame(
-                                STORE_PUT_RESULT,
+                                u16::from(MessageType::StorePutResult),
                                 frame.request_id,
                                 &StorePutResult {
                                     hash,
@@ -154,14 +128,14 @@ impl ChunkStore {
                     nilsd::ipc::error_frame(frame.request_id, format!("invalid put payload: {e}"))
                 }
             },
-            STORE_GET => match frame.parse_json::<StoreGetRequest>() {
+            MessageType::StoreGet => match frame.parse_json::<StoreGetRequest>() {
                 Ok(req) => {
                     let chunk = self.get_chunk(&req.hash).map(|data| StoreChunk {
                         found: true,
                         data_hex: Some(encode_hex(&data)),
                     });
                     nilsd::ipc::json_frame(
-                        STORE_CHUNK,
+                        u16::from(MessageType::StoreChunk),
                         frame.request_id,
                         &chunk.unwrap_or(StoreChunk {
                             found: false,
@@ -173,29 +147,30 @@ impl ChunkStore {
                     nilsd::ipc::error_frame(frame.request_id, format!("invalid get payload: {e}"))
                 }
             },
-            STORE_HAS => match frame.parse_json::<StoreGetRequest>() {
+            MessageType::StoreHas => match frame.parse_json::<StoreGetRequest>() {
                 Ok(req) => {
                     let present = self.has_chunk(&req.hash);
                     nilsd::ipc::json_frame(
-                        STORE_HAS_RESULT,
+                        u16::from(MessageType::StoreHasResult),
                         frame.request_id,
-                        &serde_json::json!({ "present": present }),
+                        &StoreHasResult { present },
                     )
                 }
                 Err(e) => {
                     nilsd::ipc::error_frame(frame.request_id, format!("invalid has payload: {e}"))
                 }
             },
-            STORE_STATS | MSG_STATUS_REQUEST => nilsd::ipc::json_frame(
-                STORE_STATS_RESULT,
+            MessageType::StoreStats | MessageType::ServiceStatusRequest => nilsd::ipc::json_frame(
+                u16::from(MessageType::StoreStatsResult),
                 frame.request_id,
                 &StoreStats {
                     cached_chunks: self.count_cached_chunks(),
+                    is_simulated: false,
                 },
             ),
             other => nilsd::ipc::error_frame(
                 frame.request_id,
-                format!("unknown nilstore message type {other:#06x}"),
+                format!("unknown nilstore message type {:#06x}", u16::from(other)),
             ),
         }
     }
@@ -231,7 +206,11 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
 
 fn main() {
     let _ = nilsd::notify_ready("nilstore", None);
-    let store = std::sync::Arc::new(ChunkStore::default());
+    let chunk_dir = std::env::var("ONURON_STORE_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_CHUNK_DIR.to_string());
+    let store = std::sync::Arc::new(ChunkStore::new(chunk_dir));
     println!(
         "[nilstore] 4KiB Content-Addressed Delta Chunk Server active. Cached chunks: {}",
         store.count_cached_chunks()
@@ -240,10 +219,12 @@ fn main() {
     #[cfg(unix)]
     {
         let svc = std::sync::Arc::clone(&store);
+        let sock_path = std::env::var("ONURON_STORE_SOCKET")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| STORE_SOCK_PATH.to_string());
         std::thread::spawn(move || {
-            nilsd::ipc::serve("nilstore", STORE_SOCK_PATH, move |frame| {
-                svc.handle_frame(frame)
-            })
+            nilsd::ipc::serve("nilstore", &sock_path, move |frame| svc.handle_frame(frame))
         });
     }
 

@@ -5,8 +5,12 @@
 
 use nilprotocol::{Frame, MessageType};
 
-const MSG_PING: u16 = 0x0001;
-const MSG_STATUS_REQUEST: u16 = 0x0005;
+// Wire payloads live in nilprotocol (shared with runtime/niltrace).
+pub use nilprotocol::{
+    TraceMarkRequest, TraceMarkResult, TraceStartRequest, TraceStatusResponse, TraceStopRequest,
+    TraceStopResult,
+};
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -24,33 +28,6 @@ pub const TRACE_STATUS: u16 = 0x1203;
 pub const TRACE_MARK: u16 = 0x1204;
 pub const TRACE_STOP_RESULT: u16 = 0x1205;
 pub const TRACE_MARK_RESULT: u16 = 0x1206;
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct TraceStartRequest {
-    #[serde(default)]
-    pub categories: Vec<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct TraceStopRequest {
-    #[serde(default)]
-    pub out_dir: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct TraceStopResult {
-    pub path: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct TraceMarkRequest {
-    pub tag: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct TraceMarkResult {
-    pub written: bool,
-}
 
 pub const SYSFS_TRACING_PRIMARY: &str = "/sys/kernel/tracing";
 pub const SYSFS_TRACING_DEBUG: &str = "/sys/kernel/debug/tracing";
@@ -85,15 +62,6 @@ pub struct TraceCommand {
     pub duration_ms: u64,
     #[serde(default)]
     pub marker: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct TraceStatusResponse {
-    pub active: bool,
-    pub buffer_size_kb: u64,
-    pub recorded_events: usize,
-    pub tracing_path: String,
-    pub last_trace_file: Option<String>,
 }
 
 /// Discovers the active ftrace mount point
@@ -433,26 +401,29 @@ impl NilTraceService {
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|| "none".to_string()),
             last_trace_file: st.last_exported_file.clone(),
+            is_simulated: false,
         }
     }
 
     /// Answer one framed IPC request. Pure enough to unit-test without a socket.
     pub fn handle_frame(&self, frame: &Frame) -> Frame {
-        match frame.message_type {
-            MSG_PING => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
-            TRACE_START => {
+        match MessageType::from(frame.message_type) {
+            MessageType::Ping => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
+            MessageType::TraceStart => {
                 let categories = frame
                     .parse_json::<TraceStartRequest>()
                     .map(|req| req.categories)
                     .unwrap_or_default();
                 match self.start_tracing(&categories) {
-                    Ok(()) => {
-                        nilsd::ipc::json_frame(TRACE_STATUS, frame.request_id, &self.get_status())
-                    }
+                    Ok(()) => nilsd::ipc::json_frame(
+                        u16::from(MessageType::TraceStatus),
+                        frame.request_id,
+                        &self.get_status(),
+                    ),
                     Err(e) => nilsd::ipc::error_frame(frame.request_id, e),
                 }
             }
-            TRACE_STOP => {
+            MessageType::TraceStop => {
                 let out_dir = frame
                     .parse_json::<TraceStopRequest>()
                     .ok()
@@ -461,7 +432,7 @@ impl NilTraceService {
                     .unwrap_or_else(|| PathBuf::from(TRACE_OUTPUT_DIR));
                 match self.stop_and_export(&out_dir) {
                     Ok(path) => nilsd::ipc::json_frame(
-                        TRACE_STOP_RESULT,
+                        u16::from(MessageType::TraceStopResult),
                         frame.request_id,
                         &TraceStopResult {
                             path: path.to_string_lossy().to_string(),
@@ -470,10 +441,12 @@ impl NilTraceService {
                     Err(e) => nilsd::ipc::error_frame(frame.request_id, e),
                 }
             }
-            TRACE_STATUS | MSG_STATUS_REQUEST => {
-                nilsd::ipc::json_frame(TRACE_STATUS, frame.request_id, &self.get_status())
-            }
-            TRACE_MARK => match frame.parse_json::<TraceMarkRequest>() {
+            MessageType::TraceStatus | MessageType::ServiceStatusRequest => nilsd::ipc::json_frame(
+                u16::from(MessageType::TraceStatus),
+                frame.request_id,
+                &self.get_status(),
+            ),
+            MessageType::TraceMark => match frame.parse_json::<TraceMarkRequest>() {
                 Ok(req) => {
                     let written = {
                         let st = self.state.lock().unwrap();
@@ -483,7 +456,7 @@ impl NilTraceService {
                             .unwrap_or(false)
                     };
                     nilsd::ipc::json_frame(
-                        TRACE_MARK_RESULT,
+                        u16::from(MessageType::TraceMarkResult),
                         frame.request_id,
                         &TraceMarkResult { written },
                     )
@@ -494,7 +467,7 @@ impl NilTraceService {
             },
             other => nilsd::ipc::error_frame(
                 frame.request_id,
-                format!("unknown niltrace message type {other:#06x}"),
+                format!("unknown niltrace message type {:#06x}", u16::from(other)),
             ),
         }
     }
@@ -514,10 +487,12 @@ fn main() {
     #[cfg(unix)]
     {
         let svc = Arc::clone(&service);
+        let sock_path = std::env::var("ONURON_TRACE_SOCKET")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| TRACE_SOCK_PATH.to_string());
         std::thread::spawn(move || {
-            nilsd::ipc::serve("niltrace", TRACE_SOCK_PATH, move |frame| {
-                svc.handle_frame(frame)
-            })
+            nilsd::ipc::serve("niltrace", &sock_path, move |frame| svc.handle_frame(frame))
         });
     }
 

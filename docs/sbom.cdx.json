@@ -1637,6 +1637,13 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:cargo/nilclip@0.1.0",
+      "name": "nilclip",
+      "purl": "pkg:cargo/nilclip@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
       "bom-ref": "pkg:cargo/nild@0.1.0",
       "name": "nild",
       "purl": "pkg:cargo/nild@0.1.0",
@@ -1805,6 +1812,13 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:cargo/nilsr-client@0.1.0",
+      "name": "nilsr-client",
+      "purl": "pkg:cargo/nilsr-client@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
       "bom-ref": "pkg:cargo/nilstore@0.1.0",
       "name": "nilstore",
       "purl": "pkg:cargo/nilstore@0.1.0",
@@ -1819,9 +1833,23 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:cargo/nilstore-client@0.1.0",
+      "name": "nilstore-client",
+      "purl": "pkg:cargo/nilstore-client@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
       "bom-ref": "pkg:cargo/niltrace@0.1.0",
       "name": "niltrace",
       "purl": "pkg:cargo/niltrace@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/niltrace-client@0.1.0",
+      "name": "niltrace-client",
+      "purl": "pkg:cargo/niltrace-client@0.1.0",
       "type": "library",
       "version": "0.1.0"
     },
