@@ -655,8 +655,17 @@ attack case fails before its fix. Effort: L.
 ### P2-5. Accessibility and localisation
 
 - [ ] nilsr client in the shell; announcements for focus changes, toasts,
-      lockscreen and OOBE.
+      lockscreen and OOBE. Partial: the simulator (`nilsim`) announces
+      handled taps through `runtime/nilsr` (`nilsr-client`) when its
+      screen-reader toggle is on, and the accessibility settings screen
+      shows the last announcement plus whether nilsr actually received
+      it ("not spoken" when no daemon answered — never fake speech).
+      The real shell (`shell/`) has no nilsr client yet, and actual
+      audio playback via nilttsd is not wired in the simulator.
 - [ ] Screen-reader coverage test (headless) for the main flows.
+      Partial: `sr_announce_tap` unit test + the selftest walkthrough
+      (reader toggled mid-pass in all 3 palettes) cover tap
+      announcements headlessly; focus/toast/lockscreen/OOBE flows open.
 - [ ] Translation completeness check for bn/en (and any additional locale).
 
 Acceptance: a headless accessibility walkthrough passes. Effort: M.

@@ -2386,9 +2386,45 @@ pub fn render_settings_accessibility(p: &mut FramePainter, state: &SimState) {
     slider_card(p, 104, "লেখার আকার", state.font_size_pct, "sl:font");
     switch_card(p, 190, "উচ্চ কন্ট্রাস্ট", state.high_contrast, "tg:contrast");
     switch_card(p, 254, "স্ক্রিন রিডার", state.screen_reader, "tg:reader");
+    // Screen-reader delivery state (static layout: this block always
+    // occupies the same rows so control rects never shift between
+    // paints). Shows the last announcement and whether nilsr actually
+    // received it — "not spoken" when no daemon answered.
+    let th = tp(p);
+    match &state.sr_last_announce {
+        Some(announce) => {
+            let shown: String = announce.chars().take(34).collect();
+            text(
+                p,
+                MARGIN + 18,
+                316,
+                12.0,
+                &format!("শেষ ঘোষণা: {shown}"),
+                th.dim,
+                false,
+            );
+            let (msg, color) = if state.sr_delivered {
+                ("nilsr-এ পৌঁছেছে", th.ok)
+            } else {
+                ("nilsr পাওয়া যায়নি — শোনানো হয়নি", th.warn)
+            };
+            text(p, MARGIN + 18, 334, 12.0, msg, color, false);
+        }
+        None => {
+            text(
+                p,
+                MARGIN + 18,
+                316,
+                12.0,
+                "কোনো ঘোষণা এখনো নেই",
+                th.dim,
+                false,
+            );
+        }
+    }
     switch_card(
         p,
-        318,
+        356,
         "কস্পন প্রতিক্রিয়া",
         state.vibration_enabled,
         "tg:vibration",

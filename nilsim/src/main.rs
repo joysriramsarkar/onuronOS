@@ -1441,6 +1441,14 @@ struct SimState {
     pub(crate) word_suggestions: bool,
     pub(crate) high_contrast: bool,
     pub(crate) screen_reader: bool,
+    /// Last announcement handed to nilsr (in-memory only, never
+    /// persisted): what the screen reader would have spoken.
+    pub(crate) sr_last_announce: Option<String>,
+    /// Whether the last announce actually reached a running nilsr.
+    /// `false` also covers "no daemon on this host" — the UI must say
+    /// "not spoken", never imply speech that did not happen.
+    pub(crate) sr_delivered: bool,
+    pub(crate) sr_announce_count: u64,
     pub(crate) vpn_enabled: bool,
     pub(crate) auto_backup: bool,
     pub(crate) notes_filter: usize,
@@ -2149,6 +2157,9 @@ impl SimState {
             word_suggestions: true,
             high_contrast: false,
             screen_reader: false,
+            sr_last_announce: None,
+            sr_delivered: false,
+            sr_announce_count: 0,
             vpn_enabled: false,
             auto_backup: true,
             notes_filter: 0,
@@ -6117,8 +6128,34 @@ impl WebViewCtx {
 ///
 /// `px` is the tap x (the slider arms position by tap); `wv` carries the
 /// host-webview side effects, which are no-ops in a headless run.
+/// Screen-reader side effect of a handled tap: when the reader is on,
+/// queue an announcement for the tapped control with nilsr and record
+/// whether it was delivered. On a host without nilsr (Windows sim,
+/// headless selftest) delivery honestly records `false` — the
+/// announcement text is kept so the settings screen can show what
+/// would have been spoken and that it was NOT spoken.
+fn sr_announce_tap(state: &mut SimState, id: &str) {
+    if !state.screen_reader {
+        return;
+    }
+    let tail = id.rsplit(':').next().unwrap_or(id).replace('_', " ");
+    let screen_dbg = format!("{:?}", state.screen);
+    let screen = screen_dbg.strip_prefix("App").unwrap_or(&screen_dbg);
+    let text = if tail.trim().is_empty() {
+        screen.to_string()
+    } else {
+        format!("{screen}: {tail}")
+    };
+    let delivered =
+        nilsr_client::SrClient::announce(&text, Some(nilprotocol::AnnouncementPriority::Polite));
+    state.sr_last_announce = Some(text);
+    state.sr_delivered = delivered;
+    state.sr_announce_count += 1;
+}
+
 fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bool {
     if apps::handle_action(state, id) {
+        sr_announce_tap(state, id);
         return true;
     }
     if id == "browser:back" {
@@ -7186,6 +7223,7 @@ fn shell_tap(state: &mut SimState, id: &str, px: i16, wv: &mut WebViewCtx) -> bo
         // walkthrough surfaces drawn-but-inert controls.
         return false;
     }
+    sr_announce_tap(state, id);
     true
 }
 
@@ -10055,6 +10093,27 @@ fn recent_max_scroll(state: &SimState) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sr_announce_tap_records_text_only_when_reader_on() {
+        let mut st = SimState::new();
+        // Reader off: no announcement recorded.
+        sr_announce_tap(&mut st, "nav_back");
+        assert!(st.sr_last_announce.is_none());
+        assert_eq!(st.sr_announce_count, 0);
+
+        // Reader on: text recorded with the humanized control tail.
+        // Delivery is environment-dependent (no nilsr on test hosts),
+        // so it is not asserted — only that the attempt is recorded.
+        st.screen_reader = true;
+        sr_announce_tap(&mut st, "tg:reader");
+        let text = st.sr_last_announce.expect("announcement text recorded");
+        assert!(
+            text.contains("reader"),
+            "text should name the control: {text}"
+        );
+        assert_eq!(st.sr_announce_count, 1);
+    }
 
     #[test]
     fn test_eval_simple_math_precedence_and_parentheses() {
