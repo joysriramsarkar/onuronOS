@@ -510,6 +510,14 @@ Tasks:
 - [ ] P1-5.2 Real root filesystem + Android userspace (system/vendor images),
       with SELinux policy and user namespaces; remove the
       `ONURON_ANDROID_ALLOW_NO_USERNS` bring-up flag from the default path.
+      Attempted (2026-12-10): Waydroid LineageOS 20 x86_64 system+vendor
+      extracted (`build/android/extract-image.py`) and booted under
+      nilinit supervision (`container-android-boot-test.py`); Android
+      linker+init execute, init exits 129 before its first-stage banner,
+      zygote not reached. Blockers recorded in
+      `docs/evidence/android/container-android-boot.md`: no container
+      device nodes exist (binder/kmsg are a product decision), the
+      attempt ran degraded (no userns, kernel `selinux=0`).
 - [ ] P1-5.3 Supervised launch through `nilinit` (not a test PID 1), with a
       failure/restart policy.
 - [ ] P1-5.4 Graphics bridge: Android surface → Wayland `wl_shm`/dmabuf →

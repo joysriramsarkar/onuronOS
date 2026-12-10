@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""build/android/container-android-boot-test.py — real Android userspace boot attempt (QEMU).
+
+The stub harness (`container-boot-test.py`) proves nilinit can launch a
+container whose init is a test C program. This harness does the same
+supervision with a **real** Android userspace: an extracted x86_64
+system+vendor image (Waydroid LineageOS 20) baked into the initramfs as
+the container layout, launched by nilinit through container-bootstrap →
+nilandroidd --launch-once. Android's own /system/bin/init runs as the
+container PID 1.
+
+This is an attempt-and-record harness, not a compatibility claim: it
+reports how far Android init gets (banner lines, first failures) and
+exits 0 only when Android init demonstrably started under supervision.
+Reaching "zygote started" would still not be Android compatibility
+(no graphics bridge, no binder device wiring proof, no APK) — see
+docs/android-compatibility.md.
+
+Exit codes: 0 Android init started, 1 launch failed before that, 77 host
+cannot run it (not a pass).
+
+Usage:
+  python3 build/android/container-android-boot-test.py \
+      --kernel ~/kbuild-binderfs/bzImage \
+      --system-dir ~/android-img/system --vendor-dir ~/android-img/vendor
+"""
+import argparse
+import gzip
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOP = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+
+import cpio_newc  # noqa: E402  (local helper module next to this file)
+
+BOOTSTRAP_SOURCE = os.path.join(HERE, "container-bootstrap.c")
+SERVICES_SRC = os.path.join(TOP, "etc", "nilos", "services.toml")
+STUB_BASE = "android-src"
+SERVICE_NAME = "android-real"
+
+EXIT_OK = 0
+EXIT_FAIL = 1
+EXIT_SKIP = 77
+
+# Rootfs skeleton dirs Android init expects to find (it creates more).
+ROOTFS_DIRS = [
+    "",
+    "system",
+    "system/bin",
+    "vendor",
+    "product",
+    "system_ext",
+    "data",
+    "cache",
+    "dev",
+    "proc",
+    "sys",
+    "tmp",
+    "mnt",
+    "apex",
+    "metadata",
+    "etc",
+    "sbin",
+]
+
+
+def tree_entries(src_dir):
+    """cpio entries for a whole extracted image tree (files/dirs/symlinks)."""
+    entries = []
+    for dirpath, dirnames, filenames in os.walk(src_dir):
+        dirnames.sort()
+        rel = os.path.relpath(dirpath, src_dir)
+        for name in sorted(dirnames + filenames):
+            full = os.path.join(dirpath, name)
+            arc = name if rel == "." else f"{rel}/{name}"
+            st = os.lstat(full)
+            if stat.S_ISLNK(st.st_mode):
+                entries.append(cpio_newc.symlink_entry(arc, os.readlink(full)))
+            elif stat.S_ISDIR(st.st_mode):
+                entries.append((cpio_newc.os_path(arc), stat.S_IFDIR | (st.st_mode & 0o777), b""))
+            elif stat.S_ISREG(st.st_mode):
+                with open(full, "rb") as handle:
+                    body = handle.read()
+                entries.append((cpio_newc.os_path(arc), stat.S_IFREG | (st.st_mode & 0o7777), body))
+            # device nodes/fifos in an image tree are not carried; the
+            # container creates its own /dev entries deliberately.
+    return entries
+
+
+def android_entries(system_dir, vendor_dir, bootstrap_bytes, services_text):
+    # Parent dirs must exist as entries: the kernel initramfs unpacker
+    # aborts the whole unpack at the first entry whose parent is missing
+    # (measured: no error line, base system boots, tail entries absent).
+    entries = [
+        cpio_newc.dir_entry(STUB_BASE),
+        cpio_newc.dir_entry(f"{STUB_BASE}/system"),
+        cpio_newc.dir_entry(f"{STUB_BASE}/vendor"),
+    ]
+    base = f"{STUB_BASE}/rootfs"
+    for d in ROOTFS_DIRS:
+        entries.append(cpio_newc.dir_entry(f"{base}/{d}" if d else base))
+    # Host-side probe in nilandroidd needs an executable init file under
+    # rootfs; Android's real init is /system/bin/init, bind-mounted later.
+    # Ship a copy at rootfs/init (the interpreter resolves inside the
+    # container from the /system bind mount).
+    with open(os.path.join(system_dir, "bin", "init"), "rb") as handle:
+        init_body = handle.read()
+    entries.append(cpio_newc.file_entry(f"{base}/init", init_body, 0o100755))
+    entries.append(cpio_newc.symlink_entry(f"{base}/system/bin/init", "/system/bin/init"))
+    entries.append(cpio_newc.dir_entry(f"{STUB_BASE}/data"))
+    entries.append(cpio_newc.file_entry("usr/bin/container-bootstrap", bootstrap_bytes, 0o100755))
+    entries.append(cpio_newc.file_entry("etc/nilos/services.toml", services_text.encode()))
+    for prefix, src in (("system", system_dir), ("vendor", vendor_dir)):
+        for name, mode, body in tree_entries(src):
+            entries.append((f"{STUB_BASE}/{prefix}/{name}", mode, body))
+    return entries
+
+
+def services_with_android(repo_services_text):
+    entry = (
+        "\n[[services]]\n"
+        f'name = "{SERVICE_NAME}"\n'
+        'exec = "/usr/bin/container-bootstrap --allow-no-userns --tmpfs-mb=3072"\n'
+        'restart = "never"\n'
+    )
+    return repo_services_text.rstrip() + "\n" + entry
+
+
+def find_qemu():
+    found = shutil.which("qemu-system-x86_64")
+    if found:
+        return found
+    return None
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--kernel", default=os.path.expanduser("~/kbuild-binderfs/bzImage"))
+    parser.add_argument(
+        "--initramfs",
+        default=os.path.join(TOP, "out", "qemu-x86_64", "nilos-initramfs.cpio.gz"),
+    )
+    parser.add_argument("--system-dir", required=True, help="extracted Android system/ tree")
+    parser.add_argument("--vendor-dir", required=True, help="extracted Android vendor/ tree")
+    parser.add_argument("--qemu")
+    parser.add_argument("--cc", default="gcc")
+    parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--memory-mb", type=int, default=4096)
+    parser.add_argument("--workdir", help="keep the boot image + serial log here")
+    parser.add_argument("--keep", action="store_true")
+    options = parser.parse_args(argv)
+
+    if sys.platform != "linux":
+        print("skip: needs QEMU on Linux (run it in WSL/CI); host is " + sys.platform)
+        return EXIT_SKIP
+    for path, what in (
+        (options.kernel, "binderfs kernel"),
+        (options.initramfs, "initramfs"),
+        (os.path.join(options.system_dir, "bin", "init"), "Android system image"),
+        (options.vendor_dir, "Android vendor image"),
+    ):
+        if not os.path.exists(path):
+            print(f"skip: {what} missing at {path}")
+            return EXIT_SKIP
+    if not shutil.which(options.cc):
+        print(f"skip: no C compiler ({options.cc})")
+        return EXIT_SKIP
+    qemu = options.qemu or find_qemu()
+    if not qemu:
+        print("skip: qemu-system-x86_64 not found")
+        return EXIT_SKIP
+
+    workdir = options.workdir or tempfile.mkdtemp(prefix="onuron-android-boot-")
+    os.makedirs(workdir, exist_ok=True)
+    try:
+        bootstrap_bin = os.path.join(workdir, "container-bootstrap")
+        compiled = subprocess.run(
+            [options.cc, "-static", "-O2", "-o", bootstrap_bin, BOOTSTRAP_SOURCE],
+            capture_output=True,
+            text=True,
+        )
+        if compiled.returncode != 0:
+            print("FAIL: bootstrap compile failed:\n" + compiled.stderr)
+            return EXIT_FAIL
+        with open(bootstrap_bin, "rb") as handle:
+            bootstrap_bytes = handle.read()
+
+        with open(options.initramfs, "rb") as handle:
+            base_entries = cpio_newc.read_newc(gzip.decompress(handle.read()))
+        names = {name for name, _, _ in base_entries}
+        for required in ("init", "usr/bin/nilinit", "usr/bin/nilandroidd"):
+            if required not in names:
+                print(f"skip: initramfs has no {required}; rebuild it (mkinitramfs.py)")
+                return EXIT_SKIP
+
+        with open(SERVICES_SRC, encoding="utf-8") as handle:
+            services_text = services_with_android(handle.read())
+
+        print("==> baking Android tree into initramfs (this takes a while)...")
+        merged = cpio_newc.merge(
+            base_entries, android_entries(options.system_dir, options.vendor_dir, bootstrap_bytes, services_text)
+        )
+        boot_initrd = os.path.join(workdir, "android-initramfs.cpio.gz")
+        with gzip.open(boot_initrd, "wb", compresslevel=6) as handle:
+            handle.write(cpio_newc.write_newc(merged))
+        print(f"==> initramfs: {os.path.getsize(boot_initrd) / 1e6:.0f} MB")
+
+        cmd = [
+            qemu,
+            "-m",
+            str(options.memory_mb),
+            "-kernel",
+            options.kernel,
+            "-initrd",
+            boot_initrd,
+            "-append",
+            # selinux=0 (kernel-level) on top of nilinit's onuron.selinux=off:
+            # container-bootstrap runs in init_t and the OnuronOS policy
+            # denies it lnk_file create on tmpfs (measured AVC), which
+            # aborts the layout copy. Bring-up attempt only; Android init
+            # loads its own policy inside the container. Product images
+            # must not use selinux=0.
+            "console=ttyS0 panic=-1 onuron.readiness_ms=45000 onuron.selinux=off selinux=0",
+            "-nographic",
+            "-no-reboot",
+            "-cpu",
+            "max",
+        ]
+        print("==> booting; Android init output goes to the serial log")
+        # Poll the serial output and stop QEMU as soon as nilandroidd
+        # reports the container's final state — otherwise a container
+        # that exited in seconds leaves the guest idling to timeout.
+        serial = ""
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            assert proc.stdout is not None
+            import time
+
+            deadline = time.time() + options.timeout
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    break
+                line = proc.stdout.readline()
+                if not line:
+                    continue
+                serial += line
+                if "LAUNCH: state=" in line:
+                    # give Android init a brief grace window for late lines
+                    time.sleep(3)
+                    proc.terminate()
+                    break
+            else:
+                print(f"==> QEMU stopped at the {options.timeout}s timeout")
+                proc.terminate()
+            try:
+                rest, _ = proc.communicate(timeout=15)
+                serial += rest or ""
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                rest, _ = proc.communicate()
+                serial += rest or ""
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+        log_path = os.path.join(workdir, "serial.log")
+        with open(log_path, "w", encoding="utf-8") as handle:
+            handle.write(serial)
+
+        checks = []
+
+        def check(name, ok, detail=""):
+            checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+        check("nilinit booted (PID 1)", "Run /init as init process" in serial or "[nilinit" in serial, "serial console")
+        check("boot completed with core services", "Onuron OS boot completed" in serial)
+        started = None
+        for line in serial.splitlines():
+            if line.startswith("LAUNCH: started="):
+                started = line.split("=", 1)[1].strip()
+        check("nilandroidd launched container", started is not None, f"pid={started or 'missing'}")
+        # Android init's own first-stage banner (klog line). If init never
+        # got that far, its failure lines still land in the log excerpt.
+        banner = [ln for ln in serial.splitlines() if "first stage" in ln]
+        check("Android init first stage started", bool(banner), banner[0][:110] if banner else "no banner in serial")
+        zygote = [ln for ln in serial.splitlines() if "zygote" in ln.lower()]
+        check("zygote mentioned (informational)", bool(zygote), zygote[0][:110] if zygote else "not reached")
+
+        print()
+        for item in checks:
+            print(f"  {item['name']:38} {'OK' if item['ok'] else 'FAIL'}  {item['detail']}")
+        print()
+        hard = [c["name"] for c in checks if not c["ok"] and "informational" not in c["name"]]
+        late = [ln for ln in serial.splitlines() if "init:" in ln or "SELinux" in ln][-25:]
+        print("---- Android init lines (tail) ----")
+        print("\n".join(late) if late else "(none)")
+        print(f"---- full serial log: {log_path} ----")
+        if hard:
+            print("verdict: FAILED before Android init started — " + ", ".join(hard))
+            return EXIT_FAIL
+        print("verdict: Android init started under nilinit supervision (see log for how far it got)")
+        return EXIT_OK
+    finally:
+        if options.keep or options.workdir:
+            print("artifacts:", workdir)
+        else:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
