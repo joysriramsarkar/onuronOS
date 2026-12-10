@@ -30,6 +30,8 @@ on:
       - "build/selinux/**"
       - "build/selinux-probe.py"
       - "build/qemu-selinux-test.py"
+      - "build/fscrypt-probe.py"
+      - "build/fscrypt-probe.c"
       - ".github/workflows/selinux-enforcing.yml"
   pull_request:
     branches: [ "main" ]
@@ -48,6 +50,8 @@ on:
       - "build/selinux/**"
       - "build/selinux-probe.py"
       - "build/qemu-selinux-test.py"
+      - "build/fscrypt-probe.py"
+      - "build/fscrypt-probe.c"
       - ".github/workflows/selinux-enforcing.yml"
   workflow_dispatch:
 
@@ -91,3 +95,11 @@ jobs:
 
       - name: Enforcing boot with zero AVC denials
         run: python3 build/qemu-selinux-test.py --kernel "$HOME/kbuild/selinux/bzImage" --require-zero-avc --require-domains --require-ipc --require-app --require-app-ipc
+
+      # The SELinux kernel is built with CONFIG_FS_ENCRYPTION + CTS/XTS
+      # crypto (asserted in build-selinux-kernel.sh), so the fscrypt
+      # contract -- Argon2id KEK path, lock eviction, reboot unlock --
+      # must PASS there, not SKIP. --require-ready turns a kernel without
+      # fscrypt into a failure instead of a silent pass.
+      - name: fscrypt contract on the SELinux kernel (Argon2id path)
+        run: python3 build/fscrypt-probe.py --kernel "$HOME/kbuild/selinux/bzImage" --nilkeyd target/x86_64-unknown-linux-musl/release/nilkeyd --require-ready

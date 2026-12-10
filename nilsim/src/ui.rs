@@ -2638,6 +2638,103 @@ mod tests {
     }
 
     #[test]
+    fn rust_tokens_match_design_tokens_json() {
+        // Token values live in two places by design: the Rust `T` sets here
+        // render the simulator, and `etc/nilos/design-tokens.json` is the
+        // shipped design contract other tooling reads. This test is the
+        // automatic consistency gate between the copies: drift in either
+        // one fails the build instead of silently forking the palette.
+        const JSON: &str = include_str!("../../etc/nilos/design-tokens.json");
+        let doc: serde_json::Value =
+            serde_json::from_str(JSON).expect("design-tokens.json must parse");
+        let palettes = doc
+            .get("palettes")
+            .and_then(|v| v.as_object())
+            .expect("design-tokens.json needs a palettes object");
+
+        let fields: [(&str, fn(&T) -> u32); 21] = [
+            ("bg", |t| t.bg),
+            ("glow_primary", |t| t.glow_primary),
+            ("glow_accent", |t| t.glow_accent),
+            ("card", |t| t.card),
+            ("card_elevated", |t| t.card_elevated),
+            ("tile", |t| t.tile),
+            ("border", |t| t.border),
+            ("specular", |t| t.specular),
+            ("dock", |t| t.dock),
+            ("text", |t| t.text),
+            ("med", |t| t.med),
+            ("dim", |t| t.dim),
+            ("accent", |t| t.accent),
+            ("accent_glow", |t| t.accent_glow),
+            ("accent_soft", |t| t.accent_soft),
+            ("on_accent", |t| t.on_accent),
+            ("icon", |t| t.icon),
+            ("track", |t| t.track),
+            ("danger", |t| t.danger),
+            ("ok", |t| t.ok),
+            ("warn", |t| t.warn),
+        ];
+        let sets: [(&str, T); 5] = [
+            ("dark", t(Palette::Dark)),
+            ("light", t(Palette::Light)),
+            ("amoled", t(Palette::Amoled)),
+            ("high_contrast_dark", HC_DARK_TOKENS),
+            ("high_contrast_light", HC_LIGHT_TOKENS),
+        ];
+        assert_eq!(
+            palettes.len(),
+            sets.len(),
+            "palette sets in JSON and Rust have drifted apart"
+        );
+        for (name, set) in sets {
+            let obj = palettes
+                .get(name)
+                .and_then(|v| v.as_object())
+                .unwrap_or_else(|| panic!("missing palette set {name} in design-tokens.json"));
+            assert_eq!(
+                obj.len(),
+                fields.len(),
+                "{name}: JSON field count drifted from the Rust T struct"
+            );
+            for (field, get) in fields {
+                let raw = obj
+                    .get(field)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_else(|| panic!("{name}.{field} missing or not a string"));
+                let expected = u32::from_str_radix(raw.trim_start_matches('#'), 16)
+                    .unwrap_or_else(|_| panic!("{name}.{field} is not a hex color: {raw}"));
+                assert_eq!(
+                    expected,
+                    get(&set),
+                    "{name}.{field}: design-tokens.json {raw} != Rust #{:06X}",
+                    get(&set)
+                );
+            }
+        }
+
+        // Canvas metrics ride along in the same file; pin them to the
+        // layout constants the painters actually use.
+        let canvas = doc
+            .get("canvas")
+            .and_then(|v| v.as_object())
+            .expect("design-tokens.json needs a canvas object");
+        let metric = |key: &str| -> u64 {
+            canvas
+                .get(key)
+                .and_then(|v| v.as_u64())
+                .unwrap_or_else(|| panic!("canvas.{key} missing or not a number"))
+        };
+        assert_eq!(metric("width"), SW as u64);
+        assert_eq!(metric("height"), SH as u64);
+        assert_eq!(metric("card_width"), CARD_W as u64);
+        assert_eq!(metric("card_radius"), CARD_R as u64);
+        assert_eq!(metric("tile_radius"), TILE_R as u64);
+        assert_eq!(metric("dock_radius"), DOCK_R as u64);
+        assert_eq!(metric("margin"), MARGIN as u64);
+    }
+
+    #[test]
     fn circular_keypad_registers_the_same_ids_as_the_rectangular_one() {
         let fonts = FontEngine::load();
         let keys = ["১", "২", "৩", "৪", "৫", "৬", "৭", "৮", "৯", "*", "০", "#"];

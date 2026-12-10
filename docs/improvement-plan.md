@@ -618,7 +618,11 @@ device safely.
   - `nilsim --selftest` passes 37/37 with 721 taps handled through the single
     `shell_tap` dispatcher (every registered control handled, by construction).
   - Tokens match `etc/nilos/design-tokens.json` values that pass WCAG
-    measurement (light accent `#8A5B12` 5.20:1, not the draft's 4.35:1 step).
+    measurement (light accent `#8A5B12` 5.20:1, not the draft's 4.35:1 step),
+    enforced by an automatic Rust↔JSON consistency test
+    (`rust_tokens_match_design_tokens_json` in `nilsim/src/ui.rs`): all five
+    palette sets (105 color fields) plus the canvas metrics must agree, so
+    the two token copies cannot silently fork.
   - The hardware presenter budget (damage-limited redraw, glow wash baked
     into the background surface, SSAA off unless bandwidth measurement
     justifies it, eventfd wake not polling) is written in

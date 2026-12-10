@@ -303,7 +303,7 @@ Tasks:
       process restart; a corrupt file fails safe instead of resetting to zero.
 - [x] P0-5.8 `nilpkg keys rotate` re-encrypts every private key and rotates
       nothing when any key fails to decrypt or re-verify.
-- [x] P0-5.9 `build/fscrypt-probe.py` PASS against the Argon2id KEK path on the SELinux kernel rebuilt with `CONFIG_FS_ENCRYPTION` + CTS/XTS crypto (init→apply→lock eviction→wrong-PIN refusal→unlock→reboot unlock, all phases; the in-crate tests remain the unit layer). Run `build/fscrypt-probe.py` against the Argon2id KEK path on a
+- [x] P0-5.9 `build/fscrypt-probe.py` PASS against the Argon2id KEK path on the SELinux kernel rebuilt with `CONFIG_FS_ENCRYPTION` + CTS/XTS crypto (init→apply→lock eviction→wrong-PIN refusal→unlock→reboot unlock, all phases; the in-crate tests remain the unit layer; the probe also runs in CI (`selinux-enforcing.yml`) against the same kernel with `--require-ready`, so a kernel/config regression that drops fscrypt fails the job instead of skipping). Run `build/fscrypt-probe.py` against the Argon2id KEK path on a
       kernel with `CONFIG_FS_ENCRYPTION`; the in-crate tests do not replace it.
 
 Acceptance: workspace and build suites green, `gen-maturity --check` and docs
