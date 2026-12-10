@@ -1637,6 +1637,13 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:cargo/nildns@0.1.0",
+      "name": "nildns",
+      "purl": "pkg:cargo/nildns@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
       "bom-ref": "pkg:cargo/nilhal@0.2.0",
       "name": "nilhal",
       "purl": "pkg:cargo/nilhal@0.2.0",

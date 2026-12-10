@@ -166,6 +166,14 @@ pub enum MessageType {
     SoftBusHandoffResult = 0x0C04,
     SoftBusClipboardSync = 0x0C05,
 
+    // DNS (dnsd, 0x0E00 range — formerly daemon-local raw codes)
+    DnsResolve = 0x0E01,
+    DnsInsertCache = 0x0E02,
+    DnsStats = 0x0E03,
+    DnsResolveResult = 0x0E04,
+    DnsInsertResult = 0x0E05,
+    DnsStatsResult = 0x0E06,
+
     // Perf (nilperf, 0x1300 range — formerly daemon-local raw codes)
     PerfStatus = 0x1301,
     PerfSnapshot = 0x1302,
@@ -246,6 +254,12 @@ impl From<u16> for MessageType {
             0x0C03 => MessageType::SoftBusHandoffTask,
             0x0C04 => MessageType::SoftBusHandoffResult,
             0x0C05 => MessageType::SoftBusClipboardSync,
+            0x0E01 => MessageType::DnsResolve,
+            0x0E02 => MessageType::DnsInsertCache,
+            0x0E03 => MessageType::DnsStats,
+            0x0E04 => MessageType::DnsResolveResult,
+            0x0E05 => MessageType::DnsInsertResult,
+            0x0E06 => MessageType::DnsStatsResult,
             0x1301 => MessageType::PerfStatus,
             0x1302 => MessageType::PerfSnapshot,
             0x1303 => MessageType::PerfRecordLaunch,
@@ -325,6 +339,12 @@ impl From<MessageType> for u16 {
             MessageType::SoftBusHandoffTask => 0x0C03,
             MessageType::SoftBusHandoffResult => 0x0C04,
             MessageType::SoftBusClipboardSync => 0x0C05,
+            MessageType::DnsResolve => 0x0E01,
+            MessageType::DnsInsertCache => 0x0E02,
+            MessageType::DnsStats => 0x0E03,
+            MessageType::DnsResolveResult => 0x0E04,
+            MessageType::DnsInsertResult => 0x0E05,
+            MessageType::DnsStatsResult => 0x0E06,
             MessageType::PerfStatus => 0x1301,
             MessageType::PerfSnapshot => 0x1302,
             MessageType::PerfRecordLaunch => 0x1303,
@@ -754,6 +774,69 @@ impl Default for SystemPerfSnapshot {
             },
             recent_launches: Vec::new(),
             timestamp_secs: 0,
+            is_simulated: true,
+        }
+    }
+}
+
+// ─── DNS payloads (dnsd, 0x0E00) ────────────────────────────────────────────
+// Moved from services/dnsd so typed clients (runtime/nildns) and the
+// daemon share one definition.
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct DnsResolveRequest {
+    pub domain: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct DnsResolveResult {
+    pub found: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+}
+
+impl Default for DnsResolveResult {
+    /// "Not found" — the honest fallback when dnsd is unreachable (the
+    /// strict client accessor still errors, so callers that must know
+    /// the difference use `try_resolve`).
+    fn default() -> Self {
+        Self {
+            found: false,
+            ip: None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct DnsInsertRequest {
+    pub domain: String,
+    pub ip: String,
+    #[serde(default = "default_ttl")]
+    pub ttl_secs: u32,
+}
+
+fn default_ttl() -> u32 {
+    300
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct DnsResolverStats {
+    pub cached_entries: usize,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub hosts_overrides_count: usize,
+    /// True only for a client-side fallback (dnsd unreachable).
+    #[serde(default)]
+    pub is_simulated: bool,
+}
+
+impl Default for DnsResolverStats {
+    fn default() -> Self {
+        Self {
+            cached_entries: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+            hosts_overrides_count: 0,
             is_simulated: true,
         }
     }

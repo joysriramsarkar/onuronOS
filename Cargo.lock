@@ -1383,6 +1383,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nildns"
+version = "0.1.0"
+dependencies = [
+ "nilprotocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nilhal"
 version = "0.2.0"
 dependencies = [

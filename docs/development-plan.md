@@ -130,17 +130,19 @@ Tasks:
       shell/apps can call them without hand-rolling frames. Exists today:
       `runtime/nilpower`, `nilnet`, `nilphone` (telephonyd state),
       `nilbt` (btd state), `nilupdate` (nilupd status, read-only),
-      `nilauth`, `nilnotify`, `nilaudio`,
+      `nildns` (dnsd resolve/stats/insert), `nilperf-client` (nilperf
+      snapshot/record), `nilauth`, `nilnotify`, `nilaudio`,
       `nilcam`, `nilbus-client`, `nilandroid-client` (plus `nilmsg` for the
       Matrix path and the Wayland seat's internal `inputd` bridge). Missing:
       typed clients for `inputd` (as a shell-facing client)
-      and the six framed daemons below. The telephony/
-      bluetooth/perf clients carry strict + infallible accessors and
+      and the remaining framed daemons below (`clipd` line protocol,
+      `backupd`, `mediad`, `nilsr`, `nilstore`, `niltrace`). The telephony/
+      bluetooth/perf/dns clients carry strict + infallible accessors and
       real-daemon round-trip tests like `powerd_ipc.rs`; their state
       payloads gained `is_simulated` (daemon-reported, serde-defaulted)
-      with pessimistic `Default` impls in `protocol`, and nilperf's
-      payloads/message codes (0x1300) moved into `protocol` so daemon
-      and `runtime/nilperf-client` share one definition.
+      with pessimistic `Default` impls in `protocol`, and the nilperf/dnsd
+      payloads/message codes (0x1300/0x0E00) moved into `protocol` so
+      daemon and client share one definition.
       *Task ID: SEC-2. Acceptance: one strict (`try_*`) + one infallible
       accessor per client, IPC round-trip tests like
       `runtime/nilpower/tests/powerd_ipc.rs`, and a boot-log client call for
