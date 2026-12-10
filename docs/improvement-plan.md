@@ -1,21 +1,27 @@
 # Onuron OS — Deep Improvement Plan
 
-> **Status:** Living document. Last updated after the recovery, package
-> retrieval, IPC-authorization, sandbox/permission, update-signing,
-> power/thermal, reproducibility, QEMU persistence, and app-lifecycle passes.
+> **Status:** Living document. Last updated 2026-12-10 after the SELinux
+> enforcing-boot, native-app-domain, and UI 3.0 passes, and the maintainer's
+> re-sequencing of the remaining work (see §10).
 >
 > **Honest summary:** Onuron OS is a functional prototype with real
-> cryptographic package verification (now including HTTPS retrieval and safe
+> cryptographic package verification (including HTTPS retrieval and safe
 > extraction), a supervised init with a recovery path, a namespace sandbox with
 > a permission model, peer-credential IPC authorization, fscrypt-based
 > encryption at rest, signed A/B system updates, a deterministic initramfs
-> build, a working UI shell, and a **two-phase QEMU disk-persistence test** that
-> writes `/data` on one boot and reads it back byte-exact on the next. The
+> build, a working UI shell (UI 3.0 tokens/glass in the simulator, ADR-0042), a
+> **two-phase QEMU disk-persistence test**, and an **SELinux-enforcing QEMU
+> boot**: all 33 supervised services in their own domains, nine activation
+> sockets answering framed Ping/Pong, the confined shell reaching
+> powerd/netd/nilbus/notifyd, and a signed `.nilax` app running as
+> `nilos_app_t` with an isolated uid — zero AVC denials, gated in CI. The
 > x86_64 Linux musl CI suite, the automated QEMU boot smoke test, and the
-> x86_64 **and** aarch64 QEMU matrix are **VALIDATED GREEN IN CI**. Physical
-> phone targets remain **PLANNED / NOT RUN** without hardware evidence. This
-> plan orders the remaining work by risk and dependency so that each phase
-> produces a verifiable improvement rather than a claim.
+> x86_64 **and** aarch64 QEMU matrix are **GREEN IN CI**. Physical phone
+> targets remain **PLANNED / NOT RUN**: no subsystem is hardware-validated.
+> This plan orders the remaining work by risk and dependency so that each phase
+> produces a verifiable improvement rather than a claim. Implemented, tested
+> and hardware-validated are reported as three separate axes
+> (`docs/maturity.toml`); they are never merged.
 
 
 ---
@@ -33,6 +39,20 @@ Every item below has four fields:
 
 Work proceeds in phases. A phase is only complete when its "Done when"
 criteria pass on the target platform, not just on a Windows dev host.
+
+Every item is additionally tracked on three separate axes, mirroring
+`docs/maturity.toml`:
+
+- **Implemented** — the code exists, at a stated tier
+  (production / functional-prototype / experimental / stub / not-implemented);
+- **Tested** — `qemu` (a QEMU boot harness exercises it), `automated`
+  (cargo/python tests under the item's evidence paths, including the
+  `nilsim --selftest` walkthrough), or `not-run`;
+- **Hardware validated** — `validated` only with a physical-device log;
+  `qemu-only` and `not-validated` are the honest values everywhere today.
+
+An item can be implemented and automated-tested while its integration is
+simulated and its hardware is unvalidated. None of the three implies another.
 
 ---
 
@@ -245,6 +265,18 @@ device safely.
   the build if any legitimate service is denied while the system boots to
   completion (phases "corrupt" and "reboot"). A denial observed there is a real
   policy finding to fix, not a harness error.
+  **Reconciled 2026-12-10 (development-plan P0-1):** server-side authorization
+  is complete for every socket in `etc/nilos/ipc-policy.toml` (24 services,
+  including the nine converted daemons; `nilupd` root-only). Typed clients
+  exist for power/net/auth/notify/audio/camera/bus/android; typed clients for
+  the remaining daemons are still open (P0-1.4b). Socket activation covers
+  nine services; the always-on daemons (`clipd`, `authd`, `nilsr`, `nilstore`,
+  `dnsd`, `niltrace`, `backupd`, `mediad`, …) bind their own sockets and the
+  activation decision is still open (P0-1.5). The app-facing gap is tracked
+  separately as P0-1.6: a sandboxed app has no `/run` view and a per-app uid
+  the policy does not list, so app→service IPC needs a broker (granted
+  permission, per-app uid acceptance, socket visibility) plus matching
+  SELinux `connectto` rules — it is **not** covered by the shell-client proof.
 
 ### C2. Sandbox escape-resistance review
 
@@ -380,6 +412,35 @@ device safely.
   **Still not done:** TEE-backed secret, suspend/screen-off eviction (no
   product suspend hook; an app may hold files open), v1/unknown-policy
   eviction, and legacy plaintext migration.
+
+### C5. SELinux enforcing boot and the native app domain
+
+- **Goal:** The image labels itself, loads `policy.33`, switches to enforcing,
+  runs every supervised service in its own domain, and runs an installed
+  `.nilax` app confined in `nilos_app_t` — with zero AVCs.
+- **Why now:** MAC is the layer that survives a compromised service; a policy
+  that only compiles proves nothing.
+- **Done when:**
+  - The kernel contract probe is READY on a purpose-built kernel (the pinned
+    Alpine kernel has no SELinux).
+  - The QEMU boot reports 33/33 self-reported domains, nine Ping/Pong
+    activation sockets, and the app line
+    `APP: ctx=system_u:system_r:nilos_app_t` with an isolated uid.
+  - A domain is observed (readiness marker), never assumed from source.
+- **Risks:** `genfscon` does not relabel devtmpfs inodes created before load;
+  `PR_SET_NO_NEW_PRIVS` needs the `nnp_nosuid_transition` capability or exec
+  fails with EPERM and no AVC; PID 1's umask 077 must not make installed
+  payloads unreadable to the app uid.
+- **Status:** Implemented and **QEMU-proven** (ADR-0041, PR #61–#66;
+  `build/qemu-selinux-test.py --require-zero-avc --require-domains
+  --require-ipc --require-app`, CI gate `selinux-enforcing.yml`): 336 labels,
+  `enforce=1`, 33 services active, zero AVC denials. Axes: Implemented =
+  functional (policy + labeler + fail-closed nilinit boot order); Tested =
+  `qemu`; Hardware validated = **no** (initramfs + `rootfstype=tmpfs` only).
+  **Still open:** app→service IPC broker (P0-1.6), MCS/per-app categories
+  (policy is `(mls false)`), offline labeling of a persistent device rootfs,
+  per-service data types for `authd`/`crashd`/`logd`/`ntpd`, and removing the
+  logged `onuron.selinux=off` bring-up opt-out from the release image.
 
 ---
 
@@ -540,6 +601,32 @@ device safely.
   `HalValue::Available/Simulated/Unavailable`; a placeholder is never
   `Available` (ADR-0028).
 
+### E4. Shell UI 3.0 (simulator) and the hardware-presenter budget
+
+- **Goal:** The 3.0 token/glass/pulse-pill/circular-keypad design system
+  renders in the simulator shell on the existing control ids, and a future
+  hardware presenter has an explicit performance budget instead of inheriting
+  simulator costs by accident.
+- **Why now:** ADR-0042 adopted the token/primitive layer and rejected the
+  draft's per-app renderers (fabricated state, dropped features, unhandled
+  ids). The simulator pays two glow blends per frame and ~4× pixel work for
+  2× supersampling — fine on a desktop, a design input for the panel path.
+- **Done when:**
+  - `nilsim --selftest` passes 37/37 with 721 taps handled through the single
+    `shell_tap` dispatcher (every registered control handled, by construction).
+  - Tokens match `etc/nilos/design-tokens.json` values that pass WCAG
+    measurement (light accent `#8A5B12` 5.20:1, not the draft's 4.35:1 step).
+  - The hardware presenter budget (damage-limited redraw, glow wash baked
+    into the background surface, SSAA off unless bandwidth measurement
+    justifies it, eventfd wake not polling) is written in
+    `docs/development-plan.md` P1-6.5 and `docs/architecture.md` §5 — as a
+    **target to measure on the 6T**, never as a result.
+- **Risks:** Mistaking simulator polish for panel readiness; the walkthrough
+  gate exists precisely so a pretty but unhandled control fails.
+- **Status:** Implemented and **automated-tested in the simulator**
+  (ADR-0042, PR #67). Hardware validated = **no**: no physical panel has run
+  this chrome, and no frame-time/memory-bandwidth number is claimed.
+
 ---
 
 ## 7. Phase F — Release engineering
@@ -640,9 +727,12 @@ device safely.
   applies the payload with the test-only `powercut` feature, halts at each of
   the ten durable boundaries, and the host SIGKILLs QEMU with `cache=none` so
   unsynced writes are actually lost; the next boot must show a complete active
-  slot (old or new, never a mix). All ten boundaries pass. **Not done:**
-  preservation of xattrs, capabilities, ACLs, SELinux labels and directory
-  modes; a power cut on physical hardware.
+  slot (old or new, never a mix). All ten boundaries pass. **Metadata (above)
+  is implemented for v2/v3** — ownership, directory entries and declared
+  xattrs (`user.*`, `security.capability`, `system.posix_acl_*`) round-trip
+  and are in the digest. **Not done:** `security.selinux` label preservation
+  (deliberately refused until device-rootfs labeling exists), and a power
+  cut on physical hardware.
 
 ### F3. Endurance and soak testing
 
@@ -721,29 +811,43 @@ should say so.
 
 ---
 
-## 10. Immediate next actions
+## 10. Immediate next actions (2026-12-10 order)
 
-The remaining work is dominated by things that cannot run on a Windows dev
-host. In priority order:
+The maintainer's current development order replaces the old A1-first list
+(A1–A4, C1/C2 live-boot gates, and the F2 multi-file/power-cut work above are
+done and green in CI). **Milestone gate:** one real phone boots Onuron OS,
+shows its own UI, touch works, storage persists, and one `.nilax` app runs
+securely — evidenced by logs, not prose. Until that gate passes: no UI 4.0,
+no additional native apps, no new system daemons.
 
-1. Run `.github/workflows/linux-qemu.yml` on a clean runner and fix every
-   failure until it is green (A1). Nothing else on this list is trustworthy
-   until this is observed. ✅ green on every push, x86_64 and aarch64.
-2. Validate the recovery boot path on QEMU: confirm `onuron.recovery=1` and the
-   failed-boot counter both enter `nilrecovery`, including with a corrupt
-   `/data` (A4). Disk persistence (A3) is now proven by
-   `build/qemu-persistence-test.py` in CI. ✅ `build/qemu-recovery-test.py`
-   proves the flag, the counter, the confirmed factory reset, the post-reset
-   normal boot, and the corrupt-disk warning on live QEMU boots.
-3. Run the IPC policy (`etc/nilos/ipc-policy.toml`) on a live boot and fix any
-   denials; then actively attack the sandbox and close real findings (C1, C2).
-   The live-boot denial scan now gates CI via the recovery harness, and the
-   sandbox attack harness is green in CI (`build/sandbox-attack-test.py`,
-   root namespaces). Remaining C2 work is hardening beyond fail-closed mounts:
-   a user namespace or SELinux domain for `ptrace`, and a devices cgroup.
-4. Extend `nilupd` to a multi-file payload and a full step-by-step power-cut
-   matrix (HTTPS fetch, crash-after-staging, boot-control retries are covered).
-   The soak harness is in place (`build/qemu-soak.py`, short CI smoke + a
-   weekly 4 h run); the 24 h self-hosted run remains to be observed (F2, F3).
-5. Build and boot the aarch64 `-M virt` reference target, then start the
-   hardware matrix in `docs/reference-board.md` (D1).
+1. **Native App Security** — the app→service broker (P0-1.6): granted
+   permission → per-app uid accepted by the service → socket visible in the
+   sandbox, mapped to SELinux `connectto` rules and proven by a confined-app
+   probe in the enforcing boot. Then finish typed clients (P0-1.4b) and the
+   socket-activation decision (P0-1.5), and write the permission matrix.
+2. **Complete Native App Pipeline** — NilLang → Alap → `.nilax` → signing →
+   install → sandbox → UI on QEMU *and* device: release-key signing path
+   (ceremony is human), `nilapp-probe`-style evidence for a real app, pivot_root
+   mediation (P0-2.3) and arm64 mediation (P0-2.4).
+3. **OnePlus 6T Hardware Bring-up** — the ladder in `docs/reference-board.md`
+   (serial → nilinit → display → touch → storage → battery → Wi-Fi), each rung
+   with a log under `docs/evidence/oneplus-fajita/`; partition sizes from
+   `fastboot getvar`, firmware checksums first. Nothing is "hardware
+   validated" until its log exists.
+4. **Real Display & Input** — DRAM/KMS + Wayland + NilUI on the panel against
+   the P1-6.5 presenter budget (damage-limited redraw, baked glow wash, SSAA
+   budgeted, eventfd wake); physical touchscreen through `inputd`.
+5. **Audio, Camera & Power** — real ALSA/V4L2/battery paths replacing the
+   simulated fallbacks, each behind its existing provenance flags.
+6. **Android Compatibility** — real rootfs + userspace after the binderfs
+   kernel contract and stub launch proof: Zygote → Binder → SurfaceFlinger →
+   apps, supervised by `nilinit`, product default fails closed without userns.
+7. **Production Hardening** — verified/measured boot design, release-key
+   ceremony, coverage-guided fuzzing, the 24 h soak on a self-hosted runner.
+
+Done and green, for the record: Linux CI/QEMU x86_64+aarch64 (A1), recovery
+and persistence harnesses (A3/A4), sandbox attack + ADDFD mediation (C2/E2),
+multi-file signed updates with a real QEMU power-cut matrix (F2), SELinux
+enforcing boot with 33 domains and the app domain (C5), UI 3.0 simulator
+selftest 37/37 (E4). The soak harness exists (45 s CI smoke, weekly 4 h);
+the 24 h self-hosted run remains unobserved (F3).

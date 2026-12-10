@@ -1,10 +1,18 @@
 # Onuron OS — Development Plan
 
-Status: living plan. Owner: maintainer. Last structural revision: 2026-12-08.
+Status: living plan. Owner: maintainer. Last structural revision: 2026-12-10
+(maintainer re-sequencing + SELinux/UI-3.0 drift reconciliation).
 
 This plan turns the remaining gaps into ordered, verifiable work. It follows the
 rules in `AGENTS.md`: nothing is "done" without a test, harness or reproducible
 procedure, and every maturity claim comes from `docs/maturity.toml`.
+
+**Three axes, never merged.** Every task and every maturity entry reports
+*Implemented* (code exists at a tier), *Tested* (`qemu` harness / `automated`
+cargo-python tests incl. the `nilsim --selftest` walkthrough / `not-run`), and
+*Hardware validated* (`validated` only with a physical-device log;
+`qemu-only` / `not-validated` otherwise). As of 2026-12-10 nothing is
+hardware-validated.
 
 Related documents:
 
@@ -27,51 +35,68 @@ Related documents:
   it stays `PLANNED`/`NOT RUN` with the reason written down. Never mark it done.
 - Effort sizes are relative to one maintainer: **S** ≤ 1 day, **M** 2–5 days,
   **L** 1–2 weeks, **XL** > 2 weeks. They are estimates, not commitments.
+- Every new workstream carries: **Task ID** (stable, e.g. `SEC-1`, `PIPE-2`,
+  `HW-1`), **Priority** (P0/P1/P2), **Dependencies**, **Acceptance criteria**,
+  and the exact **test commands** that prove it — plus which of the three axes
+  (Implemented / Tested / Hardware validated) the PR moves, and explicitly
+  which it does not. Legacy IDs (P0-1.4b, P1-2.2c, …) remain stable and are
+  cross-referenced, not renumbered silently.
 
 ## 2. Baseline — what is actually proven today
 
-Verified in this workspace / CI on 2026-12-08:
+Verified in this workspace / CI on 2026-12-09/10 (HEAD `6d9ed1e`, PRs #66/#67
+merged; counts are from that run, re-run §8 before quoting them as current):
 
 | Area | Evidence |
 |---|---|
-| Workspace builds and tests | `cargo test --workspace --all-targets` green; 167 build/harness tests |
-| QEMU x86_64 boot | `build/qemu-smoke.py` PASS, 24 services active, 7/7 core sockets |
+| Workspace builds and tests | `CI=true cargo test --workspace` green (1044 passed); 330 build/harness tests |
+| QEMU x86_64 boot | `build/qemu-smoke.py` PASS, 33 services active |
 | QEMU aarch64 boot | `aarch64-qemu` CI job |
+| SELinux enforcing boot | `build/qemu-selinux-test.py --require-zero-avc --require-domains --require-ipc --require-app`: `enforce=1`, 336 labels, **0 AVCs**, 33/33 self-reported domains, 9 activation sockets Ping/Pong, 4 shell clients, signed `.nilax` app in `nilos_app_t` (CI: `selinux-enforcing.yml`) |
+| Simulator shell behaviour | `cargo run -p nilsim -- --selftest`: 37/37 checks, 721 taps handled (UI 3.0, ADR-0042) |
 | Persistent data across reboot | `build/qemu-persistence-test.py` |
 | Recovery | `build/qemu-recovery-test.py` (flag, counter, in-place reset, corrupt disk) |
 | fscrypt v2 | `build/fscrypt-probe.py` (unlock, lock eviction, reboot) |
 | Sandbox attack resistance | `build/sandbox-attack-test.py`, 6/6 as root |
 | Permission mediation | `runtime/nilrt/tests/permission_mediation.rs` (root namespaces) |
-| Signed updates | `services/nilupd` tests: image + multi-file payload + 10-point crash matrix |
+| Signed updates | `services/nilupd` tests: image + multi-file payload + remote fetch + publisher CLI + 10-point crash matrix, QEMU power-cut matrix |
 | Reproducible artifacts | `build/check-reproducible.py --real-disk` (initramfs, synthetic and real ext4) |
 | Packaging consistency | `build/test_mkinitramfs.py` (supervised ⊆ shipped, clean rootfs) |
 | Supply chain | `cargo audit` clean; `cargo-deny` advisories gate; GitGuardian |
-| IPC for six new daemons | `handle_frame` tests; boot shows all six sockets active |
+| IPC authorization | `handle_frame` tests + `etc/nilos/ipc-policy.toml` (24 services); boot shows all sockets active, zero legitimate denials |
 
-Not proven anywhere yet: physical hardware, measured boot/TPM, SELinux policy,
-24 h soak, remote multi-file updates, full Android container userspace,
-Wayland xdg-shell/dmabuf, GPU backend, TEE-backed keys.
+Not proven anywhere yet: **any physical hardware** (no subsystem is
+hardware-validated), measured boot/TPM, app→service IPC, MCS/per-app
+categories, device-rootfs SELinux labeling, 24 h soak, full Android container
+userspace, linux-dmabuf/GPU backend, stock GTK/Qt client, TEE-backed keys.
+SELinux *is* proven — in QEMU only (custom 6.6.110 kernel, `rootfstype=tmpfs`).
 
-## 3. Priority order
+## 3. Priority order (2026-12-10 maintainer decision)
 
-Mirrors `AGENTS.md` §11:
+The architecture spine in `AGENTS.md` §11 is unchanged (native platform before
+compatibility breadth); the *development sequence* is now:
 
-1. Canonical architecture + status ledger
-2. Reproducible QEMU path
-3. `nilinit` hardening
-4. Stable NilHAL boundary
-5. Versioned IPC/contracts
-6. Fake HAL / integration testing
-7. Native `.nilax` signing and package flow
-8. Per-app identity and sandboxing
-9. One native app end-to-end
-10. NilUI input/scene/render boundaries
-11. Reference-hardware bring-up
-12. DRM/KMS, touch, storage, power, networking
-13. Android compatibility
+1. **Native App Security** — SELinux app IPC (broker + permission matrix),
+   typed clients. (Workstream P0-1, esp. new P0-1.6.)
+2. **Complete Native App Pipeline** — NilLang → Alap → `.nilax` → signing →
+   install → sandbox → UI, on QEMU and then on device. (P2-2.)
+3. **OnePlus 6T Hardware Bring-up** — boot → display → touch → storage →
+   battery → Wi-Fi. (P1-4.)
+4. **Real Display & Input** — DRM/KMS, Wayland, NilUI, real touchscreen,
+   against the P1-6.5 presenter budget. (P2-1.)
+5. **Audio, Camera & Power** — real hardware integration behind the existing
+   provenance flags. (P1-4 ladder + P2-1.)
+6. **Android Compatibility** — headless AOSP → Binder → Zygote →
+   SurfaceFlinger → apps, after the binderfs kernel contract. (P1-5.)
+7. **Production Hardening** — verified boot, signed OTA ceremony, encryption
+   lifecycle, fuzzing, endurance. (P1-1, P1-3, P1-6, P2-3, P2-4.)
 
-The workstreams below are ordered by that list, with the dependencies made
-explicit.
+**Milestone gate:** one real phone boots Onuron OS, shows its own UI, touch
+works, storage persists, and one `.nilax` app runs securely — with logs under
+`docs/evidence/`. Until that gate passes, do not start UI 4.0, additional
+native apps, or new system daemons as features; finish the spine above first.
+The workstreams below are ordered by the P0/P1/P2 risk bands that feed this
+sequence, with dependencies made explicit.
 
 ---
 
@@ -79,10 +104,16 @@ explicit.
 
 ### P0-1. Complete IPC authorization and client coverage
 
-**Why:** only five sockets called `authorize_stream` before this cycle; the six
-new daemons now do, but `audiod`, `btd`, `camerad`, `inputd`, `netd`, `nilperf`,
-`nilupd`, `powerd` and `telephonyd` still bind without a peer check. A local
-process can talk to them.
+**Why (reconciled 2026-12-10):** server-side authorization is now complete —
+every socket in `etc/nilos/ipc-policy.toml` (24 services, `nilupd` root-only,
+UI-facing daemons uid 0+1000) drops unlisted peers before serving a frame, and
+the enforcing SELinux boot proves the shell as a confined client
+(powerd/netd/nilbus/notifyd). What remains is the *client/app* side: typed
+clients do not cover every daemon, the always-on daemons have no
+socket-activation decision yet, and a sandboxed app cannot talk to any service
+at all (no `/run` view in the sandbox; `ipc-policy.toml` authorises uids
+0/1000, not the per-app uid; no SELinux `connectto` grant for `nilos_app_t`).
+That app→service path is a broker + permission design, not a label.
 
 Tasks:
 
@@ -96,15 +127,43 @@ Tasks:
 - [x] P0-1.4a A shared end-to-end test: `runtime/nilsd/tests/ipc_roundtrip.rs`
       runs the real `serve_with_policy` loop and exchanges a framed Ping/Pong.
 - [ ] P0-1.4b Typed client crates per daemon (or one generated client) so the
-      shell/apps can call them without hand-rolling frames.
-- [ ] P0-1.5 Decide socket activation for the new daemons (`clipd`, `authd`,
-      `nilsr`, `nilstore`, `nildns`, `niltrace`, `backupd`, `mediad`): add
-      `socket_activation` where the daemon respects `LISTEN_FDS`, otherwise
-      document why it binds itself.
+      shell/apps can call them without hand-rolling frames. Exists today:
+      `runtime/nilpower`, `nilnet`, `nilauth`, `nilnotify`, `nilaudio`,
+      `nilcam`, `nilbus-client`, `nilandroid-client` (plus `nilmsg` for the
+      Matrix path and the Wayland seat's internal `inputd` bridge). Missing:
+      typed clients for `inputd` (as a shell-facing client), `telephonyd`,
+      `btd`, `nilupd`, `nilperf`, and the six framed daemons below.
+      *Task ID: SEC-2. Acceptance: one strict (`try_*`) + one infallible
+      accessor per client, IPC round-trip tests like
+      `runtime/nilpower/tests/powerd_ipc.rs`, and a boot-log client call for
+      each service the shell actually uses.*
+- [ ] P0-1.5 Decide socket activation for the always-on daemons (`clipd`,
+      `authd`, `nilsr`, `nilstore`, `dnsd`, `niltrace`, `backupd`, `mediad`):
+      today they are `restart = "always"` and bind their own sockets; only
+      the nine services in `etc/nilos/services.toml` carry `socket_activation`
+      + `socket_label`. Add activation where the daemon respects `LISTEN_FDS`
+      (`nilsd::first_listener_or_bind`), otherwise record the decision and
+      rationale in an ADR. Note `dnsd` (not `nildns`).
+- [ ] P0-1.6 **App→service broker** (new, top of the 2026-12-10 order;
+      *Task ID: SEC-1, Priority P0, no dependencies*). Design + implement:
+      a granted permission maps to (a) a socket visible inside the sandbox
+      rootfs, (b) a per-app uid the target service's policy accepts (extend
+      `ipc-policy.toml` semantics — never blanket-allow app uids), and
+      (c) an SELinux `connectto` grant for `nilos_app_t` scoped to exactly
+      that service's socket type, default-deny. *Acceptance: a confined
+      `.nilax` app installed by `nilpkg` completes one granted
+      permission-gated request (e.g. battery or notify) in the enforcing
+      QEMU boot, an ungranted app is denied at the broker/policy layer, and a
+      second app without the permission gets no `connectto` AVC-free path.*
+      Test commands: `python3 build/qemu-selinux-test.py --kernel <selinux bzImage>
+      --require-zero-avc --require-domains --require-ipc --require-app
+      --require-app-ipc` (new flag) and `cargo test -p nilsd -p nilrt`.
+      This closes the old P1-2.2c "confined app client" item properly:
+      running confined is done (PR #66); *talking* is this task.
 
 Acceptance: `cargo test -p nilsd -p <each daemon>` plus a root harness that
 proves denial; boot log shows every socket with an authorization check; no
-`not available` lines.
+`not available` lines; P0-1.6 probe green with zero AVCs.
 
 Risks: over-blocking breaks the shell; test with the real client UID 1000.
 Effort: M. ADR: none (completes C1); update its status.
@@ -187,7 +246,11 @@ Tasks:
 
 - [ ] P0-4.1 Keep `docs/improvement-plan.md` as the only narrative status and
       `docs/maturity.toml` as the only table; make the other pages link instead
-      of repeating claims.
+      of repeating claims. *Progress 2026-12-10: development-plan, roadmap,
+      security, architecture, README and maturity.toml were reconciled in one
+      pass (Implemented / Tested / Hardware-validated separated everywhere);
+      the drift guard below is what keeps it from silently regressing. Stays
+      open until the remaining summary pages stop restating numbers.*
 - [x] P0-4.2 Add deterministic drift guards (`build/test_status_consistency.py`):
       AGPLv3 everywhere, no bare `GPLv3`, no stray `NilOS` product usage, every
       `authorize_stream` service has a policy entry, and no stale `NOT SHIPPED`
@@ -274,18 +337,24 @@ TPM path marked PLANNED until a device exists. ADR required. Effort: L.
 
 ### P1-2. SELinux policy that actually boots
 
-**Why:** `nilinit` refuses to boot with SELinux and no policy (correct), so the
-image currently needs `onuron.selinux=off`. A compiled policy is missing.
+**Why:** `nilinit` refuses to boot with SELinux and no policy (correct).
+MAC is only worth having if the product image boots enforcing.
 
-**Current state (2026-12-08):** `security/selinux/policy/*.cil` now **compiles**
-with `secilc` into `policy.33` (6,325 bytes, deterministic hash) — it has a
-`classorder`, `system_u`/`system_r`/`object_r`, `kernel`/`security`/`unlabeled`
-SIDs, `fsuse`/`genfscon` for the filesystems the image mounts, `init_t` plus
-`nild_t`/`inputd_t`/`netd_t`/`powerd_t`/`nilkeyd_t` domains with exec
-transitions, generated `file_contexts` and neverallow guards. It is still
-**not an enforcing boot**: there is no `setfiles` over the rootfs, no AVC data,
-and the image still boots with `onuron.selinux=off`. See ADR-0031 and
-`security/selinux/build.sh --check`.
+**Current state (2026-12-10, supersedes the 2026-12-08 text):**
+`security/selinux/policy/*.cil` compiles with `secilc` into `policy.33`
+(deterministic; `bash security/selinux/build.sh --check` prints size/hash) and
+**boots enforcing in QEMU with zero AVCs** (ADR-0041):
+`tools/nilselinux` labels 336 paths before load, PID 1 binds
+`kernel_t`→`init_t`, `enforce=1`, all 33 supervised services self-report
+their own domain, nine activation sockets answer framed Ping/Pong through
+real `setsockcreate`-labelled listeners (`socket_label` in `services.toml`),
+the confined shell reaches powerd/netd/nilbus/notifyd through its own typed
+clients, and a signed `.nilax` app installs with `nilpkg` and runs as
+`nilos_app_t` with an isolated uid from its installed payload. Axes:
+Implemented = yes; Tested = `qemu` (custom 6.6.110 kernel,
+`rootfstype=tmpfs` — the pinned Alpine kernel has no SELinux); Hardware
+validated = **no**. `onuron.selinux=off` survives only as an explicit, logged
+bring-up opt-out. See ADR-0041 and `docs/evidence/selinux/kernel-contract.md`.
 
 Tasks:
 
@@ -304,19 +373,29 @@ Tasks:
       reaching powerd/netd/nilbus/notifyd through its own clients.
 - [x] P1-2.2a Domains for `init_t`, `nild_t`, `inputd_t`, `netd_t`, `powerd_t`,
       `nilkeyd_t` with only source-derived grants, exec transitions and
-      `file_contexts`; `nilos_app_t` exists with zero grants and neverallow
-      rules forbid app→init, raw device/input and `/data` writes.
+      `file_contexts`; `nilos_app_t` defined with neverallow rules forbidding
+      app→init, raw device/input and `/data` writes (its grant set is now
+      P1-2.2d).
 - [x] P1-2.2b Domains for every supervised daemon (all 33: the core set, the
       nine socket-activated services and the rest), each with an exec type, a
       transition, a `file_context` and a readiness marker. Socket-activated
       listeners are labelled with the service's socket type and every one
       answers a framed Ping/Pong; client peer rules cover the shell. A new
-      service entry without all four pieces fails a policy test. Still open
-      (P1-2.2c): a confined app (`.nilax`) client and its per-app `connectto`
-      matrix.
-- [ ] P1-2.3 Wire the SELinux QEMU harness to CI and fail on AVC denials for
-      supervised services (`build/qemu-selinux-test.py --require-zero-avc`;
-      the kernel build is the slow prerequisite).
+      service entry without all four pieces fails a policy test.
+- [x] P1-2.2d (was part of old P1-2.2c) A confined native app *runs*: a signed
+      `.nilax` installs with `nilpkg` and runs as `nilos_app_t` with an
+      isolated uid from its installed payload in the enforcing image
+      (`tools/nilapp-probe`, `nilrt` `selinux_context`, `nnp_nosuid_transition`
+      capability + `process2` rules). `nilos_app_t` is deliberately not in the
+      service `domain` attribute; `25-app-domain.cil` holds its whole grant set.
+- [ ] P1-2.2c (remainder) A confined app *talks* to a service: the P0-1.6/SEC-1
+      broker (permission grant → per-app uid accepted by the service → socket
+      visible in the sandbox → scoped `connectto`). Not a missing label.
+- [x] P1-2.3 Wire the SELinux QEMU harness to CI and fail on AVC denials for
+      supervised services: `.github/workflows/selinux-enforcing.yml` builds
+      the 6.6.110 kernel (cached), runs the kernel-contract probe
+      (`--require-ready`), then the enforcing boot with
+      `--require-zero-avc --require-domains --require-ipc --require-app`.
 - [ ] P1-2.4 Remove the `onuron.selinux=off` fallback from the release image
       (keep it only for bring-up, logged).
 
@@ -417,6 +496,19 @@ Tasks:
 - [ ] P1-6.3 Define boot-time and memory budgets for QEMU x86_64/aarch64 and
       fail CI when they regress.
 - [ ] P1-6.4 Extend `nilperf` with a real client and a frame-pacing budget.
+- [ ] P1-6.5 **Hardware-presenter performance budget** (*Task ID: DSP-1,
+      Priority P1, depends on P1-4.3 display rung*). ADR-0042 records the
+      simulator costs (≈2 glow blends/frame; 2× SSAA ≈4× pixel work) as
+      acceptable for a desktop simulator only. Before the DRM/KMS presenter
+      is described as panel-ready, define and then measure on the 6T:
+      damage-limited redraw only (no full composite per commit; keep the
+      byte-equality gate), ambient-glow wash baked into the background
+      surface instead of blended per frame, supersampling factor budgeted
+      against measured memory bandwidth (off by default), presenter woken by
+      the commit/eventfd signal (never timer polling), and a frame-time +
+      memory budget recorded under `docs/evidence/oneplus-fajita/`.
+      *Acceptance: a measured frame-time/memory log on the panel; until then
+      every number stays labelled “target, not measured”.*
 
 Acceptance: a recorded 24 h run with stable RSS/FD/proc, plus budgets in CI.
 Effort: M (run time dominates).
@@ -450,7 +542,9 @@ Effort: M (run time dominates).
       backend ADR (Vulkan vs GLES vs software).
 - [ ] A stock GTK/Qt client smoke test (no stock toolkit has run yet, even
       with input in place).
-- [ ] Physical panel validation on the 6T.
+- [ ] Physical panel validation on the 6T, against the P1-6.5/DSP-1 presenter
+      budget (damage-limited redraw, baked glow wash, SSAA budgeted) — a
+      budget is a target until a panel measures it.
 
 Acceptance: a real toolkit window runs; no-copy path measured or explicitly
 deferred. Effort: XL.
@@ -474,8 +568,14 @@ deferred. Effort: XL.
       versioned atomic state store, and `alap/tests/boundaries.rs` enforcing the
       dependency direction. NilUI input/scene/render boundaries are described in
       `docs/architecture.md`; background execution and notifications remain open.
-- [ ] One native app end-to-end on device (nilsend or notes): build → sign →
-      `nilpkg` → `nilrt` sandbox → UI.
+- [x] One native app end-to-end **in QEMU** (axis: Tested=`qemu`): a signed
+      `.nilax` (`appcheck`, PR #66) builds with a dev key, installs with
+      `nilpkg`, and runs confined (`nilos_app_t`, isolated uid) from its
+      installed payload; `nilsend` additionally proves build→install→verify
+      in the simulator selftest.
+- [ ] One native app end-to-end **on device** (the milestone gate): build →
+      sign (release path, P2-3) → `nilpkg` → `nilrt` sandbox + app broker
+      (SEC-1) → UI, with a log. *Task ID: PIPE-1. Depends on SEC-1, HW bring-up.*
 - [ ] Decide the deliberately-undecided items (package compression, audio
       backend, SoftBus transport) in ADRs before implementing.
 
@@ -528,18 +628,35 @@ Acceptance: a headless accessibility walkthrough passes. Effort: M.
 
 ---
 
-## 7. Immediate PR queue (ordered)
+## 7. Immediate PR queue (ordered, 2026-12-10)
 
-1. **PR-A** IPC authorization completion (P0-1.1–1.3) + policy tests.
-2. **PR-B** End-to-end client tests for the six new daemons (P0-1.4).
-3. **PR-C** E2 allow-side race (`ADDFD`) + symlink-race test (P0-2.1–2.2).
-4. **PR-D** nilupd remote payload fetch + publisher CLI (P0-3.1–3.2).
-5. **PR-E** nilupd metadata preservation + mode in digest (P0-3.3).
-6. **PR-F** QEMU power-cut matrix with real cache loss (P0-3.4).
-7. **PR-G** SELinux policy build + enforcing boot (P1-2).
-8. **PR-H** initramfs signature verification in `nilinit` (P1-1.1–1.2).
-9. **PR-I** 6T kernel/DTB/boot-image bring-up skeleton + flashing safety (P1-4.1–4.2).
-10. **PR-J** 24 h soak run + budgets (P1-6).
+Done since the original queue (PR-A–G, PR-I skeleton): IPC authorization,
+ADDFD mediation, remote payloads + publisher CLI + metadata, QEMU power-cut
+matrix, SELinux enforcing boot + CI gate, app domain end-to-end, UI 3.0,
+6T kernel/DTB/boot-image pipeline with flashing safety.
+
+Next, in the §3 order — each entry: Task ID · Priority · Dependencies ·
+acceptance command sketch (full criteria in the workstream above):
+
+1. **SEC-1 broker design + probe** · P0 · deps: none · app→service IPC
+   (P0-1.6/P1-2.2c): ADR first, then broker + scoped `connectto` + a
+   `--require-app-ipc` enforcing-boot probe, zero AVCs.
+2. **SEC-2 typed clients** · P0 · deps: SEC-1 design for the app-facing
+   surface · remaining daemons (P0-1.4b) + socket-activation decision
+   (P0-1.5, ADR if deferred).
+3. **PIPE-1 device pipeline prep** · P0/P1 · deps: SEC-1 · pivot_root
+   mediation (P0-2.3), arm64 mediation (P0-2.4), release-signing path
+   (P2-2/P2-3) so the *same* app binary can run on the 6T.
+4. **HW-1 6T firmware/partition facts** · P1 · deps: a physical unit ·
+   firmware checksums, `fastboot getvar partition-size:*`, stock-restore
+   path recorded *before* any flash attempt (P1-4.4).
+5. **HW-2..HW-8 bring-up ladder** · P1 · deps: HW-1 · serial → nilinit →
+   display → touch → storage → battery → Wi-Fi, one log per rung (P1-4.3).
+6. **DSP-1 presenter budget** · P1 · deps: HW display rung · measure
+   P1-6.5 budgets on the panel (damage redraw, baked glow, SSAA, frame time).
+7. **PR-H** initramfs signature verification in `nilinit` (P1-1.1–1.2) ·
+   production-hardening track, after the milestone gate is in reach.
+8. **PR-J** 24 h soak on a self-hosted runner + budgets (P1-6.1–6.3).
 
 Each PR must include: code, tests, harness/CI wiring, ADR if the interface
 changes, and status updates in `docs/improvement-plan.md` + `docs/maturity.toml`.
@@ -547,15 +664,22 @@ changes, and status updates in `docs/improvement-plan.md` + `docs/maturity.toml`
 ## 8. Validation matrix (run before claiming anything)
 
 ```bash
-cargo test --workspace --all-targets
+CI=true cargo test --workspace --all-targets      # fallback only on unprivileged dev hosts
 python3 -m unittest discover -s build -p 'test_*.py'
 python3 build/gen-maturity.py --check
 bash tools/mkdocs.sh --check
+bash security/selinux/build.sh --check
+python3 build/gen-sbom.py --output docs/sbom.cdx.json --check
+python3 build/gen-third-party.py --check
+cargo run -p nilsim -- --selftest                  # 37/37, 721 taps (UI 3.0)
 python3 build/check-reproducible.py --real-disk
 python3 build/qemu-smoke.py
 python3 build/qemu-persistence-test.py
 python3 build/qemu-recovery-test.py
 python3 build/fscrypt-probe.py
+python3 build/selinux-probe.py --kernel ~/kbuild/selinux/bzImage --require-ready
+python3 build/qemu-selinux-test.py --kernel ~/kbuild/selinux/bzImage \
+    --require-zero-avc --require-domains --require-ipc --require-app
 python3 build/qemu-soak.py --duration 45 --interval 5
 sudo python3 build/sandbox-attack-test.py        # root; 77 is a SKIP, not a pass
 cargo audit                                       # advisory gate
@@ -576,6 +700,9 @@ A claim is allowed only when all of the following are true for the item:
 4. `docs/improvement-plan.md` and `docs/maturity.toml` are updated, and
    `gen-maturity.py --check` passes.
 5. The claim names what is **not** proven (hardware, TEE, 24 h, etc.).
+6. Implemented / Tested / Hardware-validated are stated separately; a PR that
+   moves one axis says so and does not imply the others. Hardware claims
+   require a log under `docs/evidence/`, never prose alone.
 
 ## 10. Explicit non-goals
 
@@ -594,7 +721,8 @@ A claim is allowed only when all of the following are true for the item:
 |---|---|---|
 | No physical 6T available | P1-4 stalls | keep QEMU aarch64 parity; document the ladder so it can run when a unit appears |
 | No TPM/bootloader | measured boot unprovable | software root (signed initramfs) first; TPM ADR; mark PLANNED |
-| SELinux modules unavailable | enforcing boot blocked | vendor the policy or build with secilc in CI; keep the logged opt-out only for bring-up |
+| SELinux device rootfs/MCS unproven | enforcing boot is QEMU-only today | offline labeling + per-app categories are explicit open tasks (P1-2.2c/SEC-1); keep the logged `onuron.selinux=off` opt-out for bring-up only, never the product default |
+| App→service IPC has no broker | confined apps cannot reach services | SEC-1 design before implementation: granted permission → per-app uid acceptance → socket visibility → scoped `connectto`; default-deny |
 | GitHub-hosted 6 h cap | 24 h soak impossible there | self-hosted runner; weekly 4 h remains the CI smoke |
 | e2fsprogs/Rust toolchain variance | reproducibility claim narrows | pin versions; document the exact digest environment |
 | Metadata preservation needs root | update apply incomplete | root-only apply path + explicit failure when metadata cannot be set |

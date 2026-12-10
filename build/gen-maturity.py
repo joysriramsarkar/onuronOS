@@ -15,15 +15,19 @@ Checks performed (both in normal and --check mode):
   * every `tier` is one of the recognised values;
   * `integration` / `hardware`, when present, are one of the recognised values.
 
-The table has three separate axes so implementation maturity is not confused
-with integration or hardware validation:
+The table has four separate axes so implementation maturity is not confused
+with test evidence, integration, or hardware validation:
 
-  * Implementation  -- the `tier` (production .. not-implemented);
+  * Implementation  -- the `tier` (production .. not-implemented): code exists;
+  * Tested          -- qemu / automated / not-run: a named harness or test
+                       suite exercises it (this is evidence, not maturity);
   * Integration     -- real / simulated / ui-only / none;
   * Hardware        -- validated / not-validated / qemu-only / none.
 
-`integration` and `hardware` are optional per entry. A missing value is rendered
-with the safe default below, so existing maturity.toml entries keep working.
+`tested`, `integration` and `hardware` are optional per entry. A missing value
+is rendered with the safe default below, so existing maturity.toml entries keep
+working. The safe default for `tested` is `not-run` (or `none` when nothing is
+implemented): absence of evidence is never rendered as a pass.
 
 --check exits non-zero (with a unified diff) when README.md is stale.
 
@@ -44,7 +48,7 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
 
 BEGIN = "<!-- BEGIN GENERATED: maturity -->"
 END = "<!-- END GENERATED: maturity -->"
-TABLE_HEADER = "| Subsystem / Feature | Implementation | Integration | Hardware | Details & Reality |"
+TABLE_HEADER = "| Subsystem / Feature | Implementation | Tested | Integration | Hardware | Details & Reality |"
 
 # tier -> (emoji, human label) matching the README legend.
 TIERS = {
@@ -55,6 +59,14 @@ TIERS = {
     "not-implemented": ("🔴", "Not implemented"),
 }
 
+# Tested axis: the strongest automated evidence named for the entry.
+#   qemu      -- a QEMU boot harness exercises it (boot/persistence/SELinux/…);
+#   automated -- cargo or python tests under the entry's evidence paths pass
+#                in the workspace/build suites (includes the headless
+#                `nilsim --selftest` walkthrough, an automated CI gate);
+#   not-run   -- no entry-specific test evidence identified;
+#   none      -- nothing is implemented, so there is nothing to test.
+TESTED = ("qemu", "automated", "not-run", "none")
 # Integration axis: what user-facing path actually runs.
 INTEGRATIONS = ("real", "simulated", "ui-only", "none")
 # Hardware axis: whether the behaviour has run on physical hardware.
@@ -64,14 +76,22 @@ SIMULATED_MARKER = "**[SIMULATED]**"
 
 
 def effective_axes(entry):
-    """Return (integration, hardware), applying the documented safe defaults.
+    """Return (tested, integration, hardware), applying the documented defaults.
 
     Defaults only describe what is already known from `tier`/`simulated`:
+      tested:      explicit value, else not-implemented -> none, otherwise
+                   not-run (never assume a test exists)
       integration: not-implemented -> none, simulated -> simulated,
                    stub -> none, otherwise real
       hardware:    not-implemented -> none, otherwise not-validated
     """
     tier = entry.get("tier")
+    if entry.get("tested") is not None:
+        tested = entry["tested"]
+    elif tier == "not-implemented":
+        tested = "none"
+    else:
+        tested = "not-run"
     if entry.get("integration") is not None:
         integration = entry["integration"]
     elif tier == "not-implemented":
@@ -89,7 +109,7 @@ def effective_axes(entry):
         hardware = "none"
     else:
         hardware = "not-validated"
-    return integration, hardware
+    return tested, integration, hardware
 
 
 def repo_root():
@@ -139,6 +159,11 @@ def validate(entries, registry, root):
         tier = entry.get("tier")
         if tier not in TIERS:
             errors.append(f"{name}: invalid tier `{tier}` (expected one of {sorted(TIERS)})")
+        if entry.get("tested") is not None and entry["tested"] not in TESTED:
+            errors.append(
+                f"{name}: invalid tested `{entry['tested']}` "
+                f"(expected one of {list(TESTED)})"
+            )
         if entry.get("integration") is not None and entry["integration"] not in INTEGRATIONS:
             errors.append(
                 f"{name}: invalid integration `{entry['integration']}` "
@@ -173,16 +198,16 @@ def validate(entries, registry, root):
 
 
 def render_table(entries):
-    lines = [TABLE_HEADER, "|---|---|---|---|---|"]
+    lines = [TABLE_HEADER, "|---|---|---|---|---|---|"]
     for entry in entries:
         tier = entry["tier"]
         emoji, label = TIERS[tier]
-        integration, hardware = effective_axes(entry)
+        tested, integration, hardware = effective_axes(entry)
         details = entry.get("details", "")
         if entry.get("simulated") and SIMULATED_MARKER not in details:
             details = f"{details} {SIMULATED_MARKER}" if details else SIMULATED_MARKER
         lines.append(
-            f"| **{entry['name']}** | {emoji} {label} | `{integration}` | `{hardware}` | {details} |"
+            f"| **{entry['name']}** | {emoji} {label} | `{tested}` | `{integration}` | `{hardware}` | {details} |"
         )
     return "\n".join(lines)
 

@@ -19,6 +19,15 @@
 #   hardware    Optional hardware axis: validated, not-validated, qemu-only,
 #               none. Default when omitted: not-implemented -> none,
 #               otherwise not-validated.
+#   tested      Optional test-evidence axis: qemu (a QEMU boot harness
+#               exercises it), automated (cargo/python tests under the entry's
+#               evidence paths, including the nilsim --selftest walkthrough),
+#               not-run (no entry-specific test evidence identified), none
+#               (nothing implemented). Default when omitted: not-implemented
+#               -> none, otherwise not-run. Set it only where the entry's
+#               evidence supports it; `tested` is evidence, never maturity:
+#               a feature can be implemented, automated-tested, simulated in
+#               integration, and still hardware=not-validated at once.
 #   details     "Details & Reality" cell text.
 #   evidence    Repo-relative paths that justify the claim. Every path must
 #               exist; a missing path fails the generator.
@@ -29,8 +38,9 @@
 #               directions (no orphan screens, no phantom claims).
 #
 # Tier honesty note: 🟢 production means "hardened and verified in real
-# environments". Nothing here has passed that bar yet (the Linux CI/QEMU gate
-# is still unproven and no physical target boots), so no row is 🟢.
+# environments". Nothing here has passed that bar yet: the Linux CI/QEMU gates
+# are green and several paths are QEMU-proven, but no physical target boots,
+# so no row is 🟢 and no row is hardware = "validated".
 #
 # `integration` and `hardware` are separate on purpose: a camera can have a
 # real implementation tier while its UI is simulated and its hardware is
@@ -39,7 +49,8 @@
 [[entries]]
 name = "Linux Kernel Boot (x86_64)"
 tier = "functional-prototype"
-details = "Linux LTS 6.6 x86_64, bootable under QEMU with initramfs; boot completes in ~600ms with 18 services active (7 core readiness sockets verified)"
+tested = "qemu"
+details = "Linux LTS 6.6 x86_64, bootable under QEMU with initramfs and 33 services active; the SELinux enforcing gate (see the SELinux entry) additionally proves 33/33 self-reported domains and nine activation sockets answering Ping/Pong"
 evidence = ["build/qemu-smoke.py", "docs/boot-process.md"]
 simulated = false
 integration = "real"
@@ -48,6 +59,7 @@ hardware = "qemu-only"
 [[entries]]
 name = "System Init (nilinit)"
 tier = "functional-prototype"
+tested = "qemu"
 details = "PID 1 init, mounts /proc /sys /dev /run, cgroups v2, SELinux, supervision, socket activation, recovery path"
 evidence = ["nilinit/src/main.rs", "nilinit/src/supervisor.rs", "nilinit/src/activate.rs", "nilinit/src/recovery.rs"]
 simulated = false
@@ -55,6 +67,7 @@ simulated = false
 [[entries]]
 name = "Storage Hierarchy"
 tier = "functional-prototype"
+tested = "qemu"
 details = "/data ext4 persistent disk on virtio-blk + tmpfs fallback; mobile layout (/system, /vendor, /data/app, /data/system, /data/config)"
 evidence = ["build/mkdisk.py", "nilinit/src/main.rs", "build/mkinitramfs.py"]
 simulated = false
@@ -64,6 +77,7 @@ hardware = "qemu-only"
 [[entries]]
 name = "QEMU Boot Automation"
 tier = "functional-prototype"
+tested = "qemu"
 details = "Headless QEMU boot smoke test, persistent data disk, two-phase reboot persistence test"
 evidence = ["build/qemu-smoke.py", "build/qemu-persistence-test.py", "build/persistent-data-test.py"]
 simulated = false
@@ -73,6 +87,7 @@ hardware = "qemu-only"
 [[entries]]
 name = "DRM/KMS Direct Compositor (nilui-gpu)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Real /dev/dri/card* ioctl path: card enumeration, GETRESOURCES/GETCONNECTOR/GETENCODER/GETCRTC discovery, preferred-mode selection, CREATE_DUMB+MAP_DUMB+ADDFB2 scanout buffers, SETCRTC, and VBLANK-synchronised page flips that block on DRM_EVENT_FLIP_COMPLETE; plus a 2D rasterizer, touch compositor, bootsplash and presentation demo. ioctl request numbers and UAPI struct sizes are asserted against the kernel headers. NOT yet validated on physical hardware: no DRM node exists in the dev container, so the panel path is unproven"
 evidence = ["runtime/nilui-gpu/src/drm.rs", "runtime/nilui-gpu/src/drm_uapi.rs", "runtime/nilui-gpu/src/ioctl.rs", "runtime/nilui-gpu/src/compositor.rs", "runtime/nilui-gpu/src/present.rs"]
 simulated = false
@@ -80,6 +95,7 @@ simulated = false
 [[entries]]
 name = "Wayland Compositor (nilui-gpu, hand-rolled protocol)"
 tier = "functional-prototype"
+tested = "automated"
 details = "A Wayland server written directly against the wire protocol (no libwayland): message framing, wl_display/wl_registry/wl_compositor/wl_surface/wl_shm/wl_shm_pool/wl_buffer/wl_callback/wl_output/wl_seat/wl_touch/wl_pointer/wl_keyboard, SCM_RIGHTS descriptor passing (including the keyboard keymap memfd), memfd pools, and wl_display.error before close; xdg-shell core (xdg_wm_base/xdg_surface/xdg_toplevel/xdg_popup, configure/ack, title/app_id, ping/pong, cascade-safe role lifetime) is implemented. Seat v7 advertises pointer+keyboard+touch; wl_pointer enter/leave/motion/button/axis+frame, wl_keyboard keymap/enter/leave/key/modifiers/repeat_info and wl_touch down/motion/up/frame/cancel (implicit per-id grab, `frame` per sample, `cancel` on teardown) are delivered through `inject_pointer`/`inject_key`/`inject_touch`. The real source is `wayland/inputd.rs` (ADR-0040): it consumes `services/inputd` over framed nilprotocol, asks for the tracker's geometry (0x0204/0x0205), scales to the output, hit-tests with the same `plan()` compositing uses, and ignores gesture variants because the raw contacts already represent them; nothing in the compositor reads /dev/input. Committed surfaces are composited on the CPU (scale-to-fit, source-over alpha, fullscreen/tiled layouts) into the existing DRM/KMS present path, with an eventfd wake so a presenter blocks instead of polling; `wl_region`, `wl_surface.damage`/`damage_buffer` and damage-limited redraw composite only the damaged rectangles (coalesced, byte-identical to a full redraw) with `CompositorStats` under `ONURON_TRACE=1`. Verified by 194 in-crate tests plus integration tests over real sockets: pointer/keyboard delivered to a separate client process (including the keymap fd), damage byte-equality, a fake inputd driving touch/key events into a real Wayland client with geometry scaling, and an absent-inputd retry/shutdown check. NOT implemented: linux-dmabuf/GPU buffer import, cursor rendering, pointer/keyboard grabs, key repeat, popup constraint adjustment/repositioning, subsurfaces, xdg-decoration, enforced opaque/input regions, non-1 buffer_scale rendering, touch-to-focus (keyboard focus remains compositor policy), palm rejection/pressure/rotation in the geometry payload, and inputd-driven device hotplug. No stock toolkit has been run and no physical panel has run this"
 evidence = ["runtime/nilui-gpu/src/wayland/wire.rs", "runtime/nilui-gpu/src/wayland/protocol.rs", "runtime/nilui-gpu/src/wayland/shm.rs", "runtime/nilui-gpu/src/wayland/input.rs", "runtime/nilui-gpu/src/wayland/server.rs", "runtime/nilui-gpu/src/wayland/compose.rs", "runtime/nilui-gpu/src/wayland/client.rs", "runtime/nilui-gpu/src/bin/wayland_compositor.rs", "runtime/nilui-gpu/src/bin/wayland_surface_producer.rs", "runtime/nilui-gpu/tests/wayland_cross_process.rs", "runtime/nilui-gpu/tests/wayland_input.rs", "docs/adr/0026-xdg-shell-minimal.md", "docs/adr/0030-wayland-input.md"]
 simulated = false
@@ -87,6 +103,7 @@ simulated = false
 [[entries]]
 name = "First-Boot Setup (OOBE)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Name & PIN setup wizard, writes configuration to /data/config"
 evidence = ["apps/oobe/src/main.rs", "apps/lockscreen/src/main.rs"]
 simulated = false
@@ -94,20 +111,23 @@ simulated = false
 [[entries]]
 name = "Lock Screen (PIN)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Argon2id PIN record (m=19456 KiB, t=2, p=1, parameters encoded in the record) with constant-time verify; v1 SHA-256 and legacy plaintext records verify once and are rewritten, and failed attempts use a tested capped backoff. The schedule is process-local; no TEE or hardware-backed secret"
 evidence = ["apps/lockscreen/src/main.rs", "runtime/nilauth/"]
 simulated = false
 
 [[entries]]
-name = "Shell Design System (OnuronOS 2.0 / HarmonyUX)"
+name = "Shell Design System (OnuronOS 3.0 / HarmonyUX)"
 tier = "functional-prototype"
-details = "Sampled 2.0 \"নীল-শাঁখা\" 4-theme tokens (Light/Dark/AMOLED/Auto), measured 390x796 metrics, vector icon set, HarmonyUX live Service Cards, floating bottom dock, split Control Center, Super Device Hub, Indian & Global Services Hub (`AppServices` with UPI intent, ERSS 112/911, Sachet CAP 1.2 probe, NavIC probe, Passkey preview), toggleable HarmonyUX on-screen touch keyboard (`kbd:toggle` with QWERTY/symbol layouts & Indic IME commit), and Lockscreen ERSS `112` emergency bypass (`lock:emergency` without unlocking normal apps); 39 shell screens covered in the simulator walkthrough (715 registered controls via `shell_tap`, 33-check selftest) and 37 screens x 3 palettes exported headlessly; not yet validated on physical display hardware"
-evidence = ["nilsim/src/ui.rs", "nilsim/src/screens.rs", "nilsim/src/apps.rs", "nilsim/src/main.rs", "docs/ui-design-spec.md", "docs/design/ui-2.0.md", "docs/design/harmony-ux.md", "docs/adr/0010-shell-design-system.md", "docs/adr/0011-shell-visual-language-2.md", "docs/adr/0012-four-themes-recents-tap.md", "docs/adr/0013-openharmony-inspired-shell-and-services.md"]
+tested = "automated"
+details = "Sampled 3.0 \"নীল-শাঁখা প্রো\" tokens (glow_primary/glow_accent/card_elevated/specular/dock/accent_glow/accent_soft, full HC light+dark sets, WCAG-measured corrections: light accent #8A5B12 at 5.20:1, light dim #6A6577, AMOLED dim #86839A), frosted-glass cards with ambient glow, split Control Center of toggle pills, status-bar pulse pill (music only), battery-ring Home cards and circular PIN/dial/OOBE keypads, all on the existing control ids; 2x supersampled rasterisation in nilsim (logical 390x796 layout unchanged). 4-theme tokens (Light/Dark/AMOLED/Auto), vector icons, Super Device + Indian/Global Services Hubs, HarmonyUX touch keyboard and lockscreen ERSS 112 bypass retained from 2.0. Headless walkthrough: 37/37 selftest checks, 721 taps handled via the single shell_tap dispatcher, 38 screens x 3 palettes exported; the draft per-app renderers were rejected (ADR-0042) because they fabricated state and dropped real features. A hardware-presenter performance budget (glow wash baked/cached, damage-limited redraw, SSAA budgeted) is a target in docs/development-plan.md P1-6, not a measurement. Not validated on physical display hardware"
+evidence = ["nilsim/src/ui.rs", "nilsim/src/screens.rs", "nilsim/src/apps.rs", "nilsim/src/main.rs", "docs/ui-design-spec.md", "docs/design/ui-2.0.md", "docs/design/harmony-ux.md", "etc/nilos/design-tokens.json", "docs/adr/0010-shell-design-system.md", "docs/adr/0011-shell-visual-language-2.md", "docs/adr/0012-four-themes-recents-tap.md", "docs/adr/0013-openharmony-inspired-shell-and-services.md", "docs/adr/0042-ui-3-glass-tokens.md"]
 simulated = false
 
 [[entries]]
 name = "Home Launcher"
 tier = "functional-prototype"
+tested = "automated"
 details = "HarmonyUX live Service Cards (Super Device + Services Hub), 4-column native grid (12 core tiles), separated Android Compatibility shelf, live battery/storage/package telemetry strip, floating 4-item bottom dock, and app drawer for remaining native apps"
 evidence = ["apps/launcher/src/main.rs", "nilsim/src/screens.rs", "nilsim/src/ui.rs", "docs/design/harmony-ux.md"]
 simulated = false
@@ -115,6 +135,7 @@ simulated = false
 [[entries]]
 name = "Phone App"
 tier = "functional-prototype"
+tested = "automated"
 details = "Dialer UI, persistent contacts (/data/contacts/) and call history (/data/calls/); VoLTE call layer uses simulated fallback when modem hardware is absent [SIMULATED]"
 evidence = ["apps/phone/src/"]
 simulated = true
@@ -123,6 +144,7 @@ ui_screens = ["phone"]
 [[entries]]
 name = "Messages App"
 tier = "functional-prototype"
+tested = "automated"
 details = "SMS message threads, composer, reply & delete with atomic persistent storage under /data/sms/"
 evidence = ["apps/messages/src/"]
 simulated = false
@@ -130,6 +152,7 @@ simulated = false
 [[entries]]
 name = "Files App"
 tier = "functional-prototype"
+tested = "automated"
 details = "Directory explorer for /data, /etc, /tmp, /data/app"
 evidence = ["apps/files/src/"]
 simulated = false
@@ -137,6 +160,7 @@ simulated = false
 [[entries]]
 name = "Settings App"
 tier = "functional-prototype"
+tested = "automated"
 details = "System settings UI for Network, Sound (nilaudio), Display, Security (PIN change), Battery, Storage usage, and Accessibility (i18n); SELinux/fscrypt report simulated fallback when unmounted [SIMULATED]"
 evidence = ["apps/settings/src/main.rs", "services/powerd/", "services/thermald/"]
 simulated = true
@@ -145,6 +169,7 @@ ui_screens = ["settings"]
 [[entries]]
 name = "Notification Center"
 tier = "functional-prototype"
+tested = "automated"
 details = "Persistent notification store (/data/notifications/notifications.json) wired to notifyd (/run/nilos/notify.sock) with post, dismiss, clear, and SMS integration"
 evidence = ["services/notifyd/", "runtime/nilnotify/"]
 simulated = false
@@ -152,6 +177,7 @@ simulated = false
 [[entries]]
 name = "Permission Broker"
 tier = "functional-prototype"
+tested = "automated"
 details = "JSON-persisted grants with 7-day auto-revoke; atomic writes and corrupt-database quarantine; clock-skew safe"
 evidence = ["services/nild/", "runtime/nilrt/src/permissions.rs"]
 simulated = false
@@ -159,6 +185,7 @@ simulated = false
 [[entries]]
 name = "Namespace Sandbox"
 tier = "functional-prototype"
+tested = "automated"
 details = "unshare(CLONE_NEWPID|CLONE_NEWNS|CLONE_NEWIPC|CLONE_NEWUTS) + private mount propagation + chroot/pivot_root with chdir(/) escape fix"
 evidence = ["runtime/nilrt/src/sandbox.rs"]
 simulated = false
@@ -166,6 +193,7 @@ simulated = false
 [[entries]]
 name = "Seccomp BPF Filter"
 tier = "functional-prototype"
+tested = "automated"
 details = "Real prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER) syscall allowlist (~110 syscalls) with an arch guard; strict apps additionally route path syscalls through a user-notification supervisor (EACCES on denied paths, fail-closed without a listener)"
 evidence = ["runtime/nilrt/src/seccomp.rs", "runtime/nilrt/src/notify.rs"]
 simulated = false
@@ -173,6 +201,7 @@ simulated = false
 [[entries]]
 name = "URI Intent & Deep-Link Router (nilrt)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Canonical URI parser & deterministic router for `upi://pay` (NPCI spec: VPA, bounded decimal amount, 3-char currency, 4-digit MCC), `tel:`, `sms:`, `mailto:`, `geo:`, `https://`, and `onuron://service/...`; fails closed as `NoHandler` for `upi://pay` until an explicit `.nilax` or Android-container PSP handler is registered (no live NPCI/bank settlement backend)"
 evidence = ["runtime/nilrt/src/intent.rs", "runtime/nilrt/src/lib.rs", "nilsim/src/apps.rs"]
 simulated = false
@@ -180,6 +209,7 @@ simulated = false
 [[entries]]
 name = "SoftBus Distributed Mesh"
 tier = "functional-prototype"
+tested = "automated"
 details = "Real mDNS-SD peer discovery + Quinn QUIC/TLS 1.3 transport; typed Super Device peer capability profiles (`SoftBusPeerProfile`, `SoftBusDeviceKind`, `SoftBusCapability`) and continuity handoff (`SoftBusHandoffEnvelope`/`SoftBusHandoffAck`) over `nilprotocol` (`0x0C01`–`0x0C05`) with local paired-peer persistence; `list_super_device_peers()` sets `is_simulated = true`, `send_handoff_envelope()` fails closed, and the UI marks offline peers/handoffs [SIMULATED]"
 evidence = ["softbus/src/", "runtime/nilbus-client/src/lib.rs", "protocol/src/lib.rs", "nilsim/src/apps.rs"]
 simulated = true
@@ -188,6 +218,7 @@ ui_screens = ["softbus"]
 [[entries]]
 name = "Input Daemon (inputd)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Linux evdev multitouch/key reader with calibration, rotation and gesture recognition (Tap, DoubleTap, LongPress, Swipe, Drag, Pinch), served over framed nilprotocol IPC (`/run/onuron/input.sock`) with per-client authorization. `InputEvent` and `SwipeDirection` now live in `nilprotocol` (one canonical model; JSON shape unchanged), and the daemon answers `InputGeometryRequest` (0x0204/0x0205) with the tracker's real dimensions. `InputInjectEvent` (0x0203) is a test/bring-up door: it is refused unless `NILOS_DEV_INPUT_INJECT=1`, so a client cannot forge a tap the shell treats as real. The Wayland compositor consumes the stream through `wayland/inputd.rs` (ADR-0040), scaling from this geometry and ignoring gestures (the raw contacts already represent them). The tracker is still initialised with 1080x2340 (a fajita-shaped default, not a HAL read), nilhal has a second evdev parser, and nothing has been exercised on a physical touchscreen"
 evidence = ["services/inputd/", "services/inputd/src/main.rs", "runtime/nilui-gpu/src/wayland/inputd.rs"]
 simulated = false
@@ -195,6 +226,7 @@ simulated = false
 [[entries]]
 name = "Power Daemon (powerd)"
 tier = "functional-prototype"
+tested = "automated"
 details = "NilHAL sysfs & Android BatteryManager bridge, wakelock governor, screen timeout, performance modes. Battery telemetry is served over the versioned `nilprotocol` frame contract (`PowerGetBattery`/`PowerBatteryInfo`) and consumed via `runtime/nilpower`; the daemon reports a failed IPC bind as `[ FAIL ]` rather than a false OK"
 evidence = ["services/powerd/", "runtime/nilpower/", "protocol/src/lib.rs"]
 simulated = false
@@ -202,6 +234,7 @@ simulated = false
 [[entries]]
 name = "Network Daemon (netd)"
 tier = "functional-prototype"
+tested = "automated"
 details = "NilHAL Linux sysfs & Android ConnectivityManager bridge, link status, DNS, and network IPC. Interface state is served over the versioned `nilprotocol` frame contract (`NetGetState`/`NetStateInfo`) and consumed via `runtime/nilnet`; the daemon reports a failed IPC bind as `[ FAIL ]` rather than a false OK"
 evidence = ["services/netd/", "runtime/nilnet/", "protocol/src/lib.rs"]
 simulated = false
@@ -209,6 +242,7 @@ simulated = false
 [[entries]]
 name = "Native Language & Platform (nillang / nilc)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Native NilLang parser, AST, portable bytecode compiler (nilc), declarative UI engine (NilVM), and end-to-end integration with nilpkg & nilrt. Native operations are gated by one capability table (`capabilities.rs`, printed by `nilc capabilities`), and a deterministic parser/VM/bytecode smoke fuzzer runs with fixed seeds; integer overflow and runaway string growth are typed errors, not panics. Coverage-guided fuzzing and Miri are not run"
 evidence = ["runtime/nillang/", "alap/src/", "runtime/nillang/tests/fuzz_smoke.rs"]
 simulated = false
@@ -216,6 +250,7 @@ simulated = false
 [[entries]]
 name = "NilLang Native Capabilities (@Native)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Apps declare a host operation (`@Native send = \"matrix.send\" (room, text) -> status`); the declaration is parsed, survives the bytecode round-trip and is enumerable before launch. A call needs both a granted capability (`network` for net./http./matrix./fetch) and a host-registered binding in `NativeRegistry`; a missing binding fails with NoNativeBinding and a failure is written into the app's declared result state instead of being swallowed. `invoke_host_call` no longer fabricates network/audio/camera success. Only one binding exists today (`matrix.send`); per-app UID/signature enforcement at launch is nilrt's job and is NOT applied on this path [see ADR-0014]"
 evidence = ["runtime/nillang/src/vm.rs", "runtime/nillang/src/parser.rs", "docs/adr/0014-nil-native-capabilities.md"]
 simulated = false
@@ -223,6 +258,7 @@ simulated = false
 [[entries]]
 name = "NilLang Event Handlers & Expressions"
 tier = "functional-prototype"
+tested = "automated"
 details = "`on <event> { ... }` handlers replace the old hardcoded btn_launch/btn/set_* dispatcher: statements are assignment, `let` locals (block-scoped, never in persisted state), `native <declared>`, `if/else`, `while`, `break`/`continue` (loop-only, a callee cannot break the caller), and `return`; user functions (`func name(a,b) { ... }`, parameters local to the frame, `MAX_CALL_DEPTH` 32) are callable from expressions. Expressions cover integers, strings, booleans, state variables, + - * / %, == != < <= > >=, && || !, parentheses and the builtins len/int/str/upper/lower/now (string concat with `+`). Handlers survive the bytecode round-trip and are matched by control id. A handler that starts and fails (unknown variable, type error, divide by zero, denied capability, 16384-step budget shared by the whole dispatch) returns false and records the reason plus line/column in NilVM::last_error; partial state is not rolled back. Still missing: native calls inside expressions, Result/Option, for/match, labeled loops, multi-app selection, real painting [ADR-0016, ADR-0032]"
 evidence = ["runtime/nillang/src/parser.rs", "runtime/nillang/src/vm.rs", "docs/adr/0016-nillang-handlers-and-expressions.md"]
 simulated = false
@@ -230,6 +266,7 @@ simulated = false
 [[entries]]
 name = "NilSend (Matrix sender, NilLang)"
 tier = "functional-prototype"
+tested = "automated"
 details = "`apps/nilsend/src/main.nil` is a native NilLang app whose only privileged act is the declared `matrix.send` host operation; it contains no socket code. Full local lifecycle: `nilsend build` compiles it and packs a signed `.nilax` with nilpkg (dev key, not a release trust anchor), `install` runs nilpkg install_local + verify_installed, and a send executes the installed, signature-verified package with exactly the manifest's `network` permission and nilrt's executable resolver. Matrix login (password) + joined-room listing + a `0600` session file (session wins over env, room: CLI > session > env). Network work runs on a worker thread; the frame loop folds its output into the terminal. Unconfigured/missing-binding/destination-denied failures are reported by name. Verified against a loopback HTTP homeserver (login/rooms/send). Not packaged with a release key, not launched through nilrt's kernel sandbox (in-process VM on the simulator), no E2EE/SSO/token refresh/room names"
 evidence = ["apps/nilsend/src/main.nil", "runtime/nilmsg/src/lib.rs", "nilsim/src/nilsend.rs", "docs/adr/0015-nilsend-packaging-and-session.md"]
 simulated = false
@@ -237,6 +274,7 @@ simulated = false
 [[entries]]
 name = "Integrity Descriptor Prototype (custom, not Android AVB)"
 tier = "experimental"
+tested = "automated"
 details = "`build/mkvbmeta.py` writes and verifies a self-consistent `ONURON_VBMETA_V1` text descriptor (partition name, image size, SHA-256 root hash, Ed25519 signature and embedded public key). It is NOT an Android vbmeta image: no bootloader parses it, `verify` without `--pubkey` only proves the descriptor matches its own embedded key, and the fajita pipeline builds no vbmeta.img on purpose. Release signing (ADR-0035) and update verification are separate and real; boot-time verification, dm-verity enforcement, rollback protection and TPM/TEE measured boot are absent (ADR-0039)"
 evidence = ["build/mkvbmeta.py", "build/test_mkvbmeta.py", "docs/adr/0039-boot-integrity-scope.md"]
 simulated = false
@@ -244,13 +282,15 @@ simulated = false
 [[entries]]
 name = "Signed A/B Updates (nilupd)"
 tier = "functional-prototype"
-details = "Signed single-image and multi-file payload updates (Ed25519 manifest over SHA-256 file list, trusted/revoked publisher, replay/downgrade guard) staged into the inactive slot and flipped with an atomic rename; journaled recovery and reversible rollback. Ten-point power-cut matrix runs in tests (test-only crash injector). No real hardware power cut, no remote multi-file fetch or publisher packaging CLI, and no file metadata (ownership/xattrs/capabilities/SELinux) preservation yet"
+tested = "automated"
+details = "Signed single-image and multi-file payload updates (Ed25519 manifest over SHA-256 file list, trusted/revoked publisher, replay/downgrade guard) staged into the inactive slot and flipped with an atomic rename; journaled recovery and reversible rollback. Ten-point power-cut matrix runs in tests (test-only crash injector). Remote payload fetch (nilupd fetch-payload) and the publisher CLI (nilup payload-pack) are implemented and tested; payload v2/v3 preserve mode/uid/gid and declared xattrs (security.selinux excluded by design pending device-rootfs labeling). No real hardware power cut has been performed"
 evidence = ["services/nilupd/", "docs/adr/0021-multi-file-update-payload.md"]
 simulated = false
 
 [[entries]]
 name = "Storage Encryption (nilkeyd, fscrypt v2)"
 tier = "functional-prototype"
+tested = "qemu"
 details = "PIN + device-secret wrapped master key (AES-256-GCM/Argon2) applies a Linux fscrypt v2 policy at PIN unlock; GET/SET policy checks make re-apply idempotent and reject a different key. Explicit lock evicts the key (FS_IOC_REMOVE_ENCRYPTION_KEY) and reports a busy key as still resident instead of false success. QEMU-proven on a real ext4 -O encrypt disk including a reboot. New files only, no TEE, no suspend-time eviction, no legacy plaintext migration"
 evidence = ["services/nilkeyd/", "build/fscrypt-probe.py", "docs/adr/0019-fscrypt-unlock-time.md", "docs/adr/0023-fscrypt-lock-time-key-eviction.md"]
 simulated = false
@@ -260,13 +300,15 @@ hardware = "qemu-only"
 [[entries]]
 name = "App Permission Mediation (seccomp user-notification)"
 tier = "functional-prototype"
-details = "Strict installed apps install a SECCOMP_RET_USER_NOTIF filter and a supervisor resolves open/creat/unlink/mkdir/rename/truncate paths (legacy and *at forms) against granted permissions; device, outside-data-dir, symlink-escape and /proc/self/root accesses return EACCES while a data-dir write succeeds. Unsupported kernel or a broken listener aborts the launch. Allow uses CONTINUE and is not race-free; mediated pivot_root apps and arm64 are untested"
+tested = "automated"
+details = "Strict installed apps install a SECCOMP_RET_USER_NOTIF filter and a supervisor resolves open/creat/unlink/mkdir/rename/truncate paths (legacy and *at forms) against granted permissions; device, outside-data-dir, symlink-escape and /proc/self/root accesses return EACCES while a data-dir write succeeds. Unsupported kernel or a broken listener aborts the launch. Open allow is race-free via SECCOMP_IOCTL_NOTIF_ADDFD (the supervisor opens the already-resolved path under /proc/<pid>/root with the app's fsuid/fsgid); CONTINUE remains only for openat2/O_PATH/O_TMPFILE, /proc//sys, the non-open ops and kernels without ADDFD; mediated pivot_root apps and arm64 are untested"
 evidence = ["runtime/nilrt/src/notify.rs", "runtime/nilrt/src/permissions.rs", "docs/adr/0022-seccomp-user-notification-path-mediation.md"]
 simulated = false
 
 [[entries]]
 name = "Backup, DNS, Media, Speech, Chunk & Trace Daemons"
 tier = "functional-prototype"
+tested = "automated"
 details = "backupd (encrypted .nilbak create/status), dnsd (hosts + TTL cache resolve), mediad (scan/query), nilsr (announce/focus/expand), nilstore (chunk put/get/has) and niltrace (ftrace start/stop/mark) serve framed nilprotocol IPC on /run/nilos/*.sock with ipc-policy authorization; handle_frame tests cover round-trips and malformed payloads. Not exercised on hardware; niltrace falls back when ftrace is absent"
 evidence = ["services/backupd/src/main.rs", "services/dnsd/src/main.rs", "services/mediad/src/main.rs", "services/nilsr/src/main.rs", "services/nilstore/src/main.rs", "services/niltrace/src/main.rs", "docs/packaging.md"]
 simulated = false
@@ -274,6 +316,7 @@ simulated = false
 [[entries]]
 name = "Package Manager (nilpkg)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Signed .nilax package format (nilpkg pack), atomic unpack & install, upgrade with rollback, uninstall, crash-recovery journal, cross-process locking, key trust/revocation, and shell integration"
 evidence = ["pkg/nilpkg/"]
 simulated = false
@@ -281,6 +324,7 @@ simulated = false
 [[entries]]
 name = "SBOM & Release Verification"
 tier = "functional-prototype"
+tested = "automated"
 details = "Deterministic CycloneDX 1.5 SBOM generated from Cargo.lock (sorted components, purl, lock checksums, no timestamps) with a --check drift gate; release directory verification checks checksums.txt digests and sizes, manifest kernel/initramfs digests and sizes, required artifacts, and runs the signed-update verifier. --require-signature makes every SKIP a FAIL with a named reason (unsigned, bad signature, untrusted publisher, no trust store, no tooling); an end-to-end test signs with a committed TEST-ONLY anchor and proves tamper/wrong-key/truncation rejection. No release key exists and the test anchor must never be provisioned on a device"
 evidence = ["build/gen-sbom.py", "build/check-release.py", "docs/sbom.cdx.json", "docs/release-verification.md", "build/test_release_signing.py", "docs/adr/0035-release-signature-gate.md"]
 simulated = false
@@ -288,15 +332,17 @@ simulated = false
 [[entries]]
 name = "SELinux Policy (minimal CIL)"
 tier = "experimental"
+tested = "qemu"
 details = "CIL policy compiles with secilc into policy.33 (classorder with capability/capability2 split, process dyntransition/setcurrent/setsockcreate, fd use, system_u/system_r/object_r roles, kernel/security/unlabeled SIDs, rootfs/tmpfs/ext4/etc labeling). Every one of the 33 supervised daemons has a domain, an exec type, a typetransition, a file_context and a readiness marker (15-service-domains.cil + 45-service-access.cil for the second wave, per-service data types for six daemons); neverallow rules forbid app->init, raw device/input and /data writes. Kernel contract proven by build/selinux-probe.py on a 6.6.110 kernel built by build/selinux/build-selinux-kernel.sh: selinuxfs mounts, policy.33 loads, PID 1 binds kernel_t -> init_t, enforce=1, security.selinux xattrs work on rootfs and tmpfs. tools/nilselinux labels the rootfs before policy load; nilinit fails closed on labeling/load/setcon/enforce. QEMU initramfs enforcing boot proven by build/qemu-selinux-test.py --require-zero-avc --require-domains --require-ipc --require-app: 336 labels, policy loaded, PID 1 init_t, enforce=1, 33 services active, core healthy, zero AVC denials, all 33 services self-reporting their own domain, all nine socket-activated services answering a framed Ping with a Pong through the real activation path (setsockcreate-labelled listener, connectto, accept, read/write), the confined shell reaching powerd/netd/nilbus/notifyd through its own client libraries, and a signed .nilax app (tools/nilapp-probe) installing with nilpkg and running as nilos_app_t with an isolated uid from its installed payload (nilrt selinux_context, nnp_nosuid_transition policy capability). Caveat: an app talking to a service socket, MCS/per-app categories, a device root filesystem and physical hardware are unproven; the QEMU boot uses rootfstype=tmpfs; 271 unmatched files get the explicit rootfs_t default; and authd/crashd/logd/ntpd share nilos_data_t for /data/system and /data/logs"
-evidence = ["security/selinux/policy/", "security/selinux/build.sh", "tools/nilselinux/", "build/selinux-probe.py", "build/selinux/build-selinux-kernel.sh", "build/qemu-selinux-test.py", "docs/adr/0041-selinux-enforcing-boot.md", "docs/evidence/selinux/kernel-contract.md"]
+evidence = ["security/selinux/policy/", "security/selinux/build.sh", "tools/nilselinux/", "build/selinux-probe.py", "build/selinux/build-selinux-kernel.sh", "build/qemu-selinux-test.py", "tools/nilapp-probe/", "apps/appcheck/src/main.rs", "runtime/nilrt/src/lifecycle.rs", "docs/adr/0041-selinux-enforcing-boot.md", "docs/evidence/selinux/kernel-contract.md"]
 simulated = false
 integration = "none"
-hardware = "none"
+hardware = "qemu-only"
 
 [[entries]]
 name = "Canonical Framed IPC (nilprotocol)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Length-prefixed binary wire frame (ONUR magic, versioned headers, bounded 1 MiB payloads) wired across core daemons"
 evidence = ["protocol/src/"]
 simulated = false
@@ -304,6 +350,7 @@ simulated = false
 [[entries]]
 name = "Audio Policy Server & Mixer (audiod)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Stream focus arbitration (EmergencyCall > VoiceCall > Alarm > Notification > Media), dynamic volume ducking, ALSA PCM routing (Speaker, Earpiece, Headset, Bluetooth); audio output simulated when ALSA hardware is absent [SIMULATED]"
 evidence = ["services/audiod/", "runtime/nilaudio/"]
 simulated = true
@@ -311,6 +358,7 @@ simulated = true
 [[entries]]
 name = "Camera HAL & Streaming Daemon (camerad)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Linux V4L2 & vendor HAL sensor discovery, image capture pipeline with frame buffers, LED torch control, preview state management; frame buffer simulated when V4L2 hardware is absent [SIMULATED]"
 evidence = ["services/camerad/", "runtime/nilcam/"]
 simulated = true
@@ -320,6 +368,7 @@ hardware = "not-validated"
 [[entries]]
 name = "Bluetooth Subsystem (btd)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Linux sysfs /sys/class/bluetooth/ & RFKILL adapter discovery, device pairing state, scan discovery"
 evidence = ["services/btd/"]
 simulated = false
@@ -327,6 +376,7 @@ simulated = false
 [[entries]]
 name = "Cellular Telephony Daemon (telephonyd)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Modem detection via sysfs & dev nodes (/dev/ttyUSB*, /dev/cdc-wdm*), SIM state management, VoLTE registration, call lifecycle, SMS store; Indian ERSS (`112`, `100`, `101`, `102`, `108`, etc.) & global (`911`, `999`, `110`, `119`, `000`, `111`) emergency classifier with lockscreen/no-SIM bypass routing; OASIS CAP 1.2 XML/JSON & 3GPP TS 23.041 cell-broadcast parser (NDMA Sachet area/expiry/dedup atomic store, `AT+CSCB?`, IPC `0x0410..=0x0415`); `ServiceStatusPayload.is_simulated` & emergency routing report simulated baseband when modem hardware is absent [SIMULATED]"
 evidence = ["services/telephonyd/src/main.rs", "services/telephonyd/src/emergency.rs", "services/telephonyd/src/cell_broadcast.rs"]
 simulated = true
@@ -334,13 +384,15 @@ simulated = true
 [[entries]]
 name = "Android Boot Image Tooling (mkbootimg.py)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Pure-Python Android boot image (boot.img) packager & unpacker supporting headers v0-v4, DTB & initramfs bundling, reproducible builds, and fastboot flashing"
-evidence = ["build/mkbootimg.py"]
+evidence = ["build/mkbootimg.py", "build/test_mkbootimg.py"]
 simulated = false
 
 [[entries]]
 name = "Hardware Watchdog (nilwdt)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Feeds /dev/watchdog with configurable interval/timeout, subsystem health monitoring, trip-on-hang, and graceful disarm"
 evidence = ["services/nilwdt/"]
 simulated = false
@@ -348,6 +400,7 @@ simulated = false
 [[entries]]
 name = "Android Compatibility Layer"
 tier = "functional-prototype"
+tested = "automated"
 details = "Real container lifecycle in nilandroidd: rootfs probe requires an executable Android init; launch unshares USER/NS/IPC/UTS/NET, maps uid/gid, then unshares PID and forks so the container init is really PID 1 (the direct spawn is a shim that waits and mirrors the exit status); bind mounts (/system,/vendor,/data) are applied before pivot_root because their sources are host paths, virtual filesystems (/proc,/sys,/dev,/tmp) after it; exec uses the in-container path and the old root is detached at its in-root location. cgroup v2 limits are attached to the shim and the container init. Verified end-to-end by build/android/container-launch-test.py against a stub rootfs (PID 1, pivot_root, /system bind, /data write-through). No Android userspace is bundled, so no Android UI exists"
 evidence = ["android/", "android-host/", "services/nilandroidd/", "runtime/nilandroid-client/"]
 simulated = false
@@ -355,6 +408,7 @@ simulated = false
 [[entries]]
 name = "Android Kernel Contract Probe (binderfs)"
 tier = "functional-prototype"
+tested = "qemu"
 details = "ADR-0017 step 1–2 as a runnable gate: build/android/compat-probe.c is a static guest init that mounts binderfs, creates and opens a binder device (BINDER_CTL_ADD, accepting a device pre-created by CONFIG_ANDROID_BINDER_DEVICES), mounts cgroup v2 and creates a child cgroup, unshares a mount namespace that is mounted into and cleaned up (mountinfo before/after compared), and unshares a PID namespace where the forked child must become PID 1. build/binderfs-probe.py compiles it, writes the newc initramfs itself, boots QEMU and reports PROBE lines; a missing binderfs (ENODEV) exits 77 with the exact CONFIG symbols instead of a fake pass, and --require-ready makes it a failure. Measured: pinned Alpine vmlinuz-virt 6.6.110 = 77 (binderfs ENODEV; cgroup2/mount-ns/PID-ns OK), kernel from build/android/build-binderfs-kernel.sh = exit 0 with all checks OK and no leaked mounts. No container image, APK, graphics or nilinit supervision is exercised yet"
 evidence = ["build/android/compat-probe.c", "build/binderfs-probe.py", "build/android/build-binderfs-kernel.sh", "docs/adr/0017-android-container-vs-vm.md", "docs/evidence/android/binderfs-probe.md"]
 integration = "none"
@@ -364,6 +418,7 @@ simulated = false
 [[entries]]
 name = "Android Container Launch (stub rootfs proof)"
 tier = "functional-prototype"
+tested = "qemu"
 details = "Two harnesses prove the launch path with a stub rootfs: build/android/container-launch-test.py runs nilandroidd's real `--launch-once` path from a test process, and build/android/container-boot-test.py boots the initramfs and lets nilinit (PID 1) run it through a supervised service (bootstrap mounts a dedicated tmpfs, copies the layout, execs nilandroidd). Both assert: init is PID 1 in a new PID namespace, pivot_root hides the host root (rootfs-only marker), /system is bind-mounted from container storage, /data is read-write with host write-through, and the manager reaps to STOPPED; the boot harness also asserts 'boot completed'. Found and guards four spawn-path defects (PID ns applies to children, exec path after pivot, bind sources applied post-pivot, old-root detach path), the initramfs-specific pivot_root EINVAL (anchor retry), and the fact that create_user_ns() refuses a chrooted process, so an all-initramfs image cannot add a user namespace even with CONFIG_USER_NS=y. The boot proof therefore runs with the explicit, warned ONURON_ANDROID_ALLOW_NO_USERNS=1 bring-up flag; the product default fails closed and the direct harness exercises the userns path on a real root. nilinit also gained an explicit onuron.selinux=off bring-up opt-out. Still not Android: no zygote/Binder/SurfaceFlinger, no APK"
 evidence = ["build/android/container-init.c", "build/android/container-bootstrap.c", "build/android/container-launch-test.py", "build/android/container-boot-test.py", "services/nilandroidd/src/container.rs"]
 simulated = false
@@ -371,6 +426,7 @@ simulated = false
 [[entries]]
 name = "Android screen (nilshell)"
 tier = "stub"
+tested = "automated"
 details = "The screen reports the real container state from nilandroidd, but no guest Android userspace or graphics passthrough is bundled, so no Android UI can be shown [SIMULATED]"
 evidence = ["shell/src/main.rs", "runtime/nilandroid-client/"]
 simulated = true
@@ -381,6 +437,7 @@ hardware = "none"
 [[entries]]
 name = "Diagnostic Terminal (nilshell)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Real command execution: builtins run in-process (cd/pwd/export/unset/echo/which/clear/exit), every other command is resolved against $PATH and spawned as a child process with stdin/stdout/stderr wired, output capped at 64 KiB and commands killed after 20 s; exit status is reported verbatim"
 evidence = ["shell/src/term.rs", "shell/src/main.rs"]
 simulated = false
@@ -388,6 +445,7 @@ simulated = false
 [[entries]]
 name = "NilHAL Unified Subsystem"
 tier = "functional-prototype"
+tested = "automated"
 details = "Rust trait abstraction with explicitly simulated Fake/QEMU backends for CI, plus Linux sysfs/evdev and Android-host scaffold backends. Linux backend does not fabricate success: present_frame, wifi scan/connect, cellular toggle, camera capture/preview, ALSA play/record/route/volume-set, Bluetooth power/discovery/pair, telephony hangup/answer, and power timeout/performance/wakelock writes return Err (BackendUnavailable/DeviceNotFound/UnsupportedOperation/IoError) when no device/backend exists. Hardware readings carry provenance (`HalValue`/`CapabilityMatrix`, ADR-0028): display panel size is parsed from a connected `/sys/class/drm/*/modes` entry or `/sys/class/graphics/fb0/virtual_size` and is reported `Unavailable` with getter `(0,0)` when absent; refresh rate is `Unavailable` with getter `0` because those sysfs files do not expose it; brightness is read from `/sys/class/backlight/*` and is `Unavailable` with getter `0` (never 80) when absent or malformed; `LinuxInput` opens `/dev/input/event*` with EVIOCGBIT/EVIOCGABS/EVIOCGNAME probing and non-blocking `struct input_event` decoding, and `input_status()` lists the open devices. Remaining simulated/placeholder surface, precisely: (1) HalBatteryInfo values are placeholders with is_simulated=true when no /sys/class/power_supply capacity was read (Linux), and hardcoded is_simulated=true in QEMU/Fake/Android power; (2) infallible getters without provenance: Linux get_master_volume=80 (capability matrix marks audio.alsa Unavailable), sensor getters return zeros/None; (3) Linux evdev input reports raw device coordinates and has not been exercised on a physical touchscreen; (4) VulkanContext (nilui-gpu vkctx) is STUB: new() returns Err, no Vulkan instance/device exists; (5) QEMU/Fake backends are simulated by design and labelled [SIMULATED] where user-facing, and the Android host backend's display/input values are hardcoded scaffolds marked Simulated in the matrix. No physical panel, backlight or input device validated"
 evidence = ["runtime/nilhal/", "hal/"]
 simulated = false
@@ -395,6 +453,7 @@ simulated = false
 [[entries]]
 name = "S25 Hosted Mobile Runtime"
 tier = "functional-prototype"
+tested = "automated"
 details = "Samsung Galaxy S25 (Snapdragon 8 Elite) 120Hz AMOLED runtime & JNI bridge (android-host/)"
 evidence = ["android-host/", "services/nilandroidd/"]
 simulated = false
@@ -402,6 +461,7 @@ simulated = false
 [[entries]]
 name = "Operating Modes (1, 2, 3)"
 tier = "experimental"
+tested = "not-run"
 details = "Mode 1 (QEMU) working; Mode 2 (Galaxy S25 Hosted Lab) in progress; Mode 3 (Future Bare Metal Phone) not implemented"
 evidence = ["targets/", "build/qemu-boot.sh"]
 simulated = false
@@ -409,6 +469,7 @@ simulated = false
 [[entries]]
 name = "Status Bar (service-backed telemetry)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Battery, Wi-Fi/cellular and clock indicators are read from the owning services (`powerd` via `nilpower`, `netd` via `nilnet`), not from `/sys` directly. Each indicator falls back to a visibly-marked `[SIMULATED]` value only when its service is unreachable, and the cellular bars honour the local airplane-mode toggle when no modem hardware exists"
 evidence = ["shell/src/main.rs", "runtime/nilpower/", "runtime/nilnet/", "shell/src/simulated.rs"]
 simulated = false
@@ -416,6 +477,7 @@ simulated = false
 [[entries]]
 name = "Alap Framework (alap)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Declarative mobile application framework: component graph, router stack, typed system service contracts, an explicit lifecycle transition table (illegal transitions are reported, callbacks fire once, dispose clears them), a `HostRuntime` boundary for foreground/background/exit (no nilrt dependency), and a versioned, deterministically serialized, atomically written state store that rejects corrupt/unknown records instead of resetting them. Background execution, notifications and permission prompts are still absent (ADR-0033)"
 evidence = ["alap/src/", "alap/tests/boundaries.rs", "docs/adr/0033-alap-lifecycle-contract.md"]
 simulated = false
@@ -423,13 +485,15 @@ simulated = false
 [[entries]]
 name = "Canonical Target Registry"
 tier = "functional-prototype"
+tested = "automated"
 details = "ADR-0002 canonical target registry and fail-closed flashing safety gates (qemu-x86_64, qemu-aarch64, android-host-arm64, oneplus-fajita)"
-evidence = ["build/target_registry.py"]
+evidence = ["build/target_registry.py", "build/test_target_registry.py"]
 simulated = false
 
 [[entries]]
 name = "Calculator App"
 tier = "functional-prototype"
+tested = "automated"
 details = "Scientific arithmetic evaluator (precedence, parentheses, exponents, modulo, trig/log/sqrt, Bengali digits, persistent history) with interactive UI"
 evidence = ["apps/calculator/src/", "alap/"]
 simulated = false
@@ -437,6 +501,7 @@ simulated = false
 [[entries]]
 name = "Notes App"
 tier = "functional-prototype"
+tested = "automated"
 details = "Persistent notebook (/data/notes/notes.json) with atomic writes, creation, editing, tagging, priority, search, and deletion"
 evidence = ["apps/notes/src/"]
 simulated = false
@@ -444,6 +509,7 @@ simulated = false
 [[entries]]
 name = "Music Player App"
 tier = "functional-prototype"
+tested = "automated"
 details = "Filesystem audio scanner (/data/music), playlist persistence, and audiod (nilaudio) volume/mute/route control; audio output simulated when ALSA hardware is absent [SIMULATED]"
 evidence = ["apps/music/src/", "runtime/nilaudio/"]
 simulated = true
@@ -452,6 +518,7 @@ ui_screens = ["music"]
 [[entries]]
 name = "Camera Viewfinder App"
 tier = "functional-prototype"
+tested = "automated"
 details = "Viewfinder UI wired to nilcam::CameraClient (get_info, capture_frame to /data/dcim, set_torch, sensor switch); frame buffer simulated when V4L2 hardware is absent [SIMULATED]"
 evidence = ["apps/camdemo/src/", "runtime/nilcam/"]
 simulated = true
@@ -460,6 +527,7 @@ ui_screens = ["camera"]
 [[entries]]
 name = "SoftBus Test App"
 tier = "functional-prototype"
+tested = "not-run"
 details = "Demonstration of SoftBus mesh capabilities (busdemo, bridgedemo, animdemo)"
 evidence = ["apps/busdemo/", "apps/bridgedemo/", "apps/animdemo/"]
 simulated = false
@@ -467,6 +535,7 @@ simulated = false
 [[entries]]
 name = "Browser (native web engine)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Real HTTP/HTTPS fetch over ureq/rustls with a 20 s timeout and 512 KiB body cap; HTML reduced to text (script/style contents dropped, block tags become line breaks, entities decoded), title extraction, bounded scrolling; CSS, JavaScript and images are not rendered and the UI says so. One engine (runtime/nilweb) backs both the shell Browser screen and the standalone `browser` app"
 evidence = ["runtime/nilweb/src/lib.rs", "shell/src/main.rs", "apps/browser/src/main.rs"]
 simulated = false
@@ -474,6 +543,7 @@ simulated = false
 [[entries]]
 name = "NilBrowser (simulator host webview)"
 tier = "experimental"
+tested = "automated"
 details = "Windows-only WebView2 (Evergreen Chromium) embed used by the desktop simulator host; not part of the mobile native platform and never built on Linux/ARM. The shell drives it through one contract: mobile UA + Client Hints + viewport overrides, and live navigation telemetry (URL after redirects, real document title, loading state, back/forward availability, readable navigation-failure reason) so the omnibar and toolbar show the page that actually loaded. Back/forward walk the engine's own history; a missing WebView2 runtime is reported instead of drawn as a blank page [SIMULATED host, real Chromium]"
 evidence = ["nilsim/src/nilbrowser.rs", "nilsim/src/apps.rs", "nilsim/src/main.rs"]
 simulated = true
@@ -483,6 +553,7 @@ hardware = "none"
 [[entries]]
 name = "Indic Multi-Script Phonetic IME (nilimed)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Rule-based phonetic transliteration engine supporting Bengali (`bn`), Hindi/Devanagari (`hi`), and English (`en`) pass-through over `nilprotocol` (`ImeTransliterate` / `ImeTransliterateLang`); `nilsim` region settings cycle `bn-IN`/`hi-IN`/`en-IN`/`en-US`"
 evidence = ["services/nilimed/src/engine.rs", "services/nilimed/src/main.rs", "protocol/src/lib.rs"]
 simulated = false
@@ -490,6 +561,7 @@ simulated = false
 [[entries]]
 name = "Biometric & Passkey Auth (authd)"
 tier = "functional-prototype"
+tested = "automated"
 details = "Salted SHA-256 fingerprint template matching with lockout policy plus Ed25519 + SHA-256 FIDO2/WebAuthn-style passkey store (`PasskeyStore`) with per-RP assertion signing, monotonic `sign_count`, and strict verification; wired over canonical framed `nilprotocol` IPC (`0x0610..=0x0616` on `/run/nilos/auth.sock`) and typed `runtime/nilauth::AuthClient` client boundary (`try_*` strict IPC calls + `status()` returning `AuthStatusPayload` with `is_simulated = true` honest fallback when unreachable); no physical fingerprint sensor validated in container"
 evidence = ["services/authd/src/main.rs", "services/authd/src/passkey.rs", "runtime/nilauth/src/lib.rs", "protocol/src/lib.rs"]
 simulated = false
@@ -497,6 +569,7 @@ simulated = false
 [[entries]]
 name = "GNSS & Indian NavIC NMEA Parser (nilhal)"
 tier = "functional-prototype"
+tested = "automated"
 details = "NMEA-0183 parser (`$GPGGA`/`$GNGGA`/`$GIGGA`, `$GPRMC`/`$GNRMC`/`$GIRMC`, `$G*GSV`) with XOR checksum verification and Indian NavIC/IRNSS (`GI` talker ID) detection; `GnssFix::default()` reports `is_simulated = true` without hardware, `nilsim` NavIC probe labels output [SIMULATED], and no physical GNSS receiver has been validated"
 evidence = ["runtime/nilhal/src/gnss.rs", "runtime/nilhal/src/lib.rs", "nilsim/src/apps.rs"]
 simulated = false
