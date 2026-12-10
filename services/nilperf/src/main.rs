@@ -2,8 +2,11 @@
 // Monitors CPU utilization, load averages, application cold/warm launch latency,
 // and frame pacing/jank metrics across the Onuron OS userspace.
 // IPC: nilprotocol frames on /run/nilos/perf.sock (message range 0x1300).
-use nilprotocol::{Frame, MessageType};
-use serde::{Deserialize, Serialize};
+// Payload types live in `nilprotocol` (shared with runtime/nilperf-client).
+use nilprotocol::{
+    AppLaunchMetric, CpuLoad, Frame, FramePacingMetric, MessageType, PerfFrameRequest,
+    PerfLaunchRequest, SystemPerfSnapshot,
+};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -12,60 +15,9 @@ use std::time::Duration;
 pub const PERF_METRICS_PATH: &str = "/data/perf/metrics.json";
 pub const PERF_SOCK_PATH: &str = "/run/nilos/perf.sock";
 
-pub const PERF_STATUS: u16 = 0x1301;
-pub const PERF_SNAPSHOT: u16 = 0x1302;
-pub const PERF_RECORD_LAUNCH: u16 = 0x1303;
-pub const PERF_LAUNCH_RESULT: u16 = 0x1304;
-pub const PERF_RECORD_FRAME: u16 = 0x1305;
-pub const PERF_FRAME_RESULT: u16 = 0x1306;
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct PerfLaunchRequest {
-    pub app_id: String,
-    #[serde(default = "default_launch_type")]
-    pub launch_type: String,
-    pub latency_ms: u64,
-}
-
-fn default_launch_type() -> String {
-    "cold".to_string()
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct PerfFrameRequest {
-    pub frame_time_ms: f64,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct CpuLoad {
-    pub load_1m: f32,
-    pub load_5m: f32,
-    pub load_15m: f32,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct AppLaunchMetric {
-    pub app_id: String,
-    pub launch_type: String, // "cold" or "warm"
-    pub latency_ms: u64,
-    pub timestamp_secs: u64,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct FramePacingMetric {
-    pub target_fps: u32,
-    pub total_frames: u64,
-    pub jank_frames: u64,
-    pub avg_frame_time_ms: f32,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct SystemPerfSnapshot {
-    pub cpu_load: CpuLoad,
-    pub frame_pacing: FramePacingMetric,
-    pub recent_launches: Vec<AppLaunchMetric>,
-    pub timestamp_secs: u64,
-}
+// Message codes are the `MessageType::Perf*` discriminants in
+// `nilprotocol` (0x1301..=0x1306); `handle_frame` matches on the enum
+// so daemon and clients share one definition.
 
 pub fn parse_loadavg(content: &str) -> Option<CpuLoad> {
     let parts: Vec<&str> = content.split_whitespace().collect();
@@ -186,6 +138,7 @@ impl PerfProfiler {
             frame_pacing: self.compute_frame_pacing(),
             recent_launches: self.launches.clone(),
             timestamp_secs,
+            is_simulated: false,
         }
     }
 
@@ -200,15 +153,17 @@ impl PerfProfiler {
 }
 
 fn handle_frame(profiler: &Mutex<PerfProfiler>, frame: &Frame) -> Frame {
-    const MSG_PING: u16 = 0x0001;
-    const MSG_STATUS_REQUEST: u16 = 0x0005;
-    match frame.message_type {
-        MSG_PING => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
-        PERF_STATUS | MSG_STATUS_REQUEST => {
+    match MessageType::from(frame.message_type) {
+        MessageType::Ping => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
+        MessageType::PerfStatus | MessageType::ServiceStatusRequest => {
             let snap = profiler.lock().unwrap().snapshot();
-            nilsd::ipc::json_frame(PERF_SNAPSHOT, frame.request_id, &snap)
+            nilsd::ipc::json_frame(
+                u16::from(MessageType::PerfSnapshot),
+                frame.request_id,
+                &snap,
+            )
         }
-        PERF_RECORD_LAUNCH => match frame.parse_json::<PerfLaunchRequest>() {
+        MessageType::PerfRecordLaunch => match frame.parse_json::<PerfLaunchRequest>() {
             Ok(req) => {
                 profiler.lock().unwrap().record_launch(
                     &req.app_id,
@@ -216,7 +171,7 @@ fn handle_frame(profiler: &Mutex<PerfProfiler>, frame: &Frame) -> Frame {
                     req.latency_ms,
                 );
                 nilsd::ipc::json_frame(
-                    PERF_LAUNCH_RESULT,
+                    u16::from(MessageType::PerfLaunchResult),
                     frame.request_id,
                     &serde_json::json!({ "recorded": true }),
                 )
@@ -225,7 +180,7 @@ fn handle_frame(profiler: &Mutex<PerfProfiler>, frame: &Frame) -> Frame {
                 nilsd::ipc::error_frame(frame.request_id, format!("invalid launch payload: {e}"))
             }
         },
-        PERF_RECORD_FRAME => match frame.parse_json::<PerfFrameRequest>() {
+        MessageType::PerfRecordFrame => match frame.parse_json::<PerfFrameRequest>() {
             Ok(req) => {
                 if req.frame_time_ms.is_finite() && req.frame_time_ms >= 0.0 {
                     profiler
@@ -234,7 +189,7 @@ fn handle_frame(profiler: &Mutex<PerfProfiler>, frame: &Frame) -> Frame {
                         .record_frame(Duration::from_secs_f64(req.frame_time_ms / 1000.0));
                 }
                 nilsd::ipc::json_frame(
-                    PERF_FRAME_RESULT,
+                    u16::from(MessageType::PerfFrameResult),
                     frame.request_id,
                     &serde_json::json!({ "recorded": true }),
                 )
@@ -243,9 +198,9 @@ fn handle_frame(profiler: &Mutex<PerfProfiler>, frame: &Frame) -> Frame {
                 nilsd::ipc::error_frame(frame.request_id, format!("invalid frame payload: {e}"))
             }
         },
-        other => nilsd::ipc::error_frame(
+        _ => nilsd::ipc::error_frame(
             frame.request_id,
-            format!("unknown nilperf message type {other:#06x}"),
+            format!("unknown nilperf message type {:#06x}", frame.message_type),
         ),
     }
 }
@@ -264,9 +219,15 @@ fn main() {
 
     #[cfg(unix)]
     {
+        // Env override mirrors powerd/netd: integration tests start a real
+        // nilperf on a private socket. Only the address changes.
+        let sock_path = std::env::var("ONURON_PERF_SOCKET")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| PERF_SOCK_PATH.to_string());
         let perf = Arc::clone(&profiler);
         std::thread::spawn(move || {
-            nilsd::ipc::serve("nilperf", PERF_SOCK_PATH, move |frame| {
+            nilsd::ipc::serve("nilperf", &sock_path, move |frame| {
                 handle_frame(&perf, frame)
             })
         });

@@ -1707,6 +1707,13 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:cargo/nilperf-client@0.1.0",
+      "name": "nilperf-client",
+      "purl": "pkg:cargo/nilperf-client@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
       "bom-ref": "pkg:cargo/nilphone@0.1.0",
       "name": "nilphone",
       "purl": "pkg:cargo/nilphone@0.1.0",
