@@ -277,7 +277,7 @@ device safely.
   the policy does not list, so app→service IPC needs a broker (granted
   permission, per-app uid acceptance, socket visibility) plus matching
   SELinux `connectto` rules. **Update 2026-12-10:** the broker's first slice
-  is implemented (ADR-0044 as amended, P0-1.6): `power.read`→powerd and `network.state`→netd, both read-only for broker peers (no wakelocks, no wifi scans), with launcher-issued
+  is implemented (ADR-0044 as amended, P0-1.6): `power.read`→powerd and `network.state`→netd read-only for broker peers (no wakelocks, no wifi scans), plus `notify.post`→notifyd where the daemon attributes the post from the grant file instead of trusting the client's claimed app, with launcher-issued
   per-uid grants enforced by nilsd at accept, boot-proven granted/denied
   with zero AVCs (`--require-app-ipc`). Further rows are per-service work.
 

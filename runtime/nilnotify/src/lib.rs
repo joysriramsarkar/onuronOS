@@ -9,6 +9,13 @@ use serde::{Deserialize, Serialize};
 pub const NOTIFICATIONS_FILE: &str = "/data/notifications/notifications.json";
 pub const MAX_NOTIFICATIONS: usize = 64;
 
+/// Socket notifyd listens on (PID 1 binds the activation listener there).
+pub const NOTIFY_SOCKET_PATH: &str = "/run/nilos/notify.sock";
+
+/// Environment override for the notify socket path (integration tests that
+/// start a real notifyd on a private socket). Only the address changes.
+pub const NOTIFY_SOCKET_ENV: &str = "ONURON_NOTIFY_SOCKET";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NotificationItem {
     pub id: u64,
@@ -115,6 +122,74 @@ impl NotificationClient {
         Self::post_reporting(app, title, body).1
     }
 
+    /// The socket this client talks to: env override, else the device path.
+    pub fn socket_path() -> String {
+        match std::env::var(NOTIFY_SOCKET_ENV) {
+            Ok(v) if !v.is_empty() => v,
+            _ => NOTIFY_SOCKET_PATH.to_string(),
+        }
+    }
+
+    /// Post a notification over IPC only, and fail unless notifyd accepts
+    /// it. Unlike [`Self::post`], this never writes the local store
+    /// directly: the daemon is the only writer, so a broker denial (an app
+    /// without the `notify.post` grant, ADR-0044 amendment) is an `Err`
+    /// here instead of a locally-forged notification. The daemon decides
+    /// the attributed `app` for broker peers — the value passed here is
+    /// what a privileged client claims; an app claiming to be another app
+    /// is overridden daemon-side from its grant file.
+    pub fn try_post(
+        app: impl Into<String>,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Result<(), String> {
+        Self::try_post_at(&Self::socket_path(), app, title, body)
+    }
+
+    /// [`Self::try_post`] against an explicit socket path (tests).
+    pub fn try_post_at(
+        socket: &str,
+        app: impl Into<String>,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Result<(), String> {
+        let app = app.into();
+        let title = title.into();
+        let body = body.into();
+        // The legacy line protocol is `app|title|body`; a delimiter or
+        // newline in a field would let a client forge extra fields.
+        for field in [&app, &title, &body] {
+            if field.contains('|') || field.contains('\n') {
+                return Err("notification fields must not contain '|' or newline".into());
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::io::{Read, Write};
+            use std::os::unix::net::UnixStream;
+
+            let mut stream = UnixStream::connect(socket)
+                .map_err(|e| format!("notifyd is not reachable on {socket}: {e}"))?;
+            let wire = format!("{app}|{title}|{body}\n");
+            stream
+                .write_all(wire.as_bytes())
+                .map_err(|e| format!("notifyd write failed: {e}"))?;
+            let mut reply = String::new();
+            stream
+                .read_to_string(&mut reply)
+                .map_err(|e| format!("notifyd reply read failed: {e}"))?;
+            return match reply.trim() {
+                "OK" => Ok(()),
+                other => Err(format!("notifyd refused the notification: {other:?}")),
+            };
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = socket;
+            Err("notifyd socket is unavailable on this platform".into())
+        }
+    }
+
     /// Like `post`, but also says whether `notifyd` actually received the line.
     ///
     /// The daemon and the local store are two paths: `post` writes the store
@@ -134,7 +209,7 @@ impl NotificationClient {
         #[cfg(unix)]
         {
             use std::os::unix::net::UnixStream;
-            if let Ok(mut stream) = UnixStream::connect("/run/nilos/notify.sock") {
+            if let Ok(mut stream) = UnixStream::connect(Self::socket_path()) {
                 let wire = format!("{}|{}|{}\n", app_s, title_s, body_s);
                 delivered = stream.write_all(wire.as_bytes()).is_ok();
             }
@@ -181,6 +256,52 @@ mod tests {
         NotificationClient::clear_all(&file).unwrap();
         assert!(NotificationClient::load_from(&file).is_empty());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_post_requires_the_daemons_ok_reply() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nilnotify-ipc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("notify.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        // Fake notifyd: accept once, reply OK.
+        let server_sock = sock.clone();
+        let server = std::thread::spawn(move || {
+            let _ = server_sock;
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 256];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"OK\n");
+            }
+        });
+        let r = NotificationClient::try_post_at(
+            sock.to_str().unwrap(),
+            "org.onuron.appcheck",
+            "Title",
+            "Body",
+        );
+        assert_eq!(r, Ok(()));
+        let _ = server.join();
+
+        // Missing daemon: Err, never a locally forged success.
+        let missing = dir.join("absent.sock");
+        assert!(NotificationClient::try_post_at(missing.to_str().unwrap(), "a", "t", "b").is_err());
+        // Delimiter injection is refused before anything is sent.
+        assert!(
+            NotificationClient::try_post_at(sock.to_str().unwrap(), "a|evil", "t", "b").is_err()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

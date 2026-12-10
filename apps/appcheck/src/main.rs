@@ -63,5 +63,25 @@ fn main() {
         println!("APP NET: denied non-unix platform");
     }
 
+    // Broker probe, third row (ADR-0044 amendment 2): with `--notify`,
+    // post a notification through notifyd's strict socket-only client.
+    // The app deliberately claims app="system": the daemon must override
+    // it with the grant-file identity (`org.onuron.appcheck`), which the
+    // boot gate asserts from notifyd's own banner line. The strict client
+    // never writes the local store itself, so a denial cannot forge one.
+    if std::env::args().any(|a| a == "--notify") {
+        #[cfg(unix)]
+        match nilnotify::NotificationClient::try_post(
+            "system",
+            "Broker probe",
+            "notify.post broker check",
+        ) {
+            Ok(()) => println!("APP NOTIFY: ok"),
+            Err(e) => println!("APP NOTIFY: denied {e}"),
+        }
+        #[cfg(not(unix))]
+        println!("APP NOTIFY: denied non-unix platform");
+    }
+
     println!("APP: done");
 }
