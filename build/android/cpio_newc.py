@@ -1,6 +1,6 @@
 """Minimal SVR4 (newc) cpio reader/writer used by the Android bring-up harnesses.
 
-Only what the harnesses need: regular files and directories, no symlinks, no
+Only what the harnesses need: regular files, directories and symlinks, no
 device nodes. Keeping it here means a test can build and inspect an initramfs
 without `cpio` installed (Windows dev hosts included).
 """
@@ -93,6 +93,11 @@ def merge(base_entries, overrides):
 
 def file_entry(name, body, mode=0o100644):
     return (os_path(name), mode, body)
+
+
+def symlink_entry(name, target):
+    """A symlink entry: mode carries S_IFLNK, body is the target path."""
+    return (os_path(name), stat.S_IFLNK | 0o777, target.encode("utf-8"))
 
 
 def dir_entry(name):
