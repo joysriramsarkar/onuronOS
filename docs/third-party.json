@@ -3956,7 +3956,7 @@
     "rust_packages": 374,
     "third_party_packages": 273,
     "unknown_licenses": 0,
-    "vendored_sources": 7,
+    "vendored_sources": 8,
     "workspace_packages": 101
   },
   "unknown_licenses": [],
@@ -3981,6 +3981,13 @@
       "notes": "Project-owned C source committed to this repository; no third-party license header is present.",
       "owner": "project",
       "path": "build/android/container-init.c"
+    },
+    {
+      "license": "AGPL-3.0-only",
+      "license_file": "LICENSE",
+      "notes": "Project-owned C source committed to this repository; no third-party license header is present.",
+      "owner": "project",
+      "path": "build/android/container-launcher.c"
     },
     {
       "license": "AGPL-3.0-only",
