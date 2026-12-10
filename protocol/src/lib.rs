@@ -166,6 +166,14 @@ pub enum MessageType {
     SoftBusHandoffResult = 0x0C04,
     SoftBusClipboardSync = 0x0C05,
 
+    // Perf (nilperf, 0x1300 range — formerly daemon-local raw codes)
+    PerfStatus = 0x1301,
+    PerfSnapshot = 0x1302,
+    PerfRecordLaunch = 0x1303,
+    PerfLaunchResult = 0x1304,
+    PerfRecordFrame = 0x1305,
+    PerfFrameResult = 0x1306,
+
     // Unknown/Custom
     Custom(u16),
 }
@@ -238,6 +246,12 @@ impl From<u16> for MessageType {
             0x0C03 => MessageType::SoftBusHandoffTask,
             0x0C04 => MessageType::SoftBusHandoffResult,
             0x0C05 => MessageType::SoftBusClipboardSync,
+            0x1301 => MessageType::PerfStatus,
+            0x1302 => MessageType::PerfSnapshot,
+            0x1303 => MessageType::PerfRecordLaunch,
+            0x1304 => MessageType::PerfLaunchResult,
+            0x1305 => MessageType::PerfRecordFrame,
+            0x1306 => MessageType::PerfFrameResult,
             other => MessageType::Custom(other),
         }
     }
@@ -311,6 +325,12 @@ impl From<MessageType> for u16 {
             MessageType::SoftBusHandoffTask => 0x0C03,
             MessageType::SoftBusHandoffResult => 0x0C04,
             MessageType::SoftBusClipboardSync => 0x0C05,
+            MessageType::PerfStatus => 0x1301,
+            MessageType::PerfSnapshot => 0x1302,
+            MessageType::PerfRecordLaunch => 0x1303,
+            MessageType::PerfLaunchResult => 0x1304,
+            MessageType::PerfRecordFrame => 0x1305,
+            MessageType::PerfFrameResult => 0x1306,
             MessageType::Custom(c) => c,
         }
     }
@@ -655,6 +675,85 @@ impl Default for TelephonyStatePayload {
             network_type: String::new(),
             active_calls: Vec::new(),
             unread_sms_count: 0,
+            is_simulated: true,
+        }
+    }
+}
+
+// ─── Perf payloads (nilperf, 0x1300) ────────────────────────────────────────
+// These lived in the nilperf binary crate; they moved here so typed
+// clients (runtime/nilperf-client) and the daemon share one definition
+// instead of duplicating wire shapes.
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct PerfLaunchRequest {
+    pub app_id: String,
+    #[serde(default = "default_launch_type")]
+    pub launch_type: String,
+    pub latency_ms: u64,
+}
+
+fn default_launch_type() -> String {
+    "cold".to_string()
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct PerfFrameRequest {
+    pub frame_time_ms: f64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct CpuLoad {
+    pub load_1m: f32,
+    pub load_5m: f32,
+    pub load_15m: f32,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct AppLaunchMetric {
+    pub app_id: String,
+    pub launch_type: String,
+    pub latency_ms: u64,
+    pub timestamp_secs: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct FramePacingMetric {
+    pub target_fps: u32,
+    pub total_frames: u64,
+    pub jank_frames: u64,
+    pub avg_frame_time_ms: f32,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SystemPerfSnapshot {
+    pub cpu_load: CpuLoad,
+    pub frame_pacing: FramePacingMetric,
+    pub recent_launches: Vec<AppLaunchMetric>,
+    pub timestamp_secs: u64,
+    /// True only for a client-side fallback payload (nilperf unreachable);
+    /// a daemon-produced snapshot is real measurements, flagged false.
+    #[serde(default)]
+    pub is_simulated: bool,
+}
+
+impl Default for SystemPerfSnapshot {
+    /// Zeroed placeholder for "perf snapshot unknown".
+    fn default() -> Self {
+        Self {
+            cpu_load: CpuLoad {
+                load_1m: 0.0,
+                load_5m: 0.0,
+                load_15m: 0.0,
+            },
+            frame_pacing: FramePacingMetric {
+                target_fps: 0,
+                total_frames: 0,
+                jank_frames: 0,
+                avg_frame_time_ms: 0.0,
+            },
+            recent_launches: Vec::new(),
+            timestamp_secs: 0,
             is_simulated: true,
         }
     }

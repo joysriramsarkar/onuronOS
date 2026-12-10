@@ -1485,6 +1485,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nilperf-client"
+version = "0.1.0"
+dependencies = [
+ "nilprotocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nilphone"
 version = "0.1.0"
 dependencies = [
