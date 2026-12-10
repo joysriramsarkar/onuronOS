@@ -3,11 +3,9 @@
 // packaging with authenticated integrity protection, and restore flows.
 // IPC: nilprotocol frames on /run/nilos/backup.sock (message range 0x0D00).
 
-use nilprotocol::{Frame, MessageType};
-
-const MSG_PING: u16 = 0x0001;
-const MSG_STATUS_REQUEST: u16 = 0x0005;
-use serde::{Deserialize, Serialize};
+use nilprotocol::{
+    BackupCreateRequest, BackupCreateResult, BackupManifest, BackupStatus, Frame, MessageType,
+};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -17,44 +15,11 @@ pub const BACKUP_SOCK_PATH: &str = "/run/nilos/backup.sock";
 pub const BACKUP_STORAGE_DIR: &str = "/data/backup";
 pub const NILBAK_MAGIC: &[u8; 8] = b"NILBAK1\0";
 
-pub const BACKUP_CREATE: u16 = 0x0D01;
-pub const BACKUP_STATUS: u16 = 0x0D02;
-pub const BACKUP_CREATE_RESULT: u16 = 0x0D03;
-pub const BACKUP_STATUS_RESULT: u16 = 0x0D04;
 pub const MAX_BACKUP_PAYLOAD_BYTES: usize = 512 * 1024;
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct BackupCreateRequest {
-    #[serde(default)]
-    pub app_ids: Vec<String>,
-    pub data_hex: String,
-    pub key_hex: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct BackupCreateResult {
-    pub path: String,
-    pub manifest: BackupManifest,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct BackupManifest {
-    pub backup_id: String,
-    pub timestamp: u64,
-    pub os_version: String,
-    pub app_ids: Vec<String>,
-    pub payload_size_bytes: u64,
-    pub checksum_sha256: String,
-    pub encrypted: bool,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct BackupStatus {
-    pub last_backup_id: Option<String>,
-    pub last_backup_timestamp: Option<u64>,
-    pub total_backups_count: usize,
-    pub backup_storage_used_bytes: u64,
-}
+// Message codes are the `MessageType::Backup*` discriminants in
+// `nilprotocol` (0x0D01..=0x0D04); `handle_frame` matches on the enum
+// so daemon and clients share one definition.
 
 /// Computes SHA-256 hash using RFC 6234 standard algorithm
 pub fn compute_sha256(data: &[u8]) -> [u8; 32] {
@@ -392,14 +357,15 @@ impl BackupService {
                 .as_ref()
                 .map(|m| m.payload_size_bytes)
                 .unwrap_or(0),
+            is_simulated: false,
         }
     }
 
     /// Answer one framed IPC request. Pure enough to unit-test without a socket.
     pub fn handle_frame(&self, frame: &Frame) -> Frame {
-        match frame.message_type {
-            MSG_PING => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
-            BACKUP_CREATE => match frame.parse_json::<BackupCreateRequest>() {
+        match MessageType::from(frame.message_type) {
+            MessageType::Ping => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
+            MessageType::BackupCreate => match frame.parse_json::<BackupCreateRequest>() {
                 Ok(req) => {
                     let data = match decode_hex(&req.data_hex) {
                         Some(data) if data.len() <= MAX_BACKUP_PAYLOAD_BYTES => data,
@@ -437,7 +403,7 @@ impl BackupService {
                                 .clone()
                                 .expect("create_backup stores the manifest");
                             nilsd::ipc::json_frame(
-                                BACKUP_CREATE_RESULT,
+                                u16::from(MessageType::BackupCreateResult),
                                 frame.request_id,
                                 &BackupCreateResult {
                                     path: path.to_string_lossy().to_string(),
@@ -453,12 +419,16 @@ impl BackupService {
                     format!("invalid create payload: {e}"),
                 ),
             },
-            BACKUP_STATUS | MSG_STATUS_REQUEST => {
-                nilsd::ipc::json_frame(BACKUP_STATUS_RESULT, frame.request_id, &self.get_status())
+            MessageType::BackupStatus | MessageType::ServiceStatusRequest => {
+                nilsd::ipc::json_frame(
+                    u16::from(MessageType::BackupStatusResult),
+                    frame.request_id,
+                    &self.get_status(),
+                )
             }
-            other => nilsd::ipc::error_frame(
+            _ => nilsd::ipc::error_frame(
                 frame.request_id,
-                format!("unknown backupd message type {other:#06x}"),
+                format!("unknown backupd message type {:#06x}", frame.message_type),
             ),
         }
     }
@@ -481,7 +451,18 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
 fn main() {
     let _ = nilsd::notify_ready("backupd", None);
     println!("[backupd] Authenticated Encrypted Backup & Restore Daemon starting...");
-    let service = Arc::new(BackupService::new());
+    // Env overrides mirror powerd/netd: integration tests start a real
+    // backupd on a private socket with a temp storage dir. Only the
+    // addresses change; the IPC policy still gates callers.
+    let service = Arc::new(
+        match std::env::var("ONURON_BACKUP_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+        {
+            Some(dir) => BackupService::with_storage_dir(PathBuf::from(dir)),
+            None => BackupService::new(),
+        },
+    );
 
     let status = service.get_status();
     println!(
@@ -491,11 +472,13 @@ fn main() {
 
     #[cfg(unix)]
     {
+        let sock_path = std::env::var("ONURON_BACKUP_SOCKET")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| BACKUP_SOCK_PATH.to_string());
         let svc = Arc::clone(&service);
         std::thread::spawn(move || {
-            nilsd::ipc::serve("backupd", BACKUP_SOCK_PATH, move |frame| {
-                svc.handle_frame(frame)
-            })
+            nilsd::ipc::serve("backupd", &sock_path, move |frame| svc.handle_frame(frame))
         });
     }
 
@@ -589,14 +572,17 @@ mod ipc_tests {
             data_hex: "68656c6c6f".to_string(),
             key_hex: "00".repeat(32),
         };
-        let resp = svc.handle_frame(&Frame::with_json(BACKUP_CREATE, 1, &req).unwrap());
-        assert_eq!(resp.message_type, BACKUP_CREATE_RESULT);
+        let resp = svc.handle_frame(&Frame::with_json(MessageType::BackupCreate, 1, &req).unwrap());
+        assert_eq!(
+            resp.message_type,
+            u16::from(MessageType::BackupCreateResult)
+        );
         let result: BackupCreateResult = resp.parse_json().unwrap();
         assert!(std::path::Path::new(&result.path).is_file());
         assert_eq!(result.manifest.payload_size_bytes, 5);
 
         let status: BackupStatus = svc
-            .handle_frame(&Frame::new(BACKUP_STATUS, 2, Vec::new()))
+            .handle_frame(&Frame::new(MessageType::BackupStatus, 2, Vec::new()))
             .parse_json()
             .unwrap();
         assert_eq!(status.total_backups_count, 1);
@@ -613,7 +599,7 @@ mod ipc_tests {
             data_hex: "00".to_string(),
             key_hex: "0011".to_string(),
         };
-        let resp = svc.handle_frame(&Frame::with_json(BACKUP_CREATE, 3, &req).unwrap());
+        let resp = svc.handle_frame(&Frame::with_json(MessageType::BackupCreate, 3, &req).unwrap());
         assert_eq!(resp.message_type, u16::from(MessageType::ErrorResponse));
         let _ = fs::remove_dir_all(&tmp);
     }

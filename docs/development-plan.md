@@ -131,13 +131,14 @@ Tasks:
       `runtime/nilpower`, `nilnet`, `nilphone` (telephonyd state),
       `nilbt` (btd state), `nilupdate` (nilupd status, read-only),
       `nildns` (dnsd resolve/stats/insert), `nilperf-client` (nilperf
-      snapshot/record), `nilauth`, `nilnotify`, `nilaudio`,
+      snapshot/record), `nilbackup` (backupd status/create),
+      `nilmedia` (mediad query/stats/rescan), `nilauth`, `nilnotify`, `nilaudio`,
       `nilcam`, `nilbus-client`, `nilandroid-client` (plus `nilmsg` for the
       Matrix path and the Wayland seat's internal `inputd` bridge). Missing:
       typed clients for `inputd` (as a shell-facing client)
       and the remaining framed daemons below (`clipd` line protocol,
-      `backupd`, `mediad`, `nilsr`, `nilstore`, `niltrace`). The telephony/
-      bluetooth/perf/dns clients carry strict + infallible accessors and
+      `nilsr`, `nilstore`, `niltrace`). The telephony/
+      bluetooth/perf/dns/backup/media clients carry strict + infallible accessors and
       real-daemon round-trip tests like `powerd_ipc.rs`; their state
       payloads gained `is_simulated` (daemon-reported, serde-defaulted)
       with pessimistic `Default` impls in `protocol`, and the nilperf/dnsd

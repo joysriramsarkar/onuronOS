@@ -2,11 +2,13 @@
 // Rule-based Bengali & English G2P (Grapheme-to-Phoneme) and formant/harmonic PCM audio synthesizer.
 // Provides speech accessibility for OnuronOS screen reader (nilsr) and user apps.
 //
-// IPC on /run/nilos/tts.sock (nilprotocol frames, message range 0x0F00):
+// IPC on /run/nilos/tts.sock (nilprotocol frames, message range 0x1400):
 //   Ping                   → Pong
 //   ServiceStatusRequest   → ServiceStatusResponse
-//   Custom(0x0F01) Speak   ← SpeakRequest JSON
-//                          → Custom(0x0F02) SpeakResponse JSON
+//   TtsSpeak (0x1401)      ← SpeakRequest JSON
+//                          → TtsSpeakResult (0x1402) SpeakResponse JSON
+// (0x0F00 is mediad's range; this daemon originally squatted on
+// 0x0F01/0x0F02 as Custom codes until the enum claimed them.)
 
 use nilprotocol::{Frame, MessageType};
 use serde::{Deserialize, Serialize};
@@ -18,9 +20,9 @@ pub const TTS_SOCK_PATH: &str = "/run/nilos/tts.sock";
 pub const TTS_CACHE_DIR: &str = "/data/audio/tts_cache";
 pub const SAMPLE_RATE: u32 = 16000; // 16kHz 16-bit Mono
 
-/// Custom message range owned by nilttsd.
-pub const TTS_SPEAK: u16 = 0x0F01;
-pub const TTS_SPEAK_RESULT: u16 = 0x0F02;
+/// Message range owned by nilttsd (`MessageType::Tts*` in nilprotocol).
+pub const TTS_SPEAK: u16 = 0x1401;
+pub const TTS_SPEAK_RESULT: u16 = 0x1402;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct SpeakRequest {
@@ -582,21 +584,17 @@ pub fn handle_ipc_request(frame: &Frame, cache_dir: Option<&Path>) -> Frame {
                 )
             })
         }
-        MessageType::Custom(TTS_SPEAK) => match frame.parse_json::<SpeakRequest>() {
+        MessageType::TtsSpeak => match frame.parse_json::<SpeakRequest>() {
             Ok(request) => {
                 let response = synthesize_speech(&request, cache_dir);
-                Frame::with_json(
-                    MessageType::Custom(TTS_SPEAK_RESULT),
-                    frame.request_id,
-                    &response,
-                )
-                .unwrap_or_else(|e| {
-                    Frame::new(
-                        MessageType::ErrorResponse,
-                        frame.request_id,
-                        e.to_string().into_bytes(),
-                    )
-                })
+                Frame::with_json(MessageType::TtsSpeakResult, frame.request_id, &response)
+                    .unwrap_or_else(|e| {
+                        Frame::new(
+                            MessageType::ErrorResponse,
+                            frame.request_id,
+                            e.to_string().into_bytes(),
+                        )
+                    })
             }
             Err(e) => Frame::new(
                 MessageType::ErrorResponse,
@@ -632,7 +630,7 @@ mod tests {
             pitch: 1.0,
             speed: 1.0,
         };
-        let frame = Frame::with_json(MessageType::Custom(TTS_SPEAK), 9, &request).unwrap();
+        let frame = Frame::with_json(MessageType::TtsSpeak, 9, &request).unwrap();
         let reply = handle_ipc_request(&frame, None);
         assert_eq!(reply.message_type, TTS_SPEAK_RESULT);
         let response: SpeakResponse = reply.parse_json().unwrap();

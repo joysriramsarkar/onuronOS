@@ -10,8 +10,8 @@ It is an inventory, not legal advice. It does not decide whether any combination
 
 | Item | Count |
 |---|---|
-| Rust packages (workspace + transitive) | 368 |
-| — workspace-owned | 95 |
+| Rust packages (workspace + transitive) | 370 |
+| — workspace-owned | 97 |
 | — third-party | 273 |
 | Non-Rust components | 7 |
 | Bundled assets | 14 |
@@ -270,6 +270,7 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | nilapp-probe | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | nilaudio | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilauth | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| nilbackup | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilbt | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilbus | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilbus-client | 0.1.0 | AGPL-3.0-only | yes | — | — |
@@ -282,6 +283,7 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | nilipcprobe | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | nilkeyd | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nillang | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| nilmedia | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilmsg | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilnet | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilnotify | 0.1.0 | AGPL-3.0-only | yes | — | — |

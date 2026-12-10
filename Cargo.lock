@@ -1336,6 +1336,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nilbackup"
+version = "0.1.0"
+dependencies = [
+ "nilprotocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nilbt"
 version = "0.1.0"
 dependencies = [
@@ -1457,6 +1466,15 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "nilmedia"
+version = "0.1.0"
+dependencies = [
+ "nilprotocol",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
