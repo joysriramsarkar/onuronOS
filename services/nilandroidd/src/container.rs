@@ -15,7 +15,9 @@
 //   * Lifecycle state is derived from the real child process, not a flag.
 //
 // Security boundaries are unchanged and non-negotiable (see isolation.rs):
-// the container never gets /dev/input, /dev/kmsg, /dev/mem or DRM master.
+// the container never gets /dev/input, /dev/mem or DRM master, and gets
+// /dev/kmsg only behind the explicit bring-up env gate (see
+// `create_container_dev_nodes`).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -126,6 +128,10 @@ pub struct ContainerMount {
 ///    storage, so the container can never see the OnuronOS `/system`.
 ///  * `/dev/input`, `/dev/kmsg`, `/dev/mem`, `/dev/port` are explicitly absent
 ///    from the plan; `isolation.rs` also rejects them at policy level.
+///    Device *nodes* on the otherwise-empty /dev tmpfs are created after
+///    the mounts (`create_container_dev_nodes`): the always-safe
+///    null/zero/full/random/urandom, binder devices from a binderfs
+///    mount, and `/dev/kmsg` only behind the explicit bring-up env gate.
 pub fn plan_container_mounts(layout: &ContainerLayout) -> Vec<ContainerMount> {
     let ro = |source: &str, target: &str, fstype: Option<&str>| ContainerMount {
         source: source.to_string(),
@@ -579,6 +585,7 @@ fn spawn_container(
             // Fresh procfs, now that this process is PID 1 in the new
             // namespace and the mount namespace belongs to its user namespace.
             mount_procfs().map_err(|e| fail("mount /proc", e))?;
+            create_container_dev_nodes();
             Ok(())
         });
     }
@@ -803,6 +810,91 @@ fn mount_procfs() -> Result<(), String> {
         None::<&str>,
     )
     .map_err(|e| format!("mount proc: {e}"))
+}
+
+/// Create the container's `/dev` entries on its fresh tmpfs (called in
+/// the PID-1 child, after `/proc` is mounted). Non-fatal by design:
+/// a missing node is logged and the launch continues — Android
+/// userspace reports what it cannot open; a failed *setup* must not
+/// be confused with a failed mount plan, which stays fatal.
+///
+/// Nodes: the always-safe null/zero/full/random/urandom (also in the
+/// isolation allowlist), binder devices bind-mounted from a binderfs
+/// mount (kernels without binderfs simply get none, with a warning),
+/// and `/dev/kmsg` **only** behind `ONURON_ANDROID_ALLOW_KMSG` — the
+/// isolation profile forbids raw kmsg (it exposes the host kernel
+/// log); the bring-up gate exists so first-stage init logs can be
+/// seen during development, mirroring `ONURON_ANDROID_ALLOW_NO_USERNS`.
+#[cfg(target_os = "linux")]
+fn create_container_dev_nodes() {
+    use nix::mount::{mount, MsFlags};
+    use nix::sys::stat::{makedev, mknod, Mode, SFlag};
+
+    let node = |path: &str, major: u64, minor: u64, mode: u32| {
+        let _ = std::fs::remove_file(path);
+        let kind = SFlag::S_IFCHR;
+        match mknod(
+            path,
+            kind,
+            Mode::from_bits_truncate(mode),
+            makedev(major, minor),
+        ) {
+            Ok(()) => {}
+            Err(e) => eprintln!("[nilandroidd] warning: cannot create {path}: {e}"),
+        }
+    };
+    node("/dev/null", 1, 3, 0o666);
+    node("/dev/zero", 1, 5, 0o666);
+    node("/dev/full", 1, 7, 0o666);
+    node("/dev/random", 1, 8, 0o666);
+    node("/dev/urandom", 1, 9, 0o666);
+
+    // Binder devices: mount binderfs, then bind-mount its device files
+    // onto /dev where Android expects them. The /run/binderfs mount
+    // itself stays reachable inside the container (harmless).
+    let binderfs_dir = "/run/binderfs";
+    let _ = std::fs::create_dir_all(binderfs_dir);
+    // The binderfs filesystem type is registered as "binder" (the
+    // compat probe mounts it the same way); "binderfs" returns ENODEV.
+    match mount(
+        Some("binder"),
+        binderfs_dir,
+        Some("binder"),
+        MsFlags::empty(),
+        None::<&str>,
+    ) {
+        Ok(()) => {
+            for name in ["binder", "hwbinder", "vbinder"] {
+                let src = format!("{binderfs_dir}/{name}");
+                let dst = format!("/dev/{name}");
+                if !Path::new(&src).exists() {
+                    eprintln!("[nilandroidd] warning: binderfs has no {name} device");
+                    continue;
+                }
+                let _ = std::fs::write(&dst, b"");
+                if let Err(e) = mount(
+                    Some(src.as_str()),
+                    dst.as_str(),
+                    None::<&str>,
+                    MsFlags::MS_BIND,
+                    None::<&str>,
+                ) {
+                    eprintln!("[nilandroidd] warning: cannot bind {src} to {dst}: {e}");
+                }
+            }
+        }
+        Err(e) => eprintln!(
+            "[nilandroidd] warning: binderfs mount failed ({e}); container has no binder devices"
+        ),
+    }
+
+    if std::env::var_os("ONURON_ANDROID_ALLOW_KMSG").is_some() {
+        eprintln!(
+            "[nilandroidd] WARNING: ONURON_ANDROID_ALLOW_KMSG set; container gets \
+             /dev/kmsg (host kernel log) — bring-up mode only"
+        );
+        node("/dev/kmsg", 1, 11, 0o660);
+    }
 }
 
 #[cfg(target_os = "linux")]

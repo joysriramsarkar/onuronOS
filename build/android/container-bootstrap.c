@@ -133,6 +133,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--allow-no-userns") == 0) {
             setenv("ONURON_ANDROID_ALLOW_NO_USERNS", "1", 1);
+        } else if (strcmp(argv[i], "--allow-kmsg") == 0) {
+            setenv("ONURON_ANDROID_ALLOW_KMSG", "1", 1);
         } else if (strncmp(argv[i], "--tmpfs-mb=", 11) == 0) {
             snprintf(size_buf, sizeof(size_buf), "size=%sm", argv[i] + 11);
             tmpfs_size = size_buf;

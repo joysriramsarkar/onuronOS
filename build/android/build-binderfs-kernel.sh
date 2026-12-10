@@ -50,7 +50,7 @@ make defconfig
 ./scripts/config \
   --enable ANDROID_BINDER_IPC \
   --enable ANDROID_BINDERFS \
-  --set-str ANDROID_BINDER_DEVICES binder \
+  --set-str ANDROID_BINDER_DEVICES "binder,hwbinder,vbinder" \
   --enable BLK_DEV_INITRD \
   --enable DEVTMPFS \
   --enable DEVTMPFS_MOUNT \
