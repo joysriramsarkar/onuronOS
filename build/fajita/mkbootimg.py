@@ -7,9 +7,11 @@ layouts for other targets):
 
 * only Android boot header **v2** is emitted; v0, v1, v3 and v4 are rejected;
 * the page size is fixed at 4096 (the value in the postmarketOS deviceinfo for
-  ``oneplus-fajita``);
-* the ``dtb`` field is required and non-empty (fajita has no separate
-  ``vendor_boot`` image);
+  ``oneplus-fajita`` and ``xiaomi-beryllium``);
+* the DTB is required and non-empty, delivered either in the v2 ``dtb``
+  field (fajita) or **appended to the kernel** with ``dtb_size = 0``
+  (beryllium: postmarketOS ``deviceinfo_append_dtb="true"``; also the
+  fallback experiment recorded in ADR-0029 for fajita);
 * ``--verify`` parses a produced image back and fails on any inconsistency;
 * output is deterministic: no timestamps or host names are embedded.
 
@@ -145,8 +147,17 @@ def pack(
     os_version: int = 0,
     second: bytes = b"",
     recovery_dtbo: bytes = b"",
+    append_dtb: bool = False,
 ) -> bytes:
-    """Pack a v2 boot image and return its bytes."""
+    """Pack a v2 boot image and return its bytes.
+
+    With ``append_dtb=True`` the DTB bytes are concatenated onto the kernel
+    component (the way postmarketOS packs beryllium) and the header ``dtb``
+    field is emitted empty (``dtb_size = 0``, ``dtb_addr`` still written),
+    exactly as AOSP mkbootimg does with ``--dtb`` unset after appending.
+    The ``id`` is then computed over the appended kernel bytes with an empty
+    dtb component, which is what `verify` recomputes.
+    """
     if header_version != HEADER_VERSION_V2:
         raise BootImageError(
             f"header version {header_version} is not supported: this packer "
@@ -154,7 +165,7 @@ def pack(
         )
     if page_size != PAGE_SIZE_V2:
         raise BootImageError(
-            f"page_size {page_size} is not supported: fajita's boot header uses "
+            f"page_size {page_size} is not supported: these SDM845 targets use "
             f"{PAGE_SIZE_V2} (postmarketOS deviceinfo_flash_pagesize)"
         )
     if not kernel:
@@ -177,6 +188,10 @@ def pack(
         raise BootImageError(f"name {name!r} is longer than {NAME_SIZE} bytes")
     name_bytes = name_bytes.ljust(NAME_SIZE, b"\x00")
     cmdline_main, cmdline_extra = _split_cmdline(cmdline)
+
+    if append_dtb:
+        kernel = kernel + dtb
+        dtb = b""
 
     kernel_size = len(kernel)
     ramdisk_size = len(ramdisk)
@@ -273,7 +288,7 @@ def parse(data: bytes) -> Dict[str, Any]:
     page_size = u32(FIELD_OFFSETS["page_size"])
     if page_size != PAGE_SIZE_V2:
         raise BootImageError(
-            f"unsupported page_size {page_size}: fajita boot images use {PAGE_SIZE_V2}"
+            f"unsupported page_size {page_size}: these SDM845 boot images use {PAGE_SIZE_V2}"
         )
 
     def string_at(offset: int, length: int) -> str:
@@ -364,8 +379,9 @@ def verify(data: bytes) -> Dict[str, Any]:
         problems.append("kernel_size is zero")
     if info["ramdisk_size"] == 0:
         problems.append("ramdisk_size is zero")
-    if info["dtb_size"] == 0:
-        problems.append("dtb_size is zero (header v2 requires a DTB)")
+    # dtb_size == 0 is the appended-DTB layout (beryllium): the DTB travels
+    # inside the kernel component, so there is no separate dtb section to
+    # truncate. The id recomputation below still binds those bytes.
 
     for label, offset in (
         ("kernel", info["kernel_offset"]),
@@ -460,6 +476,7 @@ def _cmd_pack(args) -> int:
         page_size=args.page_size,
         header_version=args.header_version,
         os_version=args.os_version,
+        append_dtb=args.append_dtb,
     )
     info = verify(image)
     _write(args.output, image)
@@ -537,6 +554,11 @@ def main(argv=None) -> int:
         help="must be 2; any other value is rejected (this packer is v2-only)",
     )
     pack_p.add_argument("--os-version", type=int, default=0)
+    pack_p.add_argument(
+        "--append-dtb",
+        action="store_true",
+        help="append the DTB to the kernel and emit an empty v2 dtb field (beryllium layout)",
+    )
     pack_p.add_argument("-o", "--output", required=True)
     pack_p.set_defaults(func=_cmd_pack)
 

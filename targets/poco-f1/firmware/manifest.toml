@@ -1,0 +1,122 @@
+# targets/poco-f1/firmware/manifest.toml
+#
+# Firmware the Xiaomi POCO F1 (beryllium / SDM845) expects at the paths below.
+#
+# Source (fetched 2026-12-10):
+#   https://gitlab.com/postmarketOS/pmaports/-/raw/817ed870e92a64963d926354fb74c75090811fcc/device/community/firmware-xiaomi-beryllium/firmware.files
+#   firmware-xiaomi-beryllium APKBUILD (pkgver 8, _commit below)
+#
+# The package itself is proprietary and is NOT checked into this repository
+# and NOT downloaded by the build. `verified = false` means no checksum has
+# been recorded locally yet. `build/record-firmware.py --firmware-dir <dir>`
+# fills the optional `sha256` field per file after a maintainer reviews the
+# source; the pipeline then refuses a mismatched file. A recorded hash is
+# review evidence, not trust by itself: `verified` stays false until the
+# maintainer flips it.
+#
+# `required = true` means the pipeline refuses to emit boot.img when the file
+# is absent. That is a build-input requirement, not a claim that the file is
+# needed before /init: no firmware-loading path has been validated on
+# hardware.
+
+[package]
+name = "firmware-xiaomi-beryllium"
+version = "8"
+repository = "https://gitlab.com/sdm845-mainline/firmware-xiaomi-beryllium"
+commit = "5a797a180ddee8edabd5e6c9d0d3566f257ec4c3"
+pmaports_package = "device/community/firmware-xiaomi-beryllium"
+pmaports_commit = "817ed870e92a64963d926354fb74c75090811fcc"
+license = "proprietary"
+depends = ["linux-firmware-qcom", "linux-firmware-qca", "linux-firmware-ath10k"]
+verified = false
+note = "This manifest lists only firmware.files from firmware-xiaomi-beryllium. The sensor.files subpackage (DSP/sensor blobs under usr/share/qcom/sdm845/Xiaomi/beryllium/) and the dependency packages above provide additional blobs; they are not enumerated here."
+
+[[files]]
+path = "lib/firmware/tas2559_uCDSP.bin"
+purpose = "TAS2559 speaker amplifier tuning (audio)"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/beryllium/adsp.mbn"
+purpose = "Audio DSP firmware"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/beryllium/adspr.jsn"
+purpose = "Audio DSP firmware metadata"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/beryllium/adspua.jsn"
+purpose = "Audio DSP firmware metadata"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/beryllium/a630_zap.mbn"
+purpose = "Adreno A630 zap shader (GPU / display bring-up)"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/beryllium/cdsp.mbn"
+purpose = "Compute DSP firmware"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/beryllium/cdspr.jsn"
+purpose = "Compute DSP firmware metadata"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/beryllium/ipa_fws.mbn"
+purpose = "IPA (network accelerator) firmware"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/beryllium/mba.mbn"
+purpose = "Modem boot authenticator"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/beryllium/modem.mbn"
+purpose = "Modem firmware"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/beryllium/modemr.jsn"
+purpose = "Modem firmware metadata"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/beryllium/modemuw.jsn"
+purpose = "Modem firmware metadata"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/beryllium/slpi.mbn"
+purpose = "SLPI (sensor low-power island) firmware"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/beryllium/venus.mbn"
+purpose = "Venus video encode/decode firmware"
+required = true
+verified = false
+
+[[files]]
+path = "lib/firmware/qcom/sdm845/beryllium/wlanmdsp.mbn"
+purpose = "WLAN MAC DSP firmware"
+required = true
+verified = false
