@@ -181,6 +181,22 @@ impl IpcPolicy {
         };
         grant_file_allows(dir, uid, service)
     }
+
+    /// The `app_id` the launcher recorded in this peer's grant file, when
+    /// the peer was admitted *by that grant* (ADR-0044 amendment). Daemons
+    /// that act on behalf of an app (notifyd posts) use this instead of
+    /// any identity the client asserts in its request: the grant file is
+    /// written by the root launcher, the uid is kernel-attested, so the
+    /// pair cannot be spoofed by the app. Static-policy peers (root, the
+    /// shell) return `None` — they keep their asserted identity.
+    pub fn app_grant_app_id(&self, service: &str, cred: PeerCred) -> Option<String> {
+        let policy = self.services.get(service)?;
+        if policy.permits(cred) {
+            return None;
+        }
+        let dir = self.app_grants_dir.as_ref()?;
+        grant_file_app_id(dir, cred.uid, service)
+    }
 }
 
 /// The app-grants directory for this process: env override, else default.
@@ -191,11 +207,12 @@ pub fn app_grants_dir() -> std::path::PathBuf {
     }
 }
 
-/// True when `<dir>/<uid>.grant` exists, is acceptably owned, and names
-/// `service`. Owner rule (Unix): the file must be owned by root or by this
-/// process's euid (the production case is root-owned files read by a root
-/// daemon; unit tests run as the file owner). Anything else is refused.
-pub fn grant_file_allows(dir: &Path, uid: u32, service: &str) -> bool {
+/// Read a grant file after applying the owner and age checks shared by
+/// every grant lookup. Returns `None` when the file is missing, wrongly
+/// owned, or stale. Owner rule (Unix): the file must be owned by root or
+/// by this process's euid (the production case is root-owned files read
+/// by a root daemon; unit tests run as the file owner).
+fn grant_file_text(dir: &Path, uid: u32) -> Option<String> {
     let path = dir.join(format!("{uid}.grant"));
     #[cfg(unix)]
     {
@@ -205,25 +222,48 @@ pub fn grant_file_allows(dir: &Path, uid: u32, service: &str) -> bool {
                 let owner = md.uid();
                 let euid = unsafe { libc::geteuid() };
                 if owner != 0 && owner != euid {
-                    return false;
+                    return None;
                 }
                 // A grant the launcher never rewrote within a day is stale:
                 // its revoker died with the guard. Bound the standing access
                 // a dead launcher leaves behind (ADR-0044 amendment).
                 if let Ok(modified) = md.modified() {
                     if grant_expired(modified, std::time::SystemTime::now()) {
-                        return false;
+                        return None;
                     }
                 }
             }
-            Err(_) => return false,
+            Err(_) => return None,
         }
     }
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    std::fs::read_to_string(&path).ok()
+}
+
+/// True when `<dir>/<uid>.grant` exists, is acceptably owned, and names
+/// `service`.
+pub fn grant_file_allows(dir: &Path, uid: u32, service: &str) -> bool {
+    let Some(text) = grant_file_text(dir, uid) else {
         return false;
     };
     text.lines()
         .any(|line| line.trim() == format!("service={service}"))
+}
+
+/// The `app_id` recorded in `<dir>/<uid>.grant`, when the file (owner- and
+/// age-checked) also names `service`. The app_id is written by the root
+/// launcher at issue time, never by the app.
+pub fn grant_file_app_id(dir: &Path, uid: u32, service: &str) -> Option<String> {
+    let text = grant_file_text(dir, uid)?;
+    let granted = text
+        .lines()
+        .any(|line| line.trim() == format!("service={service}"));
+    if !granted {
+        return None;
+    }
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix("app_id="))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// True when a grant file modified at `modified` is older than
@@ -421,6 +461,44 @@ mod tests {
         assert!(policy.authorize("powerd", cred(18442, 18442, 7)).is_err());
         // Static policy still wins for its own uids without any grant file.
         assert!(policy.authorize("powerd", cred(1000, 1000, 7)).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_grant_app_id_comes_from_the_launcher_written_file() {
+        let dir = std::env::temp_dir().join(format!("nilpolicy-appid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("18441.grant"),
+            "service=notifyd\napp_id=org.onuron.appcheck\n",
+        )
+        .unwrap();
+        let policy = IpcPolicy::from_toml(DEFAULT_POLICY_TOML)
+            .unwrap()
+            .with_app_grants_dir(&dir);
+        // Broker peer: identity from the launcher-written grant file.
+        assert_eq!(
+            policy
+                .app_grant_app_id("notifyd", cred(18441, 18441, 7))
+                .as_deref(),
+            Some("org.onuron.appcheck")
+        );
+        // Same uid, service the grant does not name: no identity.
+        assert_eq!(
+            policy.app_grant_app_id("powerd", cred(18441, 18441, 7)),
+            None
+        );
+        // Static-policy peer: no attribution (keeps its asserted identity).
+        assert_eq!(
+            policy.app_grant_app_id("notifyd", cred(1000, 1000, 7)),
+            None
+        );
+        // Ungranted uid: no identity.
+        assert_eq!(
+            policy.app_grant_app_id("notifyd", cred(18442, 18442, 7)),
+            None
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

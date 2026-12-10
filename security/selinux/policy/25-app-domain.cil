@@ -115,6 +115,10 @@
 ;; message set for broker peers. Per-app domains/MCS would tighten this later.
 (allow nilos_app_t powerd_t (unix_stream_socket (connectto)))
 (allow nilos_app_t netd_t (unix_stream_socket (connectto)))
+;; notifyd's listener is setsockcreate-labelled notifyd_sock_t (the type
+;; the shell connects to), not notifyd_t; the connectto target is the
+;; socket's type.
+(allow nilos_app_t notifyd_sock_t (unix_stream_socket (connectto)))
 (allow nilos_app_t tmpfs_t (dir (search getattr read)))
 (allow nilos_app_t tmpfs_t (sock_file (write getattr open)))
 (allow nilos_app_t nilos_run_t (dir (search getattr read)))

@@ -139,6 +139,14 @@ pub const SERVICE_SOCKETS: &[ServiceSocket] = &[
         service: "netd",
         path: "/run/onuron/net.sock",
     },
+    // Posting notifications (ADR-0044 amendment 2): a *write*, so unlike
+    // the rows above the daemon must attribute it — notifyd overrides the
+    // claimed app with the grant file's app_id for broker peers.
+    ServiceSocket {
+        permission: "notify.post",
+        service: "notifyd",
+        path: "/run/nilos/notify.sock",
+    },
 ];
 
 /// The broker socket a granted permission unlocks, if any.
@@ -628,9 +636,16 @@ mod tests {
         assert_eq!(net.len(), 1);
         assert_eq!(net[0].service, "netd");
         assert_eq!(net[0].path, "/run/onuron/net.sock");
-        // Both read-only rows together, neither implying the other.
-        let both = broker_sockets_for(&["power.read".to_string(), "network.state".to_string()]);
-        assert_eq!(both.len(), SERVICE_SOCKETS.len());
+        // All rows together, each permission implying only its own socket.
+        let all: Vec<String> = SERVICE_SOCKETS
+            .iter()
+            .map(|s| s.permission.to_string())
+            .collect();
+        assert_eq!(broker_sockets_for(&all).len(), SERVICE_SOCKETS.len());
+        let notify = broker_sockets_for(&["notify.post".to_string()]);
+        assert_eq!(notify.len(), 1);
+        assert_eq!(notify[0].service, "notifyd");
+        assert_eq!(notify[0].path, "/run/nilos/notify.sock");
     }
 
     #[test]

@@ -93,6 +93,13 @@ APP_POWER_OK = re.compile(r"APP POWER: ok\b")
 APP_POWER_DENIED = re.compile(r"APP POWER: denied\b")
 APP_NET_OK = re.compile(r"APP NET: ok\b")
 APP_NET_DENIED = re.compile(r"APP NET: denied\b")
+APP_NOTIFY_OK = re.compile(r"APP NOTIFY: ok\b")
+APP_NOTIFY_DENIED = re.compile(r"APP NOTIFY: denied\b")
+# notifyd's own banner line for the probe post. The captured app is the
+# daemon-attributed identity: the app claims "system", the grant file
+# (ADR-0044 amendment 2) must win, so the ONLY legitimate value is the
+# probe app's id, exactly once (the denied launch must not post).
+NOTIFY_BANNER = re.compile(r"\[NOTIFY BANNER\] \[(\S+)\] Broker probe:")
 # Services nilinit starts eagerly and that write a readiness marker. Each must
 # report its own domain; a service that silently stayed in init_t would print
 # `init_t` here and fail the gate.
@@ -202,6 +209,13 @@ def parse_serial(text):
             result["app"]["net_ok"] = "ok"
         if APP_NET_DENIED.search(line):
             result["app"]["net_denied"] = "denied"
+        if APP_NOTIFY_OK.search(line):
+            result["app"]["notify_ok"] = "ok"
+        if APP_NOTIFY_DENIED.search(line):
+            result["app"]["notify_denied"] = "denied"
+        banner = NOTIFY_BANNER.search(line)
+        if banner:
+            result["app"].setdefault("notify_banners", []).append(banner.group(1))
         avc = AVC.search(line)
         if avc:
             perms = avc.group(1).split()
@@ -445,6 +459,25 @@ def main(argv=None):
                 "the ungranted app was not denied by the broker "
                 "(no 'APP NET: denied' line)"
             )
+        if app.get("notify_ok") != "ok":
+            failures.append(
+                "the granted app did not post via the broker "
+                "(no 'APP NOTIFY: ok' line)"
+            )
+        if app.get("notify_denied") != "denied":
+            failures.append(
+                "the ungranted app was not denied by the broker "
+                "(no 'APP NOTIFY: denied' line)"
+            )
+        banners = app.get("notify_banners", [])
+        if banners != ["org.onuron.appcheck"]:
+            failures.append(
+                "the probe notification was not posted exactly once under "
+                f"the grant-attributed identity (banners: {banners!r}); "
+                "the app claims 'system', so anything else means the "
+                "daemon trusted the client's claimed identity or the "
+                "denied launch posted too"
+            )
         if app.get("launch-granted") != "ok" or app.get("launch-denied") != "ok":
             failures.append("the app IPC probe launches did not both succeed as processes")
     if domains:
@@ -474,7 +507,7 @@ def main(argv=None):
     if options.require_app:
         print("[OK] a .nilax app installed and ran in nilos_app_t with an isolated uid")
     if options.require_app_ipc:
-        print("[OK] a confined app completed granted powerd and netd requests via the broker and was denied without the grants")
+        print("[OK] a confined app completed granted powerd/netd requests and an attributed notifyd post via the broker and was denied without the grants")
     return EXIT_OK
 
 

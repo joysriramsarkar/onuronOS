@@ -11,18 +11,31 @@ use nilprotocol::{Frame, MessageType};
 use std::io::{Read, Write};
 use std::path::Path;
 
-pub fn process_notification_message(store_path: &Path, raw: &str) -> Option<NotificationItem> {
+/// Parse one legacy `app|title|body` line and store it.
+///
+/// `attributed_app` is set for broker-granted app peers (ADR-0044
+/// amendment): the daemon then *overrides* whatever app the client
+/// claims with the identity from the launcher-written grant file
+/// (kernel-attested uid → `app_id`). An app therefore cannot post as
+/// "system" or as another app. Privileged static-policy clients
+/// (shell, root) pass `None` and keep their asserted identity.
+pub fn process_notification_message(
+    store_path: &Path,
+    raw: &str,
+    attributed_app: Option<&str>,
+) -> Option<NotificationItem> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     let parts: Vec<&str> = trimmed.splitn(3, '|').collect();
-    let (app, title, body) = match parts.as_slice() {
+    let (claimed, title, body) = match parts.as_slice() {
         [a, t, b] => (a.trim(), t.trim(), b.trim()),
         [t, b] => ("system", t.trim(), b.trim()),
         [b] => ("system", "System Notification", b.trim()),
         _ => return None,
     };
+    let app = attributed_app.unwrap_or(claimed);
     NotificationClient::post_to(store_path, app, title, body).ok()
 }
 
@@ -75,9 +88,31 @@ fn main() {
             for stream in listener.incoming() {
                 if let Ok(mut s) = stream {
                     // C1: only explicitly authorized peers may post banners.
-                    if !nilsd::auth::authorize_stream(&policy, "notifyd", &s) {
+                    // Broker-granted app peers (ADR-0044 amendment) post
+                    // under their grant-file identity, never a claimed one.
+                    let Some(basis) =
+                        nilsd::auth::authorize_stream_with_basis(&policy, "notifyd", &s)
+                    else {
                         continue;
-                    }
+                    };
+                    let attributed_app: Option<String> =
+                        if basis == nilsd::auth::AuthorizationBasis::AppGrant {
+                            match nilsd::auth::peer_cred(&s) {
+                                Ok(cred) => Some(
+                                    policy
+                                        .app_grant_app_id("notifyd", cred)
+                                        .unwrap_or_else(|| format!("uid:{}", cred.uid)),
+                                ),
+                                Err(e) => {
+                                    eprintln!(
+                                    "[notifyd] cannot read peer credentials for attribution: {e}"
+                                );
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        };
                     let mut head = [0u8; 4];
                     let Ok(n) = s.read(&mut head) else {
                         continue;
@@ -103,7 +138,9 @@ fn main() {
                     let mut msg = used;
                     msg.extend_from_slice(&buf[..extra]);
                     let msg = String::from_utf8_lossy(&msg);
-                    if let Some(item) = process_notification_message(&store_path, &msg) {
+                    if let Some(item) =
+                        process_notification_message(&store_path, &msg, attributed_app.as_deref())
+                    {
                         println!(
                             "[NOTIFY BANNER] [{}] {}: {}",
                             item.app, item.title, item.body
@@ -154,19 +191,31 @@ mod tests {
         let store = dir.join("notifications.json");
 
         let item1 =
-            process_notification_message(&store, "nilupd|System Update|Slot B staged").unwrap();
+            process_notification_message(&store, "nilupd|System Update|Slot B staged", None)
+                .unwrap();
         assert_eq!(item1.app, "nilupd");
         assert_eq!(item1.title, "System Update");
         assert_eq!(item1.body, "Slot B staged");
 
-        let item2 = process_notification_message(&store, "Quick Alert").unwrap();
+        let item2 = process_notification_message(&store, "Quick Alert", None).unwrap();
         assert_eq!(item2.app, "system");
         assert_eq!(item2.body, "Quick Alert");
 
-        assert!(process_notification_message(&store, "   ").is_none());
+        assert!(process_notification_message(&store, "   ", None).is_none());
+
+        // Broker attribution (ADR-0044 amendment): a granted app claiming
+        // to be "system" is stored under its grant-file identity instead.
+        let item3 = process_notification_message(
+            &store,
+            "system|Fake system notice|Body",
+            Some("org.onuron.appcheck"),
+        )
+        .unwrap();
+        assert_eq!(item3.app, "org.onuron.appcheck");
+        assert_eq!(item3.title, "Fake system notice");
 
         let all = NotificationClient::load_from(&store);
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

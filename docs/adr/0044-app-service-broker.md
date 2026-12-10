@@ -125,3 +125,26 @@ silently acting as the authorization layer, contradicting the C1 design
   boot before any service starts, so a persisted `/run` cannot carry grants
   across boots. The deterministic-uid argument now stands as a third,
   redundant layer rather than the only mitigation.
+
+## Amendment 2026-12-10 (2) — third slice: `notify.post`, daemon-side attribution
+
+- **Third row:** `notify.post` → `notifyd` at `/run/nilos/notify.sock`
+  (same three layers; SELinux target is the `notifyd_sock_t` socket type,
+  since PID 1's activation listener is setsockcreate-labelled). Unlike
+  the first two rows this permission is a *write*, so it needed one more
+  mechanism than connection admission:
+- **Attribution:** notifyd's legacy protocol lets the client assert any
+  `app` name — an app posting as "system" would be a spoof. For
+  broker-granted peers the daemon now overrides the claimed app with the
+  `app_id` the root launcher wrote into the peer's grant file, keyed by
+  the kernel-attested uid (`nilsd::IpcPolicy::app_grant_app_id`), falling
+  back to `uid:<uid>` if a grant file somehow lacks an app_id.
+  Static-policy clients (shell/root) keep their asserted identity.
+- The app-side client is strict: `nilnotify::try_post` is socket-only
+  (never writes the local store itself, unlike `post`) and succeeds only
+  on the daemon's `OK` reply, so a broker denial cannot forge a stored
+  notification. Fields containing the protocol delimiters (`|`, newline)
+  are refused client-side before sending.
+- Boot gate: granted launch posts while claiming "system"; the gate
+  asserts notifyd's banner shows `[org.onuron.appcheck]` exactly once
+  (attribution won, denied launch posted nothing), still zero AVCs.

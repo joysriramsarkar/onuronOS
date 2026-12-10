@@ -68,9 +68,10 @@ fn ensure_dev_key(key_dir: &Path) -> Result<nilpkg::Ed25519SigningKey, String> {
     Ok(key)
 }
 
-/// Broker probe permissions (ADR-0044 + amendment): the two read-only rows
-/// the boot gate proves -- battery state via powerd, network state via netd.
-const BROKER_PERMISSIONS: &[&str] = &["power.read", "network.state"];
+/// Broker probe permissions (ADR-0044 + amendments): the three rows the
+/// boot gate proves -- battery state via powerd, network state via netd,
+/// and an attributed notification post via notifyd.
+const BROKER_PERMISSIONS: &[&str] = &["power.read", "network.state", "notify.post"];
 
 /// Broker probe mode (ADR-0044): `ONURON_APP_IPC_PROBE=granted|denied` (set
 /// by nilinit from the `onuron.app_ipc_probe=1` cmdline token; bare `1` is
@@ -204,7 +205,11 @@ fn main() -> std::process::ExitCode {
             if let Err(e) = launch(
                 &executable,
                 &granted,
-                &["--power".to_string(), "--net".to_string()],
+                &[
+                    "--power".to_string(),
+                    "--net".to_string(),
+                    "--notify".to_string(),
+                ],
             ) {
                 return std::process::ExitCode::from(fail("launch-granted", e) as u8);
             }
@@ -214,11 +219,16 @@ fn main() -> std::process::ExitCode {
         }
         PowerProbe::Denied => {
             // Same installed app, same requests, NO grants issued. The app's
-            // own lines must read `APP POWER: denied ...` / `APP NET: denied ...`.
+            // own lines must read `APP POWER: denied ...` / `APP NET: denied ...`
+            // / `APP NOTIFY: denied ...`.
             if let Err(e) = launch(
                 &executable,
                 &[],
-                &["--power".to_string(), "--net".to_string()],
+                &[
+                    "--power".to_string(),
+                    "--net".to_string(),
+                    "--notify".to_string(),
+                ],
             ) {
                 return std::process::ExitCode::from(fail("launch-denied", e) as u8);
             }
