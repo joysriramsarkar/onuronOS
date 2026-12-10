@@ -89,6 +89,11 @@ How will the decision be tested or falsified?
 | [ADR-0041](./0041-selinux-enforcing-boot.md) | SELinux Enforcing Boot: Kernel Contract, Labeling Order, PID 1 | Accepted | 2026-12-09 |
 | [ADR-0042](./0042-ui-3-glass-tokens.md) | UI 3.0 “নীল-শাঁখা প্রো”: Glass Tokens, Pulse Pill, Pill Toggles & Circular Keypads | Accepted | 2026-12-09 |
 | [ADR-0043](./0043-second-sdm845-target-beryllium.md) | POCO F1 (beryllium) Second SDM845 Candidate; Generic Pipeline, Panel Variants, Append-DTB | Accepted | 2026-12-10 |
+| [ADR-0044](./0044-app-service-broker.md) | App→Service Broker: Granted Permission, Per-App UID Grant, Socket Visibility | Accepted | 2026-12-10 |
+| [ADR-0045](./0045-socket-activation-decision.md) | Socket Activation Decision: Nine Activated, Rest Deliberately Always-On | Accepted | 2026-12-10 |
+| [ADR-0046](./0046-measured-boot-design.md) | Measured/Verified Boot Design (Design Only) | Accepted | 2026-12-10 |
+| [ADR-0047](./0047-gpu-backend-decision.md) | GPU Backend: Stay on CPU wl_shm Compositing; Vulkan Remains a Stub | Accepted | 2026-12-10 |
+| [ADR-0048](./0048-tee-backed-device-secret-design.md) | TEE-Backed Device Secret Design (Design Only) | Accepted | 2026-12-10 |
 
 Do not use ADRs to silently override the canonical architecture. A decision that
 changes a fixed architectural choice requires explicit maintainer approval.

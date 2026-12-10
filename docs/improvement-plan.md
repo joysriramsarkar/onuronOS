@@ -276,7 +276,10 @@ device safely.
   separately as P0-1.6: a sandboxed app has no `/run` view and a per-app uid
   the policy does not list, so app→service IPC needs a broker (granted
   permission, per-app uid acceptance, socket visibility) plus matching
-  SELinux `connectto` rules — it is **not** covered by the shell-client proof.
+  SELinux `connectto` rules. **Update 2026-12-10:** the broker's first slice
+  is implemented (ADR-0044, P0-1.6): `power.read`→powerd with launcher-issued
+  per-uid grants enforced by nilsd at accept, boot-proven granted/denied
+  with zero AVCs (`--require-app-ipc`). Further rows are per-service work.
 
 ### C2. Sandbox escape-resistance review
 

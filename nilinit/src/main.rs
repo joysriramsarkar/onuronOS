@@ -137,6 +137,16 @@ fn mount_early_fs() {
         let _ = fs::create_dir_all("/run/onuron");
         let _ = fs::create_dir_all("/run/onuron/ready");
         let _ = fs::create_dir_all("/run/nilos"); // backward-compatibility alias
+                                                  // Socket dirs are world-traversable from the start (ADR-0044): PID 1's
+                                                  // umask 077 would otherwise make them 0700 and every daemon's connectable
+                                                  // chmod a cross-domain setattr. Authorization is peer-cred + policy.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for dir in ["/run/onuron", "/run/onuron/ready", "/run/nilos"] {
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+            }
+        }
 
         // Attach stdout/stderr to console or ttyS0
         unsafe {
@@ -853,16 +863,35 @@ fn run_app_probe_if_requested() {
     {
         return;
     }
-    match Command::new("/usr/bin/nilapp-probe").spawn() {
-        Ok(mut child) => {
-            log_info("Native app probe started (sign, install, launch)");
-            match child.wait() {
-                Ok(status) if status.success() => log_ok("Native app probe finished"),
-                Ok(status) => log_warn(&format!("Native app probe failed: {status}")),
-                Err(e) => log_warn(&format!("Native app probe could not be waited for: {e}")),
-            }
+    // ADR-0044 broker probe: forwarded as an env var (the probe reads env,
+    // and a cmdline token is the only way the harness can ask for it). The
+    // granted and denied halves run as separate processes, like the product
+    // launcher does per app launch (a second in-process sandbox launch hits
+    // supervisor-thread limits in the bring-up image).
+    let app_ipc = cmdline
+        .split_ascii_whitespace()
+        .any(|t| t == "onuron.app_ipc_probe=1");
+    let modes: &[Option<&str>] = if app_ipc {
+        &[Some("granted"), Some("denied")]
+    } else {
+        &[None]
+    };
+    for mode in modes {
+        let mut command = Command::new("/usr/bin/nilapp-probe");
+        if let Some(mode) = mode {
+            command.env("ONURON_APP_IPC_PROBE", *mode);
         }
-        Err(e) => log_warn(&format!("native app probe could not start: {e}")),
+        match command.spawn() {
+            Ok(mut child) => {
+                log_info("Native app probe started (sign, install, launch)");
+                match child.wait() {
+                    Ok(status) if status.success() => log_ok("Native app probe finished"),
+                    Ok(status) => log_warn(&format!("Native app probe failed: {status}")),
+                    Err(e) => log_warn(&format!("Native app probe could not be waited for: {e}")),
+                }
+            }
+            Err(e) => log_warn(&format!("native app probe could not start: {e}")),
+        }
     }
 }
 

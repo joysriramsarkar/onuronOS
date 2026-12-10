@@ -31,6 +31,43 @@ pub fn listen_fds() -> Vec<UnixListener> {
     listeners
 }
 
+/// Make a bound socket connectable by non-root clients (ADR-0044).
+///
+/// PID 1 runs with umask 077, so a freshly bound socket (and its parent dir)
+/// is 0700 root: a client running as uid 1000 or a per-app uid gets EACCES
+/// at `connect()` before any peer-credential check can run. The project's
+/// authorization layer is `SO_PEERCRED` + policy (and SELinux in enforcing
+/// images), not filesystem mode -- the same arrangement as D-Bus. So after
+/// bind we add world read/write on the socket file and world traverse/read
+/// on the parent directory, best-effort.
+#[cfg(unix)]
+pub fn make_socket_connectable(path: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let p = std::path::Path::new(path);
+    // Skip the chmod syscall when the mode is already sufficient: every
+    // unnecessary setattr is a potential SELinux AVC in enforcing images
+    // (PID 1 pre-creates the run dirs world-traversable, so the common case
+    // needs no syscall at all).
+    if let Some(parent) = p.parent() {
+        if let Ok(md) = std::fs::metadata(parent) {
+            let mode = md.permissions().mode();
+            if mode & 0o755 != 0o755 {
+                let _ =
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(mode | 0o755));
+            }
+        }
+    }
+    if let Ok(md) = std::fs::metadata(p) {
+        let mode = md.permissions().mode();
+        if mode & 0o666 != 0o666 {
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode | 0o666));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn make_socket_connectable(_path: &str) {}
+
 #[cfg(unix)]
 pub fn first_listener_or_bind(fallback_path: &str) -> std::io::Result<UnixListener> {
     let mut fds = listen_fds();
@@ -52,7 +89,9 @@ pub fn first_listener_or_bind(fallback_path: &str) -> std::io::Result<UnixListen
             let _ = std::fs::create_dir_all(parent);
         }
         println!("[nilsd] Binding fallback unix socket: {}", fallback_path);
-        UnixListener::bind(fallback_path)
+        let listener = UnixListener::bind(fallback_path)?;
+        make_socket_connectable(fallback_path);
+        Ok(listener)
     }
 }
 

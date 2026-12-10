@@ -24,5 +24,24 @@ fn main() {
         Err(e) => println!("APP: payload=unknown ({e})"),
     }
 
+    // Broker probe (ADR-0044): with `--power`, ask powerd through the typed
+    // nilpower client. The strict accessor is used on purpose: the infallible
+    // one would hide a broker denial behind a simulated payload. A granted
+    // launch prints `APP POWER: ok ...`; an ungranted one prints
+    // `APP POWER: denied ...` -- both are the honest outcomes the boot gate
+    // asserts.
+    if std::env::args().any(|a| a == "--power") {
+        #[cfg(unix)]
+        match nilpower::PowerClient::try_battery_info() {
+            Ok(info) => println!(
+                "APP POWER: ok simulated={} capacity={} status={}",
+                info.is_simulated, info.capacity, info.status
+            ),
+            Err(e) => println!("APP POWER: denied {e}"),
+        }
+        #[cfg(not(unix))]
+        println!("APP POWER: denied non-unix platform");
+    }
+
     println!("APP: done");
 }

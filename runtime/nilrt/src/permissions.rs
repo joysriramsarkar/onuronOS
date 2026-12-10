@@ -109,6 +109,41 @@ pub const SAFE_DEVICE_PATHS: &[&str] = &[
     "/dev/urandom",
 ];
 
+/// A granted permission that opens exactly one system-service socket to the
+/// app through the broker (ADR-0044). The launcher issues a per-uid grant
+/// file for `service`, the sandbox makes `path` visible (bind mount in
+/// rootfs mode; already visible in no-rootfs mode), and the daemon checks
+/// the kernel-attested peer uid against the grant. No permission, no
+/// visibility, no grant — three independent denials, any of which suffices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceSocket {
+    pub permission: &'static str,
+    pub service: &'static str,
+    pub path: &'static str,
+}
+
+/// The broker socket table. One row per permission-gated service socket;
+/// adding a row is a security decision and needs the matching SELinux /
+/// ipc-policy review in the same change.
+pub const SERVICE_SOCKETS: &[ServiceSocket] = &[ServiceSocket {
+    permission: "power.read",
+    service: "powerd",
+    path: "/run/onuron/power.sock",
+}];
+
+/// The broker socket a granted permission unlocks, if any.
+pub fn service_socket_for_permission(permission: &str) -> Option<&'static ServiceSocket> {
+    SERVICE_SOCKETS.iter().find(|s| s.permission == permission)
+}
+
+/// Every broker socket unlocked by a granted-permission set.
+pub fn broker_sockets_for(granted: &[String]) -> Vec<&'static ServiceSocket> {
+    SERVICE_SOCKETS
+        .iter()
+        .filter(|s| granted.iter().any(|g| g == s.permission))
+        .collect()
+}
+
 /// A per-app policy: where its private data lives and what it may do.
 #[derive(Debug, Clone)]
 pub struct AppPolicy {
@@ -567,6 +602,18 @@ mod tests {
         assert!(q
             .check_mediated_path(Path::new("/sdcard/notes.txt"), true)
             .is_allowed());
+    }
+
+    #[test]
+    fn broker_sockets_follow_granted_permissions_only() {
+        assert!(broker_sockets_for(&[]).is_empty());
+        assert!(broker_sockets_for(&["camera".to_string()]).is_empty());
+        let granted = broker_sockets_for(&["power.read".to_string()]);
+        assert_eq!(granted.len(), 1);
+        assert_eq!(granted[0].service, "powerd");
+        assert_eq!(granted[0].path, "/run/onuron/power.sock");
+        assert!(service_socket_for_permission("power.read").is_some());
+        assert!(service_socket_for_permission("power.write").is_none());
     }
 
     #[test]

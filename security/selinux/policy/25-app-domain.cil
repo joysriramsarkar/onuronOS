@@ -106,3 +106,19 @@
 (allow nilos_app_t devnull_t (chr_file (read write open getattr)))
 ;; The sandbox drops to a per-app uid; the app owns nothing it needs to set.
 (allow nilos_app_t self (process (sigchld signal getsched setsched)))
+;; Broker service sockets (ADR-0044): a *granted* permission makes the socket
+;; visible and lets the daemon's per-uid grant check pass; SELinux scopes the
+;; domain-level connect. This is deliberately coarse (every nilos_app_t app
+;; may connectto powerd_t): the per-app decision is the launcher-issued grant
+;; file checked by nilsd against the kernel-attested uid, plus socket
+;; visibility in the sandbox. Per-app domains/MCS would tighten this later.
+(allow nilos_app_t powerd_t (unix_stream_socket (connectto)))
+(allow nilos_app_t tmpfs_t (dir (search getattr read)))
+(allow nilos_app_t tmpfs_t (sock_file (write getattr open)))
+(allow nilos_app_t nilos_run_t (dir (search getattr read)))
+;; Creating the client end of a broker connection is the app's own socket.
+(allow nilos_app_t self (unix_stream_socket (create connect getattr read write getopt setopt shutdown)))
+;; Bind-mounting a broker socket file into the sandbox: the kernel checks
+;; mounton on the sock_file (the class declares it since ADR-0044; without
+;; the permission in the class the check is an unconditional denial).
+(allow init_t tmpfs_t (sock_file (mounton)))

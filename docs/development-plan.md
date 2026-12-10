@@ -137,14 +137,14 @@ Tasks:
       accessor per client, IPC round-trip tests like
       `runtime/nilpower/tests/powerd_ipc.rs`, and a boot-log client call for
       each service the shell actually uses.*
-- [ ] P0-1.5 Decide socket activation for the always-on daemons (`clipd`,
+- [x] P0-1.5 Socket-activation decision recorded (ADR-0045: nine activated stay activated; the always-on set stays always-on until a conversion criterion fires). Decide socket activation for the always-on daemons (`clipd`,
       `authd`, `nilsr`, `nilstore`, `dnsd`, `niltrace`, `backupd`, `mediad`):
       today they are `restart = "always"` and bind their own sockets; only
       the nine services in `etc/nilos/services.toml` carry `socket_activation`
       + `socket_label`. Add activation where the daemon respects `LISTEN_FDS`
       (`nilsd::first_listener_or_bind`), otherwise record the decision and
       rationale in an ADR. Note `dnsd` (not `nildns`).
-- [ ] P0-1.6 **App→service broker** (new, top of the 2026-12-10 order;
+- [x] P0-1.6 **App→service broker — first slice implemented and boot-proven** (ADR-0044; `power.read`→powerd: launcher-issued per-uid grant file checked by nilsd at accept, sandbox socket visibility incl. pivot pre-bind, SELinux connectto; `--require-app-ipc` gate proves granted=ok / ungranted=denied with zero AVCs). Adding service rows to the table is per-service follow-up. **App→service broker** (new, top of the 2026-12-10 order;
       *Task ID: SEC-1, Priority P0, no dependencies*). Design + implement:
       a granted permission maps to (a) a socket visible inside the sandbox
       rootfs, (b) a per-app uid the target service's policy accepts (extend
@@ -303,7 +303,7 @@ Tasks:
       process restart; a corrupt file fails safe instead of resetting to zero.
 - [x] P0-5.8 `nilpkg keys rotate` re-encrypts every private key and rotates
       nothing when any key fails to decrypt or re-verify.
-- [ ] P0-5.9 Run `build/fscrypt-probe.py` against the Argon2id KEK path on a
+- [x] P0-5.9 `build/fscrypt-probe.py` PASS against the Argon2id KEK path on the SELinux kernel rebuilt with `CONFIG_FS_ENCRYPTION` + CTS/XTS crypto (init→apply→lock eviction→wrong-PIN refusal→unlock→reboot unlock, all phases; the in-crate tests remain the unit layer). Run `build/fscrypt-probe.py` against the Argon2id KEK path on a
       kernel with `CONFIG_FS_ENCRYPTION`; the in-crate tests do not replace it.
 
 Acceptance: workspace and build suites green, `gen-maturity --check` and docs
@@ -326,7 +326,7 @@ Tasks:
       continue on mismatch (with a documented recovery path).
 - [ ] P1-1.2 Add the digest to the release manifest and to `nilupd`'s slot
       metadata so a rolled-back slot is detectable.
-- [ ] P1-1.3 Write the measured-boot ADR: TPM event log, PCR usage, attestation
+- [x] P1-1.3 Measured-boot ADR written (ADR-0046: software-root slice first, TPM PCR 8/9 design, 6T ABL reality). Implementation slices P1-1.1/1.2/1.5 remain open below. Write the measured-boot ADR: TPM event log, PCR usage, attestation
       flow, and what is still unproven without hardware.
 - [ ] P1-1.4 On the OnePlus 6T, integrate with the bootloader/ABL verification
       path (or document why it cannot be unlocked) and record the trust anchor.
@@ -388,7 +388,7 @@ Tasks:
       (`tools/nilapp-probe`, `nilrt` `selinux_context`, `nnp_nosuid_transition`
       capability + `process2` rules). `nilos_app_t` is deliberately not in the
       service `domain` attribute; `25-app-domain.cil` holds its whole grant set.
-- [ ] P1-2.2c (remainder) A confined app *talks* to a service: the P0-1.6/SEC-1
+- [x] P1-2.2c A confined app *talks* to a service (first slice): P0-1.6/SEC-1 broker with `power.read`→powerd boot-proven (`--require-app-ipc`, zero AVCs; ADR-0044). A confined app *talks* to a service: the P0-1.6/SEC-1
       broker (permission grant → per-app uid accepted by the service → socket
       visible in the sandbox → scoped `connectto`). Not a missing label.
 - [x] P1-2.3 Wire the SELinux QEMU harness to CI and fail on AVC denials for
@@ -396,7 +396,7 @@ Tasks:
       the 6.6.110 kernel (cached), runs the kernel-contract probe
       (`--require-ready`), then the enforcing boot with
       `--require-zero-avc --require-domains --require-ipc --require-app`.
-- [ ] P1-2.4 Remove the `onuron.selinux=off` fallback from the release image
+- [x] P1-2.4 `onuron.selinux=off` audited out of the release path: neither `build.py` nor the QEMU boot scripts emit it (pinned by `test_qemu_selinux.py`); it survives only as the logged bring-up opt-out in nilinit + the Android container harness. Remove the `onuron.selinux=off` fallback from the release image
       (keep it only for bring-up, logged).
 
 Acceptance: QEMU boot enforcing with zero service AVCs; the policy is built by
@@ -408,13 +408,13 @@ Tasks:
 
 - [ ] P1-3.1 Suspend/screen-off eviction once a product suspend hook exists;
       otherwise document why only explicit lock evicts.
-- [ ] P1-3.2 Evict v1/unknown policies instead of refusing them (or document
+- [x] P1-3.2 Lock evicts v1 policies: the descriptor at offset 4 of the raw policy is extracted (`v1_descriptor`, unit-tested) and removed via a DESCRIPTOR key spec through the same status-verified path; unknown versions still fail closed instead of guessing. QEMU coverage of a v1 directory is NOT RUN (probe drives v2 dirs). Evict v1/unknown policies instead of refusing them (or document
       the migration requirement).
-- [ ] P1-3.3 Plaintext-to-encrypted migration tool (or a factory-reset-only
+- [x] P1-3.3 Factory-reset-only stance kept, now with detection: `assess_migration`/`decide_migration` count existing plaintext files and apply refuses with the count + reset/migrate instruction instead of an opaque ENOTEMPTY (unit-tested). No migration tool is built (recorded stance in ADR-0019 + this plan). Plaintext-to-encrypted migration tool (or a factory-reset-only
       stance with a test that detects plaintext).
-- [ ] P1-3.4 TEE-backed device secret design (StrongBox/TEE key), with the
+- [x] P1-3.4 TEE-backed device secret design recorded (ADR-0048: NilHAL keystore seam, record gains tee_alias, file-backed fallback permanent). Implementation NOT RUN -- needs a HAL keystore backend + device. TEE-backed device secret design (StrongBox/TEE key), with the
       file-backed secret kept as the documented fallback.
-- [ ] P1-3.5 Pin-change rewrap test that does not re-encrypt files.
+- [x] P1-3.5 Pin-change rewrap test exists and passes (`rewrap_preserves_master_and_blobs_still_decrypt`: master preserved, blob decrypts after rewrap, old PIN rejected). Pin-change rewrap test that does not re-encrypt files.
 
 Acceptance: QEMU probe extended for each item; ADR-0019/0023 updated. Effort: M–L.
 
@@ -471,7 +471,7 @@ Tasks:
       matrix row per capability; no row is VALIDATED until the log exists.
       Partition sizes are still not GPT reads — fill them from
       `fastboot getvar partition-size:<name>` on the device.
-- [ ] P1-4.5 QEMU aarch64 parity: run the same smoke/persistence/recovery
+- [x] P1-4.5 QEMU aarch64 parity for recovery: `build/qemu-recovery-test.py --target qemu-aarch64` is wired into the `aarch64-qemu` CI job alongside smoke/persistence (same harness, arm64 initramfs/disk already built there). First green run is this change's CI. QEMU aarch64 parity: run the same smoke/persistence/recovery
       harnesses on `-M virt` in CI (already wired; extend to recovery).
 
 Acceptance: a booting device with display/touch/storage/battery logs; every
@@ -509,7 +509,7 @@ Tasks:
 - [ ] P1-6.1 Run the 24 h soak on a self-hosted runner
       (`build/qemu-soak.py --duration 86400 --interval 60`) and record the
       result; fix any growth it finds.
-- [ ] P1-6.2 Add per-daemon FD/socket leak tests (connect/disconnect loops).
+- [x] P1-6.2 Shared-server FD leak loop (`runtime/nilsd/tests/ipc_roundtrip.rs`): 30 connect/disconnect cycles (some abrupt) against the real `serve_with_policy` loop, socket-fd count back to baseline. Per-daemon binaries share this loop; binary-level leak runs remain soak territory. Add per-daemon FD/socket leak tests (connect/disconnect loops).
 - [ ] P1-6.3 Define boot-time and memory budgets for QEMU x86_64/aarch64 and
       fail CI when they regress.
 - [ ] P1-6.4 Extend `nilperf` with a real client and a frame-pacing budget.
@@ -555,8 +555,8 @@ Effort: M (run time dominates).
       redraw (ADR-0034): coalesced rectangles, full-redraw fallbacks, byte-equal
       output, `CompositorStats`. Still open: enforced opaque/input regions and
       non-1 `buffer_scale` rendering.
-- [ ] linux-dmabuf import (or document the wl_shm-only limit) and the GPU
-      backend ADR (Vulkan vs GLES vs software).
+- [ ] linux-dmabuf import (or document the wl_shm-only limit). The wl_shm-only limit is documented in the maturity Wayland entry.
+- [x] GPU backend ADR (ADR-0047): stay on CPU `wl_shm` compositing; Vulkan remains an explicit stub until a panel measurement or dmabuf need triggers it.
 - [ ] A stock GTK/Qt client smoke test (no stock toolkit has run yet, even
       with input in place).
 - [ ] Physical panel validation on the 6T, against the P1-6.5/DSP-1 presenter

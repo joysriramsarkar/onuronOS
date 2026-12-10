@@ -161,7 +161,7 @@ pub fn plan_sandbox_mounts(config: &SandboxConfig) -> Vec<SandboxMount> {
         ("sysfs", "sysfs")
     };
 
-    vec![
+    let mut mounts = vec![
         SandboxMount {
             target: "/proc".to_string(),
             source: "proc".to_string(),
@@ -196,7 +196,36 @@ pub fn plan_sandbox_mounts(config: &SandboxConfig) -> Vec<SandboxMount> {
             flags: secure_fs(false, true),
             fatal: true,
         },
-    ]
+    ];
+
+    // Broker service sockets (ADR-0044): a granted permission makes exactly
+    // that service socket visible inside the sandbox. In no-rootfs mode the
+    // host /run is already visible, but the bind keeps the contract uniform
+    // (and fails soft when the daemon is down). In pivot_root mode the bind
+    // happens pre-pivot in setup_rootfs instead, because after the pivot the
+    // host path no longer exists -- so the plan only adds entries when this
+    // launch will not pivot (empty or nonexistent rootfs).
+    let will_pivot = !config.rootfs.is_empty() && std::path::Path::new(&config.rootfs).is_dir();
+    if !will_pivot {
+        for socket in crate::permissions::broker_sockets_for(&config.permissions) {
+            mounts.push(SandboxMount {
+                target: socket.path.to_string(),
+                source: socket.path.to_string(),
+                fstype: None,
+                flags: MountFlags {
+                    read_only: false,
+                    no_suid: true,
+                    no_dev: true,
+                    no_exec: true,
+                    bind: true,
+                },
+                // Best effort: a down daemon must not break the launch; the
+                // client's connect then fails honestly (ENOENT/refused).
+                fatal: false,
+            });
+        }
+    }
+    mounts
 }
 
 /// Launch `cmd` inside the sandbox and return once it exits, discarding its
@@ -222,6 +251,10 @@ pub struct SandboxedChild {
     helper: std::process::Child,
     app_pid: u32,
     waited: bool,
+    /// Broker grants issued for this app (ADR-0044). Field drop order runs
+    /// after `Drop::drop` (which kills/reaps the helper), so grants are
+    /// revoked only once the app is gone.
+    broker_guard: Option<crate::lifecycle::BrokerGrantGuard>,
 }
 
 impl SandboxedChild {
@@ -230,7 +263,12 @@ impl SandboxedChild {
             helper,
             app_pid,
             waited: false,
+            broker_guard: None,
         }
+    }
+
+    pub(crate) fn set_broker_guard(&mut self, guard: crate::lifecycle::BrokerGrantGuard) {
+        self.broker_guard = Some(guard);
     }
 
     pub fn id(&self) -> u32 {
@@ -1095,6 +1133,37 @@ fn setup_rootfs(config: &SandboxConfig) -> std::io::Result<()> {
             nix::mount::MsFlags::MS_REC | nix::mount::MsFlags::MS_BIND,
             None::<&str>,
         )?;
+        // Broker service sockets (ADR-0044) must be bound *before* the pivot:
+        // afterwards the host socket path no longer exists inside the new
+        // root. Best effort per socket -- a down daemon leaves the app with
+        // an honest ENOENT at connect time, not a failed launch.
+        for socket in crate::permissions::broker_sockets_for(&config.permissions) {
+            let host_path = socket.path;
+            if std::fs::metadata(host_path).is_err() {
+                eprintln!(
+                    "[nilrt:sandbox] broker socket {host_path} not present; app will see it as unavailable"
+                );
+                continue;
+            }
+            let guest_target = format!("{}{}", config.rootfs, host_path);
+            if let Some(parent) = std::path::Path::new(&guest_target).parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if !std::path::Path::new(&guest_target).exists() {
+                let _ = fs::File::create(&guest_target);
+            }
+            if let Err(e) = nix::mount::mount(
+                Some(host_path),
+                guest_target.as_str(),
+                None::<&str>,
+                nix::mount::MsFlags::MS_BIND,
+                None::<&str>,
+            ) {
+                eprintln!(
+                    "[nilrt:sandbox] broker socket bind {host_path} -> {guest_target} failed (continuing): {e}"
+                );
+            }
+        }
         pivot_root(config.rootfs.as_str(), put_old.as_str()).map_err(nix_err)?;
         std::env::set_current_dir("/")?;
         nix::mount::umount2("/.nilrt-old-root", nix::mount::MntFlags::MNT_DETACH).map_err(|e| {
@@ -1131,7 +1200,43 @@ fn apply_mount_plan(mounts: &[SandboxMount]) -> std::io::Result<()> {
         if let Some(parent) = std::path::Path::new(&m.target).parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if std::fs::create_dir_all(&m.target).is_err() && std::fs::metadata(&m.target).is_err() {
+        // Bind-mounting a *file* (a service socket) needs a file mountpoint,
+        // not the directory the generic path below would create.
+        let bind_file_target = m.flags.bind && {
+            match std::fs::metadata(&m.source) {
+                Ok(md) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::FileTypeExt;
+                        md.is_file() || md.file_type().is_socket()
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        md.is_file()
+                    }
+                }
+                Err(_) => false,
+            }
+        };
+        if bind_file_target && !std::path::Path::new(&m.target).exists() {
+            if let Err(e) = std::fs::File::create(&m.target) {
+                if m.fatal {
+                    return Err(std::io::Error::other(format!(
+                        "[nilrt:sandbox] cannot create mount point file {}: {e}",
+                        m.target
+                    )));
+                }
+                eprintln!(
+                    "[nilrt:sandbox] skipping optional mount {}: cannot create mount point file ({e})",
+                    m.target
+                );
+                continue;
+            }
+        }
+        if !bind_file_target
+            && std::fs::create_dir_all(&m.target).is_err()
+            && std::fs::metadata(&m.target).is_err()
+        {
             if m.fatal {
                 return Err(std::io::Error::other(format!(
                     "[nilrt:sandbox] cannot create mount point {}",

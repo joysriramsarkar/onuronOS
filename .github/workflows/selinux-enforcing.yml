@@ -19,6 +19,8 @@ on:
       - "security/selinux/**"
       - "tools/nilselinux/**"
       - "tools/nilipcprobe/**"
+      - "tools/nilapp-probe/**"
+      - "apps/**"
       - "etc/nilos/services.toml"
       - "nilinit/**"
       - "services/**"
@@ -35,6 +37,8 @@ on:
       - "security/selinux/**"
       - "tools/nilselinux/**"
       - "tools/nilipcprobe/**"
+      - "tools/nilapp-probe/**"
+      - "apps/**"
       - "etc/nilos/services.toml"
       - "nilinit/**"
       - "services/**"
@@ -86,4 +90,4 @@ jobs:
           python3 build/mkinitramfs.py
 
       - name: Enforcing boot with zero AVC denials
-        run: python3 build/qemu-selinux-test.py --kernel "$HOME/kbuild/selinux/bzImage" --require-zero-avc --require-domains --require-ipc --require-app
+        run: python3 build/qemu-selinux-test.py --kernel "$HOME/kbuild/selinux/bzImage" --require-zero-avc --require-domains --require-ipc --require-app --require-app-ipc

@@ -80,6 +80,9 @@ impl SocketActivationManager {
                 }
             }
             let listener = bound?;
+            // PID 1's umask makes the socket 0700 root; peer-cred policy (not
+            // DAC mode) is the authorization layer (ADR-0044).
+            nilsd::make_socket_connectable(socket_path);
             listener.set_nonblocking(true)?;
             self.paths
                 .insert(service_name.to_string(), socket_path.to_string());

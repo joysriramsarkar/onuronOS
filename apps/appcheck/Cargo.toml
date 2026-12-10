@@ -6,6 +6,7 @@ description = "Headless native app payload used to verify the .nilax install/lau
 license = "AGPL-3.0-or-later"
 
 [dependencies]
+nilpower = { path = "../../runtime/nilpower" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
