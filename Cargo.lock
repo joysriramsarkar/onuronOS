@@ -1336,6 +1336,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nilbt"
+version = "0.1.0"
+dependencies = [
+ "nilprotocol",
+]
+
+[[package]]
 name = "nilbus"
 version = "0.1.0"
 dependencies = [
@@ -1475,6 +1482,13 @@ dependencies = [
  "nilsd",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "nilphone"
+version = "0.1.0"
+dependencies = [
+ "nilprotocol",
 ]
 
 [[package]]

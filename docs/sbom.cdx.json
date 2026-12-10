@@ -1602,6 +1602,13 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:cargo/nilbt@0.1.0",
+      "name": "nilbt",
+      "purl": "pkg:cargo/nilbt@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
       "bom-ref": "pkg:cargo/nilbus@0.1.0",
       "name": "nilbus",
       "purl": "pkg:cargo/nilbus@0.1.0",
@@ -1696,6 +1703,13 @@
       "bom-ref": "pkg:cargo/nilperf@0.1.0",
       "name": "nilperf",
       "purl": "pkg:cargo/nilperf@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/nilphone@0.1.0",
+      "name": "nilphone",
+      "purl": "pkg:cargo/nilphone@0.1.0",
       "type": "library",
       "version": "0.1.0"
     },

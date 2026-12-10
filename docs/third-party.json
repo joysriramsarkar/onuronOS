@@ -1633,6 +1633,16 @@
       "license": "AGPL-3.0-only",
       "license_file": null,
       "license_source": "repository LICENSE (AGPL-3.0-only); Cargo.toml declares no license",
+      "name": "nilbt",
+      "repository": null,
+      "source": null,
+      "version": "0.1.0",
+      "workspace": true
+    },
+    {
+      "license": "AGPL-3.0-only",
+      "license_file": null,
+      "license_source": "repository LICENSE (AGPL-3.0-only); Cargo.toml declares no license",
       "name": "nilbus",
       "repository": null,
       "source": null,
@@ -1764,6 +1774,16 @@
       "license_file": null,
       "license_source": "repository LICENSE (AGPL-3.0-only); Cargo.toml declares no license",
       "name": "nilperf",
+      "repository": null,
+      "source": null,
+      "version": "0.1.0",
+      "workspace": true
+    },
+    {
+      "license": "AGPL-3.0-only",
+      "license_file": null,
+      "license_source": "repository LICENSE (AGPL-3.0-only); Cargo.toml declares no license",
+      "name": "nilphone",
       "repository": null,
       "source": null,
       "version": "0.1.0",
@@ -3843,11 +3863,11 @@
   "summary": {
     "assets": 14,
     "non_rust_components": 7,
-    "rust_packages": 363,
+    "rust_packages": 365,
     "third_party_packages": 273,
     "unknown_licenses": 0,
     "vendored_sources": 7,
-    "workspace_packages": 90
+    "workspace_packages": 92
   },
   "unknown_licenses": [],
   "vendored_sources": [

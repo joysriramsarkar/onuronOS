@@ -554,6 +554,27 @@ pub struct BtStatePayload {
     pub address: String,
     pub discovering: bool,
     pub connected_devices: Vec<BtDevicePayload>,
+    /// True when no real Bluetooth adapter backs this state (the daemon's
+    /// software fallback). `#[serde(default)]` keeps payloads written
+    /// before this field existed parseable.
+    #[serde(default)]
+    pub is_simulated: bool,
+}
+
+impl Default for BtStatePayload {
+    /// Pessimistic placeholder for "adapter state unknown": disabled, no
+    /// devices. Typed clients return this (flagged simulated) when btd is
+    /// unreachable, so a UI never mistakes "no daemon" for a real adapter.
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            adapter_name: String::new(),
+            address: String::new(),
+            discovering: false,
+            connected_devices: Vec::new(),
+            is_simulated: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -613,6 +634,30 @@ pub struct TelephonyStatePayload {
     pub network_type: String,
     pub active_calls: Vec<TelephonyCallPayload>,
     pub unread_sms_count: usize,
+    /// True when no real modem/SIM backs this state (the daemon's
+    /// software fallback). `#[serde(default)]` keeps payloads written
+    /// before this field existed parseable.
+    #[serde(default)]
+    pub is_simulated: bool,
+}
+
+impl Default for TelephonyStatePayload {
+    /// Pessimistic placeholder for "telephony state unknown": no SIM, no
+    /// signal, no calls. Typed clients return this (flagged simulated)
+    /// when telephonyd is unreachable.
+    fn default() -> Self {
+        Self {
+            sim_ready: false,
+            carrier: String::new(),
+            phone_number: None,
+            signal_bars: 0,
+            radio_state: "unknown".to_string(),
+            network_type: String::new(),
+            active_calls: Vec::new(),
+            unread_sms_count: 0,
+            is_simulated: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1039,6 +1084,7 @@ mod tests {
                 connected: true,
                 paired: true,
             }],
+            is_simulated: false,
         };
         let frame =
             Frame::with_json(MessageType::BtStateInfo, 999, &payload).expect("frame with json");
@@ -1062,6 +1108,7 @@ mod tests {
                 duration_secs: 42,
             }],
             unread_sms_count: 2,
+            is_simulated: false,
         };
         let frame = Frame::with_json(MessageType::TelephonyStateInfo, 1001, &payload)
             .expect("frame with json");

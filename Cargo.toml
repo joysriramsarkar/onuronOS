@@ -46,6 +46,8 @@ members = [
   "runtime/nilaudio",
   "runtime/nilpower",
   "runtime/nilnet",
+  "runtime/nilphone",
+  "runtime/nilbt",
   "runtime/nilweb",
   "runtime/nilmsg",
   "runtime/nilauth",
