@@ -13,6 +13,7 @@ contract, and nothing about Android UI.
 | `container-boot-test.py` | Boots the real initramfs and lets **nilinit** run the launch through a supervised service, asserting the same facts plus "boot completed" and the degraded-isolation warning. Needs Linux + QEMU, exits 77 otherwise. |
 | `container-android-boot-test.py` | Same supervision, but the container layout is a **real** extracted Android userspace (system+vendor images) instead of the stub. Reports how far Android init gets; exit 0 only if its first-stage banner appears. Bring-up only: boots with kernel `selinux=0` (bootstrap-in-`init_t` is denied symlink creation by the host policy — measured AVC). See `docs/evidence/android/container-android-boot.md`. |
 | `extract-image.py` | Unpacks a Waydroid/Lineage OTA zip (sparse or raw ext4 `.img`) to a tree via sparse→raw conversion + `debugfs rdump`. No root needed. |
+| `container-launcher.c` | Diagnostic front-end baked as rootfs `/init` with `--diagnostic-launcher`: probes the container environment, then execs Android init. Test scaffolding only. |
 | `cpio_newc.py` | cpio reader/writer so the harness can merge entries into an initramfs without the `cpio` tool. |
 | `build-binderfs-kernel.sh` | Builds a small x86_64 kernel (`CONFIG_ANDROID_BINDERFS=y`, no modules, no debug info) for the probe. Needed because the repo's pinned QEMU kernel has no binderfs. |
 | `../binderfs-probe.py` | Harness: compiles the probe, writes the initramfs itself (newc cpio + gzip), boots QEMU, parses the verdict. |

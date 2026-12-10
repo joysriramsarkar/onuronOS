@@ -82,12 +82,63 @@ What this proves, narrowly:
 4. Bootstrap gained symlink copying (it previously skipped links
    silently) and `--tmpfs-mb=N` sizing; copy start/done now logged.
 
+## Third run (2026-12-10): banner, second stage, binder — root causes found
+
+Two further root causes hid behind the first attempt's 129, found by
+bisecting Android init directly as guest PID 1 (diagnostic launcher,
+same trees):
+
+1. **Guest RAM wall.** At 4 GiB the kernel initramfs unpacker stops
+   mid-archive (~1.8 GiB of ramfs: the compressed initrd buffer plus
+   unpacked files exceed guest RAM) and boots a *partial* rootfs —
+   the vendor block never lands, silently. At 8 GiB the same archive
+   unpacks fully. The harness now defaults to 8192 MiB. (This also
+   explains the earliest runs: vendor bind source was incomplete.)
+2. **`/dev` tmpfs must not carry MS_NODEV.** Bisect matrix (direct
+   PID 1, launcher variants): plain `/dev` dir → banner + second
+   stage; RO sysfs pre-mounted → fine; tmpfs `/dev` **with** MS_NODEV
+   (empty or populated, parent- or child-ordered) → instant silent
+   death (shim sees SIGHUP, exit 129); tmpfs `/dev` with MS_NOSUID
+   only → banner + second stage. Waydroid's LXC config mounts the
+   same tmpfs with `nosuid` and no `nodev` — deliberate.
+   Related measured trap: first-stage init creates
+   kmsg/random/urandom itself; pre-creating them (on devtmpfs or
+   tmpfs) makes its mknod fail EEXIST, which it counts as
+   first-stage errors and aborts. So nilandroidd pre-creates only
+   null/zero/full + binder binds, never kmsg/random/urandom.
+
+With the plan fixed (tmpfs `/dev` without NODEV; node creation
+limited to null/zero/full + binder binds; harness launches
+`--no-copy` from the baked layout instead of copying 2.4 GiB under
+emulation), the supervised container run reaches:
+
+```
+init: init first stage started!
+init: init second stage started!
+binder: <pid>:<pid> cannot find target node   (driver transactions flowing)
+init: starting service 'zygote'...
+init: Created socket '/dev/socket/zygote', mode 660, user 0, group 1000
+```
+
+i.e. binder devices are visible and the driver is serving
+transactions; servicemanager no longer aborts on open. Init exits
+129 at ~119 s guest time after zygote starts (its trailing log
+lines are lost to printk ratelimiting on the serial console —
+1580 lines suppressed — so the final fatal trigger is not yet
+named). This is Android *init* running under nilinit supervision:
+no framework boot completion, no SurfaceFlinger, no APK, graphics
+absent (vendor HALs fail on missing display devices as expected).
+
 ## What remains open (next steps, in order)
 
-- Device nodes in the container: binder/null/etc. now created (second
-  run below); whether they stay visible across Android init's own
-  devtmpfs mount is the open product question, as is any kmsg
-  exposure beyond the bring-up gate (ADR-0017 step 3+).
+- Device nodes in the container: SOLVED for binder/null/etc.
+  (third run above): tmpfs `/dev` without MS_NODEV, init creates
+  kmsg/random/urandom itself, binder binds stay visible.
+- Why init exits 129 after zygote starts (~119 s guest): trailing
+  lines are printk-ratelimited on serial. Next: raise visibility
+  (printk_ratelimit=0 via diagnostic launcher, or logd once it
+  starts) and name the fatal; then zygote/framework bring-up
+  (graphics HAL absence will dominate).
 - Why init exits 129 needs its logs: with a kmsg node (if decided) or a
   logd socket, the first-stage failure reason becomes visible.
 
@@ -108,12 +159,9 @@ verified with a standalone guest probe in initial/cloned/user
 namespaces), the kmsg warning fires, Android linker+init still
 execute, and init still exits 129 before any banner — and still
 nothing reaches the serial log even with the kmsg node created
-before exec. Leading hypothesis (unproven): first-stage init mounts
-devtmpfs over `/dev`, hiding the tmpfs nodes (kmsg and binder binds
-alike) before it logs or opens binder. Visible next step: establish
-node visibility across init's own devtmpfs mount (Waydroid/LXC solve
-this in their launch ordering); until then no init log channel
-exists to name the 129 cause.
+before exec. (Hypothesis at the time — wrong; superseded by the
+third run below: init reuses a pre-mounted tmpfs `/dev`, and the
+killers were MS_NODEV on that tmpfs and the 4 GiB unpack wall.)
 - `user namespaces unavailable; container runs with HOST ROOT` — the
   degraded bring-up mode was required (initramfs-root chroot refuses
   userns creation; see `build/android/README.md`). A real-rootfs image

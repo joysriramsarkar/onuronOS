@@ -22,7 +22,16 @@ cannot run it (not a pass).
 Usage:
   python3 build/android/container-android-boot-test.py \
       --kernel ~/kbuild-binderfs/bzImage \
-      --system-dir ~/android-img/system --vendor-dir ~/android-img/vendor
+      --rootfs-dir ~/android-img/system \
+      --system-dir ~/android-img/system/system \
+      --vendor-dir ~/android-img/vendor
+
+`--rootfs-dir` is the extracted image *root* (the tree containing
+`init`, `debug_ramdisk`, `second_stage_resources`, ...). A hand-made
+skeleton rootfs is not enough: first-stage init aborts when its
+expected root dirs are missing (measured directly as guest PID 1).
+The image's own `system/`/`vendor/` subtrees are pruned from the
+rootfs walk — the bind mounts provide them.
 """
 import argparse
 import gzip
@@ -48,34 +57,19 @@ EXIT_OK = 0
 EXIT_FAIL = 1
 EXIT_SKIP = 77
 
-# Rootfs skeleton dirs Android init expects to find (it creates more).
-ROOTFS_DIRS = [
-    "",
-    "system",
-    "system/bin",
-    "vendor",
-    "product",
-    "system_ext",
-    "data",
-    "cache",
-    "dev",
-    "proc",
-    "sys",
-    "tmp",
-    "mnt",
-    "apex",
-    "metadata",
-    "etc",
-    "sbin",
-]
+# Rootfs entries pruned from the image-root walk: provided by the
+# /system and /vendor bind mounts (and their symlinks) at launch.
+ROOTFS_PRUNE = {"system", "vendor", "product", "system_ext"}
 
 
-def tree_entries(src_dir):
+def tree_entries(src_dir, prune_top=()):
     """cpio entries for a whole extracted image tree (files/dirs/symlinks)."""
     entries = []
     for dirpath, dirnames, filenames in os.walk(src_dir):
         dirnames.sort()
         rel = os.path.relpath(dirpath, src_dir)
+        if rel == ".":
+            dirnames[:] = [d for d in dirnames if d not in prune_top]
         for name in sorted(dirnames + filenames):
             full = os.path.join(dirpath, name)
             arc = name if rel == "." else f"{rel}/{name}"
@@ -93,7 +87,7 @@ def tree_entries(src_dir):
     return entries
 
 
-def android_entries(system_dir, vendor_dir, bootstrap_bytes, services_text):
+def android_entries(rootfs_dir, system_dir, vendor_dir, bootstrap_bytes, services_text, diagnostic_launcher=False):
     # Parent dirs must exist as entries: the kernel initramfs unpacker
     # aborts the whole unpack at the first entry whose parent is missing
     # (measured: no error line, base system boots, tail entries absent).
@@ -101,18 +95,29 @@ def android_entries(system_dir, vendor_dir, bootstrap_bytes, services_text):
         cpio_newc.dir_entry(STUB_BASE),
         cpio_newc.dir_entry(f"{STUB_BASE}/system"),
         cpio_newc.dir_entry(f"{STUB_BASE}/vendor"),
+        cpio_newc.dir_entry(f"{STUB_BASE}/rootfs"),
     ]
-    base = f"{STUB_BASE}/rootfs"
-    for d in ROOTFS_DIRS:
-        entries.append(cpio_newc.dir_entry(f"{base}/{d}" if d else base))
-    # Host-side probe in nilandroidd needs an executable init file under
-    # rootfs; Android's real init is /system/bin/init, bind-mounted later.
-    # Ship a copy at rootfs/init (the interpreter resolves inside the
-    # container from the /system bind mount).
-    with open(os.path.join(system_dir, "bin", "init"), "rb") as handle:
-        init_body = handle.read()
-    entries.append(cpio_newc.file_entry(f"{base}/init", init_body, 0o100755))
-    entries.append(cpio_newc.symlink_entry(f"{base}/system/bin/init", "/system/bin/init"))
+    # Real image root as the container rootfs (pruned of the subtrees
+    # the bind mounts provide). Its `init` symlink is replaced by a
+    # file copy: nilandroidd's host-side probe needs an executable
+    # init under rootfs, and the interpreter resolves inside the
+    # container from the /system bind mount.
+    for name, mode, body in tree_entries(rootfs_dir, prune_top=ROOTFS_PRUNE):
+        if name == "init":
+            continue
+        entries.append((f"{STUB_BASE}/rootfs/{name}", mode, body))
+    if diagnostic_launcher:
+        # /init is a diagnostic front-end that probes then execs init.
+        launcher_src = os.path.join(HERE, "container-launcher.c")
+        with tempfile.TemporaryDirectory(prefix="onuron-launcher-") as td:
+            launcher_bin = os.path.join(td, "container-launcher")
+            subprocess.run(["gcc", "-static", "-O2", "-o", launcher_bin, launcher_src], check=True)
+            with open(launcher_bin, "rb") as handle:
+                init_body = handle.read()
+    else:
+        with open(os.path.join(system_dir, "bin", "init"), "rb") as handle:
+            init_body = handle.read()
+    entries.append(cpio_newc.file_entry(f"{STUB_BASE}/rootfs/init", init_body, 0o100755))
     entries.append(cpio_newc.dir_entry(f"{STUB_BASE}/data"))
     entries.append(cpio_newc.file_entry("usr/bin/container-bootstrap", bootstrap_bytes, 0o100755))
     entries.append(cpio_newc.file_entry("etc/nilos/services.toml", services_text.encode()))
@@ -126,7 +131,7 @@ def services_with_android(repo_services_text):
     entry = (
         "\n[[services]]\n"
         f'name = "{SERVICE_NAME}"\n'
-        'exec = "/usr/bin/container-bootstrap --allow-no-userns --allow-kmsg --tmpfs-mb=3072"\n'
+        'exec = "/usr/bin/container-bootstrap --allow-no-userns --no-copy"\n'
         'restart = "never"\n'
     )
     return repo_services_text.rstrip() + "\n" + entry
@@ -148,12 +153,19 @@ def main(argv=None):
         "--initramfs",
         default=os.path.join(TOP, "out", "qemu-x86_64", "nilos-initramfs.cpio.gz"),
     )
-    parser.add_argument("--system-dir", required=True, help="extracted Android system/ tree")
+    parser.add_argument("--rootfs-dir", required=True, help="extracted image root tree (outer system.img root)")
+    parser.add_argument("--system-dir", required=True, help="extracted Android system/ tree (inner partition)")
     parser.add_argument("--vendor-dir", required=True, help="extracted Android vendor/ tree")
     parser.add_argument("--qemu")
     parser.add_argument("--cc", default="gcc")
     parser.add_argument("--timeout", type=int, default=300)
-    parser.add_argument("--memory-mb", type=int, default=4096)
+    # 8 GiB default is load-bearing: at 4 GiB the kernel initramfs
+    # unpacker stops mid-archive (~1.8 GiB of ramfs: compressed initrd
+    # buffer + unpacked files exceed guest RAM) and silently boots a
+    # partial rootfs — the vendor block never lands (measured).
+    parser.add_argument("--memory-mb", type=int, default=8192)
+    parser.add_argument("--diagnostic-launcher", action="store_true",
+                        help="bake container-launcher.c as rootfs /init (probes, then execs Android init)")
     parser.add_argument("--workdir", help="keep the boot image + serial log here")
     parser.add_argument("--keep", action="store_true")
     options = parser.parse_args(argv)
@@ -164,6 +176,7 @@ def main(argv=None):
     for path, what in (
         (options.kernel, "binderfs kernel"),
         (options.initramfs, "initramfs"),
+        (options.rootfs_dir, "Android image root"),
         (os.path.join(options.system_dir, "bin", "init"), "Android system image"),
         (options.vendor_dir, "Android vendor image"),
     ):
@@ -206,7 +219,15 @@ def main(argv=None):
 
         print("==> baking Android tree into initramfs (this takes a while)...")
         merged = cpio_newc.merge(
-            base_entries, android_entries(options.system_dir, options.vendor_dir, bootstrap_bytes, services_text)
+            base_entries,
+            android_entries(
+                options.rootfs_dir,
+                options.system_dir,
+                options.vendor_dir,
+                bootstrap_bytes,
+                services_text,
+                diagnostic_launcher=options.diagnostic_launcher,
+            ),
         )
         boot_initrd = os.path.join(workdir, "android-initramfs.cpio.gz")
         with gzip.open(boot_initrd, "wb", compresslevel=6) as handle:
@@ -228,11 +249,13 @@ def main(argv=None):
             # aborts the layout copy. Bring-up attempt only; Android init
             # loads its own policy inside the container. Product images
             # must not use selinux=0.
-            "console=ttyS0 panic=-1 onuron.readiness_ms=45000 onuron.selinux=off selinux=0",
+            "console=ttyS0 panic=-1 onuron.readiness_ms=45000 onuron.selinux=off selinux=0 androidboot.hardware=waydroid_x86_64",
             "-nographic",
             "-no-reboot",
             "-cpu",
             "max",
+            "-smp",
+            "4",
         ]
         print("==> booting; Android init output goes to the serial log")
         # Poll the serial output and stop QEMU as soon as nilandroidd

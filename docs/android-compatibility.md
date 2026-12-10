@@ -3,13 +3,14 @@
 > **Status (2026-12-10):** the **kernel contract is proven** — a kernel built by
 > `build/android/build-binderfs-kernel.sh` passes `build/binderfs-probe.py
 > --require-ready` (binderfs/binder control/device, cgroup2, mount and PID
-> namespaces). A real Android userspace has now been attempted under
-> `nilinit` supervision (`build/android/container-android-boot-test.py`,
-> Waydroid LineageOS 20 x86_64): the container launches, Android's linker
-> and init execute, and init exits 129 before its first-stage banner —
-> no zygote, no Binder service (the container has no device nodes at
-> all today), no SurfaceFlinger, no APK. The diagrams and stages below
-> are the intended architecture, not a description of working software.
+> namespaces). A real Android userspace now boots under `nilinit`
+> supervision (`build/android/container-android-boot-test.py`,
+> Waydroid LineageOS 20 x86_64): Android init passes first and second
+> stage, binder devices are visible and serving transactions, and
+> zygote starts; init then exits (129) ~25 s into second stage with
+> its tail ratelimited — no framework boot completion, no
+> SurfaceFlinger, no APK. The diagrams and stages below are the
+> intended architecture, not a description of working software.
 > Evidence: `docs/evidence/android/binderfs-probe.md` and
 > `docs/evidence/android/container-android-boot.md`.
 
