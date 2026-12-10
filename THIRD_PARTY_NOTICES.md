@@ -10,8 +10,8 @@ It is an inventory, not legal advice. It does not decide whether any combination
 
 | Item | Count |
 |---|---|
-| Rust packages (workspace + transitive) | 370 |
-| — workspace-owned | 97 |
+| Rust packages (workspace + transitive) | 374 |
+| — workspace-owned | 101 |
 | — third-party | 273 |
 | Non-Rust components | 7 |
 | Bundled assets | 14 |
@@ -275,6 +275,7 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | nilbus | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilbus-client | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilcam | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| nilclip | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nild | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nildns | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilhal | 0.2.0 | AGPL-3.0-only | yes | — | — |
@@ -299,9 +300,12 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | nilshell | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilsim | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilsr | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| nilsr-client | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilstore | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilstore-cli | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| nilstore-client | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | niltrace | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| niltrace-client | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilttsd | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilui | 0.1.0 | AGPL-3.0-only | yes | — | — |
 | nilui-gpu | 0.1.0 | AGPL-3.0-only | yes | — | — |

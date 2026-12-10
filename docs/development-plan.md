@@ -132,18 +132,25 @@ Tasks:
       `nilbt` (btd state), `nilupdate` (nilupd status, read-only),
       `nildns` (dnsd resolve/stats/insert), `nilperf-client` (nilperf
       snapshot/record), `nilbackup` (backupd status/create),
-      `nilmedia` (mediad query/stats/rescan), `nilauth`, `nilnotify`, `nilaudio`,
+      `nilmedia` (mediad query/stats/rescan), `nilsr-client` (nilsr
+      announce/focus/next/status/expand), `nilstore-client` (chunk
+      put/get/has/stats), `niltrace-client` (start/mark/stop/status),
+      `nilclip` (clipd SET/GET/CLEAR over its line protocol),
+      `nilauth`, `nilnotify`, `nilaudio`,
       `nilcam`, `nilbus-client`, `nilandroid-client` (plus `nilmsg` for the
-      Matrix path and the Wayland seat's internal `inputd` bridge). Missing:
-      typed clients for `inputd` (as a shell-facing client)
-      and the remaining framed daemons below (`clipd` line protocol,
-      `nilsr`, `nilstore`, `niltrace`). The telephony/
-      bluetooth/perf/dns/backup/media clients carry strict + infallible accessors and
+      Matrix path and the Wayland seat's internal `inputd` bridge).
+      Every framed daemon now has a typed client; `inputd` deliberately
+      has no separate shell-facing crate — the compositor's
+      `runtime/nilui-gpu/src/wayland/inputd.rs` is its client.
+      The telephony/bluetooth/perf/dns/backup/media/sr/store/trace
+      clients carry strict + infallible accessors and
       real-daemon round-trip tests like `powerd_ipc.rs`; their state
       payloads gained `is_simulated` (daemon-reported, serde-defaulted)
-      with pessimistic `Default` impls in `protocol`, and the nilperf/dnsd
-      payloads/message codes (0x1300/0x0E00) moved into `protocol` so
-      daemon and client share one definition.
+      with pessimistic `Default` impls in `protocol`, and the
+      payloads/message codes (0x0D00/0x0E00/0x0F00/0x1000/0x1100/0x1200/0x1300)
+      moved into `protocol` so daemon and client share one definition.
+      clipd gained `ONURON_CLIP_SOCKET` and a bounded line-buffered
+      read (its single 4096-byte read truncated larger SETs).
       *Task ID: SEC-2. Acceptance: one strict (`try_*`) + one infallible
       accessor per client, IPC round-trip tests like
       `runtime/nilpower/tests/powerd_ipc.rs`, and a boot-log client call for

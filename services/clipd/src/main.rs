@@ -71,26 +71,39 @@ impl ClipboardStore {
 
 fn main() {
     println!("[clipd] System Clipboard Manager starting...");
-    let _ = nilsd::notify_ready("clipd", Some("/run/nilos/clip.sock"));
+    let sock_path = std::env::var("ONURON_CLIP_SOCKET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/run/nilos/clip.sock".to_string());
+    let _ = nilsd::notify_ready("clipd", Some(&sock_path));
     let mut store = ClipboardStore::default();
 
     #[cfg(unix)]
     {
-        use std::io::{Read, Write};
+        use std::io::{BufRead, BufReader, Write};
         let policy = nilsd::auth::load_default_policy();
-        if let Ok(listener) = nilsd::first_listener_or_bind("/run/nilos/clip.sock") {
-            println!("[clipd] Active on /run/nilos/clip.sock");
+        if let Ok(listener) = nilsd::first_listener_or_bind(&sock_path) {
+            println!("[clipd] Active on {sock_path}");
             for stream in listener.incoming() {
-                if let Ok(mut s) = stream {
+                if let Ok(s) = stream {
                     if !nilsd::auth::authorize_stream(&policy, "clipd", &s) {
                         continue;
                     }
-                    let mut buf = [0u8; 4096];
-                    if let Ok(n) = s.read(&mut buf) {
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let resp = store.handle_command(&req);
-                        let _ = s.write_all(resp.as_bytes());
+                    // One line command per connection. Read one full
+                    // line, bounded at MAX+64 bytes (the previous
+                    // single 4096-byte read silently truncated larger
+                    // SET payloads; read_to_string would block until
+                    // the client half-closes, deadlocking the reply).
+                    let mut reader = BufReader::new(s);
+                    let mut line = String::new();
+                    let cap = (MAX_CLIPBOARD_BYTES + 64) as u64;
+                    {
+                        use std::io::Read as _;
+                        let mut limited = reader.by_ref().take(cap);
+                        let _ = limited.read_line(&mut line);
                     }
+                    let resp = store.handle_command(&line);
+                    let _ = reader.into_inner().write_all(resp.as_bytes());
                 }
             }
             return;

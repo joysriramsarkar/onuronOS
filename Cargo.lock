@@ -1384,6 +1384,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nilclip"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nild"
 version = "0.1.0"
 dependencies = [
@@ -1650,6 +1658,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nilsr-client"
+version = "0.1.0"
+dependencies = [
+ "nilprotocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nilstore"
 version = "0.1.0"
 dependencies = [
@@ -1668,11 +1685,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "nilstore-client"
+version = "0.1.0"
+dependencies = [
+ "nilprotocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "niltrace"
 version = "0.1.0"
 dependencies = [
  "nilprotocol",
  "nilsd",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "niltrace-client"
+version = "0.1.0"
+dependencies = [
+ "nilprotocol",
  "serde",
  "serde_json",
 ]

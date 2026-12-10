@@ -196,6 +196,34 @@ pub enum MessageType {
     PerfRecordFrame = 0x1305,
     PerfFrameResult = 0x1306,
 
+    // Screen reader (nilsr, 0x1000 range — formerly daemon-local raw codes)
+    SrAnnounce = 0x1001,
+    SrNext = 0x1002,
+    SrFocus = 0x1003,
+    SrExpandIcons = 0x1004,
+    SrStatus = 0x1005,
+    SrAnnouncement = 0x1006,
+    SrStatusInfo = 0x1007,
+    SrExpandedText = 0x1008,
+
+    // Chunk store (nilstore, 0x1100 range — formerly daemon-local raw codes)
+    StorePut = 0x1101,
+    StoreGet = 0x1102,
+    StoreHas = 0x1103,
+    StoreStats = 0x1104,
+    StorePutResult = 0x1105,
+    StoreChunk = 0x1106,
+    StoreHasResult = 0x1107,
+    StoreStatsResult = 0x1108,
+
+    // Trace (niltrace, 0x1200 range — formerly daemon-local raw codes)
+    TraceStart = 0x1201,
+    TraceStop = 0x1202,
+    TraceStatus = 0x1203,
+    TraceMark = 0x1204,
+    TraceStopResult = 0x1205,
+    TraceMarkResult = 0x1206,
+
     // TTS (nilttsd, 0x1400 range). nilttsd originally squatted on
     // mediad's 0x0F01/0x0F02 as Custom codes; when MediaQuery/MediaStats
     // took those values in this enum, `From<u16>` shadowed them and
@@ -299,6 +327,28 @@ impl From<u16> for MessageType {
             0x1306 => MessageType::PerfFrameResult,
             0x1401 => MessageType::TtsSpeak,
             0x1402 => MessageType::TtsSpeakResult,
+            0x1001 => MessageType::SrAnnounce,
+            0x1002 => MessageType::SrNext,
+            0x1003 => MessageType::SrFocus,
+            0x1004 => MessageType::SrExpandIcons,
+            0x1005 => MessageType::SrStatus,
+            0x1006 => MessageType::SrAnnouncement,
+            0x1007 => MessageType::SrStatusInfo,
+            0x1008 => MessageType::SrExpandedText,
+            0x1101 => MessageType::StorePut,
+            0x1102 => MessageType::StoreGet,
+            0x1103 => MessageType::StoreHas,
+            0x1104 => MessageType::StoreStats,
+            0x1105 => MessageType::StorePutResult,
+            0x1106 => MessageType::StoreChunk,
+            0x1107 => MessageType::StoreHasResult,
+            0x1108 => MessageType::StoreStatsResult,
+            0x1201 => MessageType::TraceStart,
+            0x1202 => MessageType::TraceStop,
+            0x1203 => MessageType::TraceStatus,
+            0x1204 => MessageType::TraceMark,
+            0x1205 => MessageType::TraceStopResult,
+            0x1206 => MessageType::TraceMarkResult,
             other => MessageType::Custom(other),
         }
     }
@@ -396,6 +446,28 @@ impl From<MessageType> for u16 {
             MessageType::PerfFrameResult => 0x1306,
             MessageType::TtsSpeak => 0x1401,
             MessageType::TtsSpeakResult => 0x1402,
+            MessageType::SrAnnounce => 0x1001,
+            MessageType::SrNext => 0x1002,
+            MessageType::SrFocus => 0x1003,
+            MessageType::SrExpandIcons => 0x1004,
+            MessageType::SrStatus => 0x1005,
+            MessageType::SrAnnouncement => 0x1006,
+            MessageType::SrStatusInfo => 0x1007,
+            MessageType::SrExpandedText => 0x1008,
+            MessageType::StorePut => 0x1101,
+            MessageType::StoreGet => 0x1102,
+            MessageType::StoreHas => 0x1103,
+            MessageType::StoreStats => 0x1104,
+            MessageType::StorePutResult => 0x1105,
+            MessageType::StoreChunk => 0x1106,
+            MessageType::StoreHasResult => 0x1107,
+            MessageType::StoreStatsResult => 0x1108,
+            MessageType::TraceStart => 0x1201,
+            MessageType::TraceStop => 0x1202,
+            MessageType::TraceStatus => 0x1203,
+            MessageType::TraceMark => 0x1204,
+            MessageType::TraceStopResult => 0x1205,
+            MessageType::TraceMarkResult => 0x1206,
             MessageType::Custom(c) => c,
         }
     }
@@ -945,6 +1017,212 @@ impl Default for BackupStatus {
             last_backup_timestamp: None,
             total_backups_count: 0,
             backup_storage_used_bytes: 0,
+            is_simulated: true,
+        }
+    }
+}
+
+// ─── Screen-reader payloads (nilsr, 0x1000) ─────────────────────────────────
+// Moved from services/nilsr so typed clients (runtime/nilsr) and the
+// daemon share one definition.
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SrAnnounceRequest {
+    pub text: String,
+    #[serde(default)]
+    pub priority: Option<AnnouncementPriority>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SrFocusRequest {
+    pub node: AccessibilityNode,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SrExpandRequest {
+    pub text: String,
+    #[serde(default)]
+    pub lang: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SrExpandedText {
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SrStatusInfo {
+    pub enabled: bool,
+    pub queued: usize,
+    pub history_len: usize,
+    pub lang: String,
+    /// True only for a client-side fallback (nilsr unreachable).
+    #[serde(default)]
+    pub is_simulated: bool,
+}
+
+impl Default for SrStatusInfo {
+    /// "Screen reader state unknown" placeholder, flagged simulated.
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            queued: 0,
+            history_len: 0,
+            lang: String::new(),
+            is_simulated: true,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct AccessibilityNode {
+    pub id: u64,
+    pub role: String, // "button", "checkbox", "slider", "heading", "text", "icon", "input"
+    pub label: String,
+    #[serde(default)]
+    pub hint: Option<String>,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub checked: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AnnouncementPriority {
+    Polite = 1,
+    Assertive = 2,
+    Interrupt = 3,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct AnnouncementItem {
+    pub priority: AnnouncementPriority,
+    pub order: u64,
+    pub text: String,
+    pub lang: String,
+}
+
+impl Eq for AnnouncementItem {}
+
+impl PartialOrd for AnnouncementItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for AnnouncementItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // High priority first, then earlier order first
+        self.priority
+            .cmp(&other.priority)
+            .then_with(|| other.order.cmp(&self.order))
+    }
+}
+
+// ─── Chunk-store payloads (nilstore, 0x1100) ────────────────────────────────
+// Moved from services/nilstore so typed clients (runtime/nilstore) and
+// the daemon share one definition.
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct StorePutRequest {
+    pub data_hex: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct StorePutResult {
+    pub hash: String,
+    pub size: usize,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct StoreGetRequest {
+    pub hash: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct StoreChunk {
+    pub found: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_hex: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct StoreHasResult {
+    pub present: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct StoreStats {
+    pub cached_chunks: usize,
+    /// True only for a client-side fallback (nilstore unreachable).
+    #[serde(default)]
+    pub is_simulated: bool,
+}
+
+impl Default for StoreStats {
+    /// "Unknown chunk count" placeholder, flagged simulated.
+    fn default() -> Self {
+        Self {
+            cached_chunks: 0,
+            is_simulated: true,
+        }
+    }
+}
+
+// ─── Trace payloads (niltrace, 0x1200) ──────────────────────────────────────
+// Moved from services/niltrace so typed clients (runtime/niltrace) and
+// the daemon share one definition.
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TraceStartRequest {
+    #[serde(default)]
+    pub categories: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TraceStopRequest {
+    #[serde(default)]
+    pub out_dir: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TraceStopResult {
+    pub path: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TraceMarkRequest {
+    pub tag: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TraceMarkResult {
+    pub written: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TraceStatusResponse {
+    pub active: bool,
+    pub buffer_size_kb: u64,
+    pub recorded_events: usize,
+    pub tracing_path: String,
+    pub last_trace_file: Option<String>,
+    /// True only for a client-side fallback (niltrace unreachable).
+    #[serde(default)]
+    pub is_simulated: bool,
+}
+
+impl Default for TraceStatusResponse {
+    /// "Trace state unknown" placeholder, flagged simulated.
+    fn default() -> Self {
+        Self {
+            active: false,
+            buffer_size_kb: 0,
+            recorded_events: 0,
+            tracing_path: "none".to_string(),
+            last_trace_file: None,
             is_simulated: true,
         }
     }
