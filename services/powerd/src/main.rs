@@ -233,7 +233,33 @@ pub fn set_backlight(level: u32) -> Result<(), String> {
 use nilprotocol::{Frame, MessageType};
 
 pub fn handle_ipc_request(frame: &Frame, governor: &Arc<Mutex<PowerGovernor>>) -> Frame {
+    handle_ipc_request_for(frame, governor, false)
+}
+
+/// Broker-aware request handling (ADR-0044 amendment). A broker-granted app
+/// peer (`power.read`) may read battery telemetry, Ping and ask for status;
+/// wakelock acquire/release is a control operation that drains the battery
+/// and stays limited to privileged (static-policy) clients such as the
+/// shell. The connection-level grant therefore does *not* reach the
+/// wakelock message types.
+pub fn handle_ipc_request_for(
+    frame: &Frame,
+    governor: &Arc<Mutex<PowerGovernor>>,
+    broker_peer: bool,
+) -> Frame {
     let msg_type = MessageType::from(frame.message_type);
+    if broker_peer
+        && matches!(
+            msg_type,
+            MessageType::PowerAcquireWakelock | MessageType::PowerReleaseWakelock
+        )
+    {
+        return Frame::new(
+            MessageType::ErrorResponse,
+            frame.request_id,
+            b"wakelock control requires a privileged client".to_vec(),
+        );
+    }
     match msg_type {
         MessageType::Ping => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
         MessageType::ServiceStatusRequest => {
@@ -399,13 +425,16 @@ fn main() {
             let policy = nilsd::auth::load_default_policy();
             for stream in listener.incoming() {
                 if let Ok(mut sock) = stream {
-                    if !nilsd::auth::authorize_stream(&policy, "powerd", &sock) {
+                    let Some(basis) =
+                        nilsd::auth::authorize_stream_with_basis(&policy, "powerd", &sock)
+                    else {
                         continue;
-                    }
+                    };
+                    let broker_peer = basis == nilsd::auth::AuthorizationBasis::AppGrant;
                     let gov = Arc::clone(&gov_ipc);
                     thread::spawn(move || {
                         while let Ok(frame) = Frame::read_from(&mut sock) {
-                            let resp = handle_ipc_request(&frame, &gov);
+                            let resp = handle_ipc_request_for(&frame, &gov, broker_peer);
                             if let Err(e) = resp.write_to(&mut sock) {
                                 eprintln!("[powerd] IPC send error: {}", e);
                                 break;
@@ -598,6 +627,39 @@ mod tests {
         let status: nilprotocol::ServiceStatusPayload = resp.parse_json().unwrap();
         assert_eq!(status.service_name, "powerd");
         assert!(status.is_ready);
+    }
+
+    #[test]
+    fn broker_peers_get_read_only_power_requests_only() {
+        // ADR-0044 amendment: the `power.read` broker grant must not reach
+        // wakelock control even though it shares the powerd socket.
+        let gov = Arc::new(Mutex::new(PowerGovernor::new()));
+
+        let lock_frame = Frame::new(MessageType::PowerAcquireWakelock, 20, b"app_tag".to_vec());
+        let resp = handle_ipc_request_for(&lock_frame, &gov, true);
+        assert_eq!(
+            MessageType::from(resp.message_type),
+            MessageType::ErrorResponse
+        );
+        assert!(!gov.lock().unwrap().has_wakelocks());
+
+        let unlock_frame = Frame::new(MessageType::PowerReleaseWakelock, 21, b"app_tag".to_vec());
+        let resp = handle_ipc_request_for(&unlock_frame, &gov, true);
+        assert_eq!(
+            MessageType::from(resp.message_type),
+            MessageType::ErrorResponse
+        );
+
+        // Reads still work for the broker peer.
+        let bat_frame = Frame::new(MessageType::PowerGetBattery, 22, vec![]);
+        let resp = handle_ipc_request_for(&bat_frame, &gov, true);
+        assert_eq!(
+            MessageType::from(resp.message_type),
+            MessageType::PowerBatteryInfo
+        );
+        let ping_frame = Frame::new(MessageType::Ping, 23, vec![]);
+        let resp = handle_ipc_request_for(&ping_frame, &gov, true);
+        assert_eq!(MessageType::from(resp.message_type), MessageType::Pong);
     }
 
     #[test]

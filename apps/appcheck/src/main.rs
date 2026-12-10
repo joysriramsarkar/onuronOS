@@ -43,5 +43,25 @@ fn main() {
         println!("APP POWER: denied non-unix platform");
     }
 
+    // Broker probe, second row (ADR-0044 amendment): with `--net`, ask netd
+    // for the current network state through the typed nilnet client. Strict
+    // accessor again -- a granted launch prints `APP NET: ok ...`, an
+    // ungranted one `APP NET: denied ...`.
+    if std::env::args().any(|a| a == "--net") {
+        #[cfg(unix)]
+        match nilnet::NetClient::try_state() {
+            Ok(state) => println!(
+                "APP NET: ok simulated={} connected={} iface={:?} type={:?}",
+                state.is_simulated,
+                state.is_connected,
+                state.active_interface,
+                state.connection_type
+            ),
+            Err(e) => println!("APP NET: denied {e}"),
+        }
+        #[cfg(not(unix))]
+        println!("APP NET: denied non-unix platform");
+    }
+
     println!("APP: done");
 }

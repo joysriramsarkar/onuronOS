@@ -109,6 +109,25 @@ fn log_info(msg: &str) {
     kmsg(&format!("\x1b[1;36m[ INFO ]\x1b[0m {}", msg));
 }
 
+/// Remove every `*.grant` file left in the broker grants directory and
+/// return how many were removed (ADR-0044 amendment). Only files with the
+/// grant suffix are touched; anything else in the directory is left alone.
+/// A missing directory is not an error -- it means no launcher ran yet.
+fn sweep_stale_app_grants(dir: &std::path::Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_grant = path.extension().map(|ext| ext == "grant").unwrap_or(false);
+        if is_grant && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 fn mount_early_fs() {
     #[cfg(target_os = "linux")]
     {
@@ -137,9 +156,21 @@ fn mount_early_fs() {
         let _ = fs::create_dir_all("/run/onuron");
         let _ = fs::create_dir_all("/run/onuron/ready");
         let _ = fs::create_dir_all("/run/nilos"); // backward-compatibility alias
-                                                  // Socket dirs are world-traversable from the start (ADR-0044): PID 1's
-                                                  // umask 077 would otherwise make them 0700 and every daemon's connectable
-                                                  // chmod a cross-domain setattr. Authorization is peer-cred + policy.
+                                                  // No launcher has run yet in this boot, so no broker grant file may
+                                                  // legitimately exist (ADR-0044 amendment). `/run` is a fresh tmpfs
+                                                  // above, making this normally a no-op; sweep anyway so a persisted
+                                                  // or bind-mounted `/run` can never carry a previous boot's grants
+                                                  // into this one. nilsd's grant-age bound covers the in-boot case
+                                                  // where a launcher dies without revoking.
+        let swept = sweep_stale_app_grants(std::path::Path::new("/run/nilos/app-grants"));
+        if swept > 0 {
+            log_warn(&format!(
+                "Removed {swept} stale app broker grant file(s) from a previous boot"
+            ));
+        }
+        // Socket dirs are world-traversable from the start (ADR-0044): PID 1's
+        // umask 077 would otherwise make them 0700 and every daemon's connectable
+        // chmod a cross-domain setattr. Authorization is peer-cred + policy.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1261,5 +1292,23 @@ mod tests {
         let config2: Config = toml::from_str(empty_exec_toml).unwrap();
         let err2 = config2.validate().unwrap_err();
         assert!(err2.contains("empty exec path"));
+    }
+
+    #[test]
+    fn sweep_removes_only_grant_files_and_tolerates_a_missing_dir() {
+        let dir = std::env::temp_dir().join(format!("nilinit-grant-sweep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // Missing directory: nothing to sweep, no error.
+        assert_eq!(sweep_stale_app_grants(&dir), 0);
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("18441.grant"), "service=powerd\n").unwrap();
+        fs::write(dir.join("18442.grant"), "service=netd\n").unwrap();
+        fs::write(dir.join("keep.txt"), "not a grant\n").unwrap();
+        assert_eq!(sweep_stale_app_grants(&dir), 2);
+        assert!(!dir.join("18441.grant").exists());
+        assert!(!dir.join("18442.grant").exists());
+        assert!(dir.join("keep.txt").exists(), "non-grant files stay put");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

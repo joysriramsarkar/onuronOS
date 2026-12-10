@@ -81,8 +81,8 @@ silently acting as the authorization layer, contradicting the C1 design
   could in principle bless a later app with the same uid. Mitigations today:
   deterministic per-app uid derivation means the same uid ⇒ same app in the
   probe/launcher allocator; the file names only services (not data). The
-  robust fix (grant expiry + boot-time sweep in nilinit) is recorded as
-  follow-up in the plan, not silently assumed.
+  robust fix (grant age bound in nilsd + boot-time sweep in nilinit) landed
+  with the amendment below the same day; it is no longer merely recorded.
 - Socket modes are now world-connectable on every daemon socket. Anyone who
   can reach the path can *connect*; only authorised peers get *served*
   (peer-cred → policy/grant, SELinux → domain). This matches the C1 design
@@ -101,3 +101,27 @@ silently acting as the authorization layer, contradicting the C1 design
 - Not proven: rootfs-mode visibility on a real pivot_root app (plan +
   pre-pivot bind implemented, boot-probed only in no-rootfs mode), any
   service besides powerd, per-app SELinux domains, grant expiry.
+
+## Amendment 2026-12-10 — second slice, read-only message sets, grant bounds
+
+- **Second row:** `network.state` → `netd` at `/run/onuron/net.sock`
+  (same three layers: `SERVICE_SOCKETS` row, nilpkg `ALLOWED_PERMISSIONS`,
+  `nilos_app_t → netd_t connectto`). The boot gate now proves both rows:
+  granted prints `APP POWER: ok` *and* `APP NET: ok`; ungranted prints both
+  `denied` lines, still zero AVCs.
+- **Read-only message sets (correction to the first slice):** a
+  connection-level grant silently reached more than the named read — a
+  `power.read` app could acquire/release wakelocks, and a `network.state`
+  app could scan nearby wifi networks. `nilsd` now reports *which* layer
+  admitted a peer (`AuthorizationBasis`); powerd and netd restrict
+  broker-granted peers to Ping/status and their one state query
+  (`PowerGetBattery` / `NetGetState`), returning `ErrorResponse` for
+  wakelock control and wifi scans. Static-policy clients (root, shell)
+  keep the full message set. Unit-tested in both daemons.
+- **Grant bounds (the stale-grant follow-up above, implemented):** nilsd
+  refuses grant files older than 24 h (`MAX_APP_GRANT_AGE_SECS`, mtime-based;
+  the launcher rewrites at every launch), bounding what a dead launcher
+  leaves behind in-boot; nilinit sweeps `/run/nilos/app-grants/*.grant` at
+  boot before any service starts, so a persisted `/run` cannot carry grants
+  across boots. The deterministic-uid argument now stands as a third,
+  redundant layer rather than the only mitigation.

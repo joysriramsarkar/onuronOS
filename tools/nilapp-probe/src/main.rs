@@ -68,12 +68,17 @@ fn ensure_dev_key(key_dir: &Path) -> Result<nilpkg::Ed25519SigningKey, String> {
     Ok(key)
 }
 
+/// Broker probe permissions (ADR-0044 + amendment): the two read-only rows
+/// the boot gate proves -- battery state via powerd, network state via netd.
+const BROKER_PERMISSIONS: &[&str] = &["power.read", "network.state"];
+
 /// Broker probe mode (ADR-0044): `ONURON_APP_IPC_PROBE=granted|denied` (set
 /// by nilinit from the `onuron.app_ipc_probe=1` cmdline token; bare `1` is
-/// treated as granted). Both halves pack the app *requesting* `power.read`;
-/// granted additionally puts it in the granted set (broker issues the grant),
-/// denied launches with an empty granted set. nilinit runs the two halves as
-/// separate processes, like the product launcher does per app launch.
+/// treated as granted). Both halves pack the app *requesting* the broker
+/// permissions; granted additionally puts them in the granted set (broker
+/// issues the grants), denied launches with an empty granted set. nilinit
+/// runs the two halves as separate processes, like the product launcher
+/// does per app launch.
 #[derive(PartialEq, Eq)]
 enum PowerProbe {
     Off,
@@ -96,7 +101,7 @@ fn build_and_install() -> Result<PathBuf, String> {
 
     let package = Path::new(WORK_DIR).join(format!("{APP_ID}.nilax"));
     let permissions: Vec<String> = if power_probe_mode() != PowerProbe::Off {
-        vec!["power.read".to_string()]
+        BROKER_PERMISSIONS.iter().map(|p| p.to_string()).collect()
     } else {
         Vec::new()
     };
@@ -193,10 +198,14 @@ fn main() -> std::process::ExitCode {
     };
     match power_probe_mode() {
         PowerProbe::Granted => {
-            // Manifest requests power.read, launcher grants it, so lifecycle
-            // issues the broker grant and powerd answers.
-            let granted = vec!["power.read".to_string()];
-            if let Err(e) = launch(&executable, &granted, &["--power".to_string()]) {
+            // Manifest requests the broker permissions, launcher grants them,
+            // so lifecycle issues the broker grants and powerd/netd answer.
+            let granted: Vec<String> = BROKER_PERMISSIONS.iter().map(|p| p.to_string()).collect();
+            if let Err(e) = launch(
+                &executable,
+                &granted,
+                &["--power".to_string(), "--net".to_string()],
+            ) {
                 return std::process::ExitCode::from(fail("launch-granted", e) as u8);
             }
             println!("APP PROBE: launch-granted=ok");
@@ -204,9 +213,13 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::SUCCESS;
         }
         PowerProbe::Denied => {
-            // Same installed app, same request, NO grant issued. The app's
-            // own line must read `APP POWER: denied ...`.
-            if let Err(e) = launch(&executable, &[], &["--power".to_string()]) {
+            // Same installed app, same requests, NO grants issued. The app's
+            // own lines must read `APP POWER: denied ...` / `APP NET: denied ...`.
+            if let Err(e) = launch(
+                &executable,
+                &[],
+                &["--power".to_string(), "--net".to_string()],
+            ) {
                 return std::process::ExitCode::from(fail("launch-denied", e) as u8);
             }
             println!("APP PROBE: launch-denied=ok");

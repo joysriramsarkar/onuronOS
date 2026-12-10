@@ -125,11 +125,21 @@ pub struct ServiceSocket {
 /// The broker socket table. One row per permission-gated service socket;
 /// adding a row is a security decision and needs the matching SELinux /
 /// ipc-policy review in the same change.
-pub const SERVICE_SOCKETS: &[ServiceSocket] = &[ServiceSocket {
-    permission: "power.read",
-    service: "powerd",
-    path: "/run/onuron/power.sock",
-}];
+pub const SERVICE_SOCKETS: &[ServiceSocket] = &[
+    ServiceSocket {
+        permission: "power.read",
+        service: "powerd",
+        path: "/run/onuron/power.sock",
+    },
+    // Read-only network *state* (ADR-0044 amendment): the daemon restricts
+    // broker peers to Ping/status/NetGetState; a wifi scan discloses nearby
+    // networks and stays a privileged-client operation.
+    ServiceSocket {
+        permission: "network.state",
+        service: "netd",
+        path: "/run/onuron/net.sock",
+    },
+];
 
 /// The broker socket a granted permission unlocks, if any.
 pub fn service_socket_for_permission(permission: &str) -> Option<&'static ServiceSocket> {
@@ -614,6 +624,13 @@ mod tests {
         assert_eq!(granted[0].path, "/run/onuron/power.sock");
         assert!(service_socket_for_permission("power.read").is_some());
         assert!(service_socket_for_permission("power.write").is_none());
+        let net = broker_sockets_for(&["network.state".to_string()]);
+        assert_eq!(net.len(), 1);
+        assert_eq!(net[0].service, "netd");
+        assert_eq!(net[0].path, "/run/onuron/net.sock");
+        // Both read-only rows together, neither implying the other.
+        let both = broker_sockets_for(&["power.read".to_string(), "network.state".to_string()]);
+        assert_eq!(both.len(), SERVICE_SOCKETS.len());
     }
 
     #[test]

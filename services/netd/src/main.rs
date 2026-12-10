@@ -151,7 +151,22 @@ pub fn scan_network_interfaces() -> NetworkState {
 }
 
 pub fn handle_ipc_request(frame: &Frame) -> Frame {
+    handle_ipc_request_for(frame, false)
+}
+
+/// Broker-aware request handling (ADR-0044 amendment). A broker-granted app
+/// peer (`network.state`) may read the current network state, Ping and ask
+/// for status; a wifi scan discloses nearby networks (location-adjacent
+/// information) and stays limited to privileged (static-policy) clients.
+pub fn handle_ipc_request_for(frame: &Frame, broker_peer: bool) -> Frame {
     let msg_type = MessageType::from(frame.message_type);
+    if broker_peer && msg_type == MessageType::NetScanWifi {
+        return Frame::new(
+            MessageType::ErrorResponse,
+            frame.request_id,
+            b"wifi scan requires a privileged client".to_vec(),
+        );
+    }
     match msg_type {
         MessageType::Ping => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
         MessageType::ServiceStatusRequest => {
@@ -268,12 +283,15 @@ fn main() {
             let policy = nilsd::auth::load_default_policy();
             for stream in listener.incoming() {
                 if let Ok(mut sock) = stream {
-                    if !nilsd::auth::authorize_stream(&policy, "netd", &sock) {
+                    let Some(basis) =
+                        nilsd::auth::authorize_stream_with_basis(&policy, "netd", &sock)
+                    else {
                         continue;
-                    }
+                    };
+                    let broker_peer = basis == nilsd::auth::AuthorizationBasis::AppGrant;
                     thread::spawn(move || {
                         while let Ok(frame) = Frame::read_from(&mut sock) {
-                            let resp = handle_ipc_request(&frame);
+                            let resp = handle_ipc_request_for(&frame, broker_peer);
                             if let Err(e) = resp.write_to(&mut sock) {
                                 eprintln!("[netd] IPC send error: {}", e);
                                 break;
@@ -384,5 +402,28 @@ mod tests {
         let payload: nilprotocol::ServiceStatusPayload = status_resp.parse_json().unwrap();
         assert_eq!(payload.service_name, "netd");
         assert!(payload.is_ready);
+    }
+
+    #[test]
+    fn broker_peers_get_network_state_but_not_wifi_scans() {
+        // ADR-0044 amendment: the `network.state` broker grant is read-only
+        // state; a wifi scan discloses nearby networks and stays privileged.
+        let scan_frame = Frame::new(MessageType::NetScanWifi, 5, vec![]);
+        let resp = handle_ipc_request_for(&scan_frame, true);
+        assert_eq!(
+            MessageType::from(resp.message_type),
+            MessageType::ErrorResponse
+        );
+
+        let state_frame = Frame::new(MessageType::NetGetState, 6, vec![]);
+        let resp = handle_ipc_request_for(&state_frame, true);
+        assert_eq!(
+            MessageType::from(resp.message_type),
+            MessageType::NetStateInfo
+        );
+
+        let ping_frame = Frame::new(MessageType::Ping, 7, vec![]);
+        let resp = handle_ipc_request_for(&ping_frame, true);
+        assert_eq!(MessageType::from(resp.message_type), MessageType::Pong);
     }
 }

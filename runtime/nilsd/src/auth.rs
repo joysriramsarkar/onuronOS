@@ -68,6 +68,25 @@ pub const DEFAULT_APP_GRANTS_DIR: &str = "/run/nilos/app-grants";
 /// Environment override for the app-grants directory (tests, bring-up).
 pub const APP_GRANTS_ENV: &str = "ONURON_APP_GRANTS_DIR";
 
+/// Maximum age of a broker grant file (ADR-0044 amendment). The launcher
+/// rewrites the file at every launch, so a file older than this belongs to a
+/// launcher that died without revoking (its `BrokerGrantGuard` drop never
+/// ran). Daemons refuse grants past this age even though the file lingers on
+/// the tmpfs `/run` until reboot; nilinit additionally sweeps the directory
+/// at boot.
+pub const MAX_APP_GRANT_AGE_SECS: u64 = 24 * 60 * 60;
+
+/// Whether a peer was admitted by the static policy
+/// ([`ServicePolicy::permits`]) or by a launcher-issued per-app broker grant
+/// (ADR-0044). Daemons that serve both kinds of client use this to scope
+/// broker peers to their read-only message set (powerd wakelocks, netd wifi
+/// scans stay privileged-client operations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorizationBasis {
+    StaticPolicy,
+    AppGrant,
+}
+
 /// A parsed IPC authorization policy.
 #[derive(Debug, Clone, Default)]
 pub struct IpcPolicy {
@@ -130,9 +149,21 @@ impl IpcPolicy {
     /// only the root launcher may write grant files, so an app cannot
     /// self-grant. A grant for one service never implies another.
     pub fn authorize(&self, service: &str, cred: PeerCred) -> Result<(), String> {
+        self.authorize_with_basis(service, cred).map(|_| ())
+    }
+
+    /// Like [`Self::authorize`], but reports *which* layer admitted the peer,
+    /// so a daemon can restrict broker-granted app peers to read-only
+    /// operations while static-policy clients (root, the shell) keep the
+    /// full message set.
+    pub fn authorize_with_basis(
+        &self,
+        service: &str,
+        cred: PeerCred,
+    ) -> Result<AuthorizationBasis, String> {
         match self.services.get(service) {
-            Some(policy) if policy.permits(cred) => Ok(()),
-            Some(_) if self.app_grant_allows(service, cred.uid) => Ok(()),
+            Some(policy) if policy.permits(cred) => Ok(AuthorizationBasis::StaticPolicy),
+            Some(_) if self.app_grant_allows(service, cred.uid) => Ok(AuthorizationBasis::AppGrant),
             Some(_) => Err(format!(
                 "denied: uid {} gid {} pid {} is not permitted to use '{}'",
                 cred.uid, cred.gid, cred.pid, service
@@ -176,6 +207,14 @@ pub fn grant_file_allows(dir: &Path, uid: u32, service: &str) -> bool {
                 if owner != 0 && owner != euid {
                     return false;
                 }
+                // A grant the launcher never rewrote within a day is stale:
+                // its revoker died with the guard. Bound the standing access
+                // a dead launcher leaves behind (ADR-0044 amendment).
+                if let Ok(modified) = md.modified() {
+                    if grant_expired(modified, std::time::SystemTime::now()) {
+                        return false;
+                    }
+                }
             }
             Err(_) => return false,
         }
@@ -185,6 +224,17 @@ pub fn grant_file_allows(dir: &Path, uid: u32, service: &str) -> bool {
     };
     text.lines()
         .any(|line| line.trim() == format!("service={service}"))
+}
+
+/// True when a grant file modified at `modified` is older than
+/// [`MAX_APP_GRANT_AGE_SECS`] at `now`. A future mtime (clock skew) is not
+/// treated as expired: the owner and service checks still apply, and
+/// refusing on skew would lock out every app after an RTC fault.
+pub fn grant_expired(modified: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    match now.duration_since(modified) {
+        Ok(age) => age.as_secs() > MAX_APP_GRANT_AGE_SECS,
+        Err(_) => false,
+    }
 }
 
 /// Look up an already-open policy, or the built-in one if loading failed.
@@ -200,17 +250,29 @@ pub fn authorize_stream(
     service: &str,
     stream: &std::os::unix::net::UnixStream,
 ) -> bool {
+    authorize_stream_with_basis(policy, service, stream).is_some()
+}
+
+/// Like [`authorize_stream`], but reports which layer admitted the peer so
+/// the daemon can scope broker-granted app peers to read-only operations.
+/// `None` is a denial (already logged, fail closed).
+#[cfg(unix)]
+pub fn authorize_stream_with_basis(
+    policy: &IpcPolicy,
+    service: &str,
+    stream: &std::os::unix::net::UnixStream,
+) -> Option<AuthorizationBasis> {
     match peer_cred(stream) {
-        Ok(cred) => match policy.authorize(service, cred) {
-            Ok(()) => true,
+        Ok(cred) => match policy.authorize_with_basis(service, cred) {
+            Ok(basis) => Some(basis),
             Err(reason) => {
                 eprintln!("[nilsd:auth] {reason}");
-                false
+                None
             }
         },
         Err(e) => {
             eprintln!("[nilsd:auth] cannot read peer credentials for '{service}': {e}");
-            false
+            None
         }
     }
 }
@@ -366,6 +428,60 @@ mod tests {
     fn no_grants_dir_means_no_app_access() {
         let policy = IpcPolicy::from_toml(DEFAULT_POLICY_TOML).unwrap();
         assert!(policy.authorize("powerd", cred(18441, 18441, 7)).is_err());
+    }
+
+    #[test]
+    fn authorize_with_basis_distinguishes_static_from_app_grant() {
+        let dir = std::env::temp_dir().join(format!("nilpolicy-basis-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("18441.grant"),
+            "service=netd\napp_id=org.onuron.appcheck\n",
+        )
+        .unwrap();
+        let policy = IpcPolicy::from_toml(DEFAULT_POLICY_TOML)
+            .unwrap()
+            .with_app_grants_dir(&dir);
+        // Static-policy uid (the shell) keeps the static basis even though a
+        // grant file exists for a different uid.
+        assert_eq!(
+            policy
+                .authorize_with_basis("netd", cred(1000, 1000, 7))
+                .unwrap(),
+            AuthorizationBasis::StaticPolicy
+        );
+        // The granted app uid is admitted on the broker basis -- the signal
+        // a daemon uses to restrict it to read-only operations.
+        assert_eq!(
+            policy
+                .authorize_with_basis("netd", cred(18441, 18441, 7))
+                .unwrap(),
+            AuthorizationBasis::AppGrant
+        );
+        // A grant for netd implies nothing for powerd.
+        assert!(policy
+            .authorize_with_basis("powerd", cred(18441, 18441, 7))
+            .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grant_expiry_bounds_a_dead_launchers_stale_file() {
+        let now = std::time::SystemTime::now();
+        let hour = std::time::Duration::from_secs(3600);
+        assert!(!grant_expired(now, now));
+        assert!(!grant_expired(now - hour, now));
+        assert!(!grant_expired(
+            now - std::time::Duration::from_secs(MAX_APP_GRANT_AGE_SECS),
+            now
+        ));
+        assert!(grant_expired(
+            now - std::time::Duration::from_secs(MAX_APP_GRANT_AGE_SECS + 1),
+            now
+        ));
+        // Clock skew (mtime in the future) is not expiry.
+        assert!(!grant_expired(now + hour, now));
     }
 
     #[test]

@@ -129,12 +129,16 @@ audit: type=1400 audit(1.2:3): avc:  denied  { read open } for pid=12 comm="nild
         serial = (
             "[app] APP POWER: ok simulated=true capacity=85 status=Discharging\n"
             "[app] APP POWER: denied powerd is not reachable on any known socket\n"
+            "[app] APP NET: ok simulated=false connected=true iface=Some(\"eth0\") type=Ethernet\n"
+            "[app] APP NET: denied netd is not reachable on any known socket\n"
             "APP PROBE: launch-granted=ok\n"
             "APP PROBE: launch-denied=ok\n"
         )
         parsed = harness.parse_serial(serial)
         self.assertEqual(parsed["app"]["power_ok"], "ok")
         self.assertEqual(parsed["app"]["power_denied"], "denied")
+        self.assertEqual(parsed["app"]["net_ok"], "ok")
+        self.assertEqual(parsed["app"]["net_denied"], "denied")
         self.assertEqual(parsed["app"]["launch-granted"], "ok")
         self.assertEqual(parsed["app"]["launch-denied"], "ok")
 
