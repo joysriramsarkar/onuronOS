@@ -158,21 +158,23 @@ class GenMaturityTests(unittest.TestCase):
         self.assertIn("tier", str(ctx.exception))
 
     def test_default_axes_are_derived_from_tier_and_simulated(self):
+        # (tested, integration, hardware). Tested defaults to not-run: missing
+        # evidence must never render as a pass.
         self.assertEqual(
             gen_maturity.effective_axes({"tier": "functional-prototype", "simulated": False}),
-            ("real", "not-validated"),
+            ("not-run", "real", "not-validated"),
         )
         self.assertEqual(
             gen_maturity.effective_axes({"tier": "functional-prototype", "simulated": True}),
-            ("simulated", "not-validated"),
+            ("not-run", "simulated", "not-validated"),
         )
         self.assertEqual(
             gen_maturity.effective_axes({"tier": "stub"}),
-            ("none", "not-validated"),
+            ("not-run", "none", "not-validated"),
         )
         self.assertEqual(
             gen_maturity.effective_axes({"tier": "not-implemented"}),
-            ("none", "none"),
+            ("none", "none", "none"),
         )
 
     def test_default_axes_are_rendered_for_existing_entries(self):
@@ -195,6 +197,27 @@ class GenMaturityTests(unittest.TestCase):
         self.assertIn("| `ui-only` | `qemu-only` |", camera_line)
         ok, message = gen_maturity.check(self.paths)
         self.assertTrue(ok, message)
+
+    def test_tested_axis_default_explicit_and_invalid(self):
+        kernel_line = [l for l in self.regenerate().splitlines() if "**Kernel**" in l][0]
+        self.assertIn("| `not-run` | `real` | `not-validated` |", kernel_line)
+
+        self.write("shell/src/simulated.rs", sim_rs([]))
+        explicit = (
+            '[[entries]]\nname = "Booted"\ntier = "functional-prototype"\n'
+            'details = "boots"\nevidence = ["kernel.rs"]\n'
+            'simulated = false\ntested = "qemu"\nhardware = "qemu-only"\n'
+        )
+        self.write("docs/maturity.toml", toml([KERNEL_ENTRY, explicit]))
+        content = self.regenerate()
+        booted_line = [l for l in content.splitlines() if "**Booted**" in l][0]
+        self.assertIn("| `qemu` | `real` | `qemu-only` |", booted_line)
+
+        bad = explicit.replace('tested = "qemu"', 'tested = "green"')
+        self.write("docs/maturity.toml", toml([KERNEL_ENTRY, bad]))
+        with self.assertRaises(ValueError) as ctx:
+            gen_maturity.generate(self.paths)
+        self.assertIn("tested", str(ctx.exception))
 
     def test_invalid_integration_is_rejected(self):
         self.write(

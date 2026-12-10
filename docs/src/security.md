@@ -7,14 +7,14 @@ Official architectural ecosystem:
 
 ## Implementation Status Ledger
 
-To keep architectural claims transparent and verifiable, every security subsystem is classified below with its current implementation maturity and verification path:
+To keep architectural claims transparent and verifiable, every security subsystem is classified below with its current implementation maturity and verification path. Three claims are kept separate throughout: **implemented** (code exists), **tested** (a named harness/test passes — QEMU or automated), and **hardware validated** (observed on a physical device). No row below is hardware-validated; where a gate is QEMU-only, the row says so.
 
 | Subsystem | Status | Implementation & Verification | Current Limitations |
 |---|---|---|---|
 | **Package Signing (`nilpkg`)** | **Implemented** (Automated tests) | Ed25519 signature + SHA-256 payload digest + safe tar/zip extraction (`pkg/nilpkg/src/extract.rs`). Verified by 45+ unit/integration tests. | Hardware token / HSM signing not yet wired. |
 | **Permission Broker (`nilrt`)** | **Implemented** (Automated tests) | Per-app capability grants with atomic persistence, TTL auto-revocation, and path/device glob checks (`runtime/nilrt/src/permbroker.rs`). | Interactive UI prompt in `nilshell` is console/simulator-based. |
 | **Linux Namespaces (`nilrt`)** | **Implemented** (Linux/QEMU) | `CLONE_NEWPID`, `CLONE_NEWNS`, `CLONE_NEWNET`, `CLONE_NEWIPC`, `CLONE_NEWUTS` isolation (`runtime/nilrt/src/sandbox.rs`). The adversarial harness `build/sandbox-attack-test.py` (root; 6 cases, including a device created after the mount plan) proves a fresh `/proc`, hidden `/sys`, private `/tmp` and `/dev/shm`, a detached old root, uid/gid drop, seccomp user-notification path denial, network denial without the permission, and strict fail-closed setup. | Host-side Windows simulator (`nilsim`) uses per-app WebView2 user-data directories instead of Linux namespaces. No physical device has run the namespace path. |
-| **SELinux Policy (`security/selinux`)** | **Functional Prototype** (all 33 supervised services confined on QEMU, zero AVCs) | A CIL policy (`00-base.cil`..`90-neverallow.cil`) compiles with `secilc` into `policy.33`; ADR-0031/ADR-0041 record the class/user/role/SID model, domains, file contexts and boot order. `build/selinux/build-selinux-kernel.sh` builds a 6.6.110 kernel with SELinux/audit/securityfs/tmpfs-xattr; `build/selinux-probe.py` proves the kernel contract; `tools/nilselinux` applies the generated contexts before the policy exists; nilinit fails closed on labeling, load, setcon or enforce. Every one of the 33 supervised daemons has a domain, an exec type, a transition, a `file_context` and a readiness marker, and the gate reads the domain each service reports for itself (`--require-domains`). The nine socket-activated services get a `setsockcreate`-labelled listener (`socket_label`) and `nilipcprobe` gets a framed Ping/Pong over each (`--require-ipc`). The shell is a confined client (`nilshell_t` → `powerd_t`/`netd_t`/`nilbus_t`/`notifyd_sock_t`, proven by `onuron.shell_ipc_probe=1`). | The green boot is initramfs + `rootfstype=tmpfs`; the pinned Alpine kernel has no SELinux. A confined app (`.nilax`) payload talking to the service sockets, MCS/per-app categories, a device root filesystem and physical hardware are unproven; 271 unmatched files get the default `rootfs_t`, and `authd`/`crashd`/`logd`/`ntpd` share `nilos_data_t` for `/data/system` and `/data/logs`. |
+| **SELinux Policy (`security/selinux`)** | **Functional Prototype** (all 33 supervised services confined on QEMU, zero AVCs) | A CIL policy (`00-base.cil`..`90-neverallow.cil`) compiles with `secilc` into `policy.33`; ADR-0031/ADR-0041 record the class/user/role/SID model, domains, file contexts and boot order. `build/selinux/build-selinux-kernel.sh` builds a 6.6.110 kernel with SELinux/audit/securityfs/tmpfs-xattr; `build/selinux-probe.py` proves the kernel contract; `tools/nilselinux` applies the generated contexts before the policy exists; nilinit fails closed on labeling, load, setcon or enforce. Every one of the 33 supervised daemons has a domain, an exec type, a transition, a `file_context` and a readiness marker, and the gate reads the domain each service reports for itself (`--require-domains`). The nine socket-activated services get a `setsockcreate`-labelled listener (`socket_label`) and `nilipcprobe` gets a framed Ping/Pong over each (`--require-ipc`). The shell is a confined client (`nilshell_t` → `powerd_t`/`netd_t`/`nilbus_t`/`notifyd_sock_t`, proven by `onuron.shell_ipc_probe=1`). | The green boot is initramfs + `rootfstype=tmpfs`; the pinned Alpine kernel has no SELinux. A signed `.nilax` app now **runs** in `nilos_app_t` with an isolated uid from its installed payload (`tools/nilapp-probe`, `--require-app`), but an app **talking to a service socket** is still unproven: the sandbox has no `/run` view and `ipc-policy.toml` authorises uids 0/1000, not the per-app uid — that is a broker + permission-grant design task (development-plan P0-1.6), not a missing label. MCS/per-app categories, a device root filesystem and physical hardware are unproven; 271 unmatched files get the default `rootfs_t`, and `authd`/`crashd`/`logd`/`ntpd` share `nilos_data_t` for `/data/system` and `/data/logs`. |
 | **Storage Encryption (`nilkeyd`)** | **Functional Prototype** (QEMU-verified) | PIN + device-secret wrapped master key (AES-256-GCM under an Argon2id KEK, m=19456 KiB / t=2 / p=1) and a Linux `fscrypt v2` policy applied by `nilkeyd` at PIN unlock (`FS_IOC_ADD_ENCRYPTION_KEY`, `FS_IOC_GET/SET_ENCRYPTION_POLICY`), with explicit-lock key eviction (`FS_IOC_REMOVE_ENCRYPTION_KEY`). Legacy PBKDF2 records still unwrap and are rewritten on the next successful unlock. `build/fscrypt-probe.py` boots a real ext4 `-O encrypt` disk and drives the real CLI through init → apply → lock → wrong PIN → unlock → idempotent re-apply → different-key refusal, plus busy-lock refusal → eviction → read denied → re-unlock. | Applies to newly created files only; a device with existing plaintext needs a factory reset/migration. The device secret is a file (`0400`), not a TEE. Eviction is explicit-lock only (no suspend hook). Not every legacy `/data` path is migrated to the encrypted targets. No physical device has run it, and no timing measurement on real hardware exists. |
 | **Verified Boot (`vbmeta` / A-B)** | **Not implemented** | `build/mkvbmeta.py` produces a *custom* `ONURON_VBMETA_V1` descriptor (partition/size/root hash + Ed25519) with its own tests; no Android bootloader parses it and the fajita pipeline deliberately builds no `vbmeta.img`. `nilupd` verifies signed updates, which protects the update channel, not the bytes the bootloader loads. ADR-0039 separates the four claims (release signing / boot verification / descriptor prototype / measured boot). | No boot chain trust on a device: the stock bootloader trusts OnePlus's key, `flashing_allowed=false`, and no image has been verified at boot. No TPM/TEE measured boot. |
 
@@ -23,19 +23,29 @@ To keep architectural claims transparent and verifiable, every security subsyste
 ## 1. SELinux Policy Engine (CIL)
 
 OnuronOS keeps its SELinux policy source in CIL under `security/selinux/`. The
-policy is **compiled and audited**, but it is not yet enforcing: the image
-boots with `onuron.selinux=off`, `nilinit`'s refusal-without-policy logic is
-unchanged, and no enforcing boot has been run (ADR-0031).
+policy is **compiled, loaded, and booting enforcing in QEMU** (ADR-0041):
+`build/qemu-selinux-test.py --require-zero-avc --require-domains --require-ipc
+--require-app` reports `enforce=1`, 336 labels applied by `tools/nilselinux`
+before load, 33/33 supervised services self-reporting their own domain, framed
+Ping/Pong on all nine activation sockets, four confined shell client calls, and
+a signed `.nilax` app running as `nilos_app_t` — with **zero AVC denials**. This
+is QEMU evidence only: the boot uses `rootfstype=tmpfs` and a purpose-built
+6.6.110 kernel (the pinned Alpine kernel has no SELinux), and no physical
+device has booted enforcing. `onuron.selinux=off` remains an explicit, logged
+bring-up opt-out only; the product default fails closed.
 
 ```
 security/selinux/
 ├── policy/00-base.cil      # classes, users/roles, SIDs, fsuse/genfscon
 ├── policy/05-filecon.cil   # filecon source for the generated file_contexts
-├── policy/10-domains.cil   # init_t + native service domains, transitions
+├── policy/10-domains.cil   # init_t + core service domains, transitions
+├── policy/15-service-domains.cil # second-wave service domains (all 33 supervised)
 ├── policy/20-app-mcs.cil   # app placeholders (no MCS yet, no grants)
+├── policy/25-app-domain.cil# nilos_app_t grant set (deliberately not in `domain`)
 ├── policy/30-crypto-updates.cil  # nilkeyd / fscrypt
 ├── policy/31-android-bridge.cil  # deliberately deferred
 ├── policy/40-misc.cil      # nild, inputd, netd, powerd
+├── policy/45-service-access.cil # per-service data/socket grants
 ├── policy/50-media.cil     # deliberately deferred
 ├── policy/60-a11y-vpn.cil  # deliberately deferred
 ├── policy/90-neverallow.cil# compile-time security constraints
@@ -50,12 +60,22 @@ size and SHA-256; a compile error is fatal and never leaves a `policy.*`
 behind. The committed `fc/file_contexts` is regenerated with
 `build.sh --emit-fc`, not edited by hand.
 
-The policy is minimal on purpose. It defines `init_t` for PID 1 and only the
-domains whose source access has been audited: `nild`, `inputd`, `netd`,
-`powerd` and `nilkeyd`. There is no `unconfined` domain or role, MLS/MCS is
-disabled (per-app categories are not implemented), and domains for audio,
-camera, telephony, Bluetooth, the shell, `nilpkg`, SoftBus and Android
-compatibility are deliberately absent rather than guessed.
+The policy defines `init_t` for PID 1 and a domain + exec type + transition +
+`file_context` + readiness marker for **every** supervised service (all 33 in
+`etc/nilos/services.toml`; `build/test_selinux_policy.py` fails if a new service
+entry lacks any of the four). Grants are source-derived, not AVC-derived.
+There is no `unconfined` domain or role and MLS/MCS is disabled (per-app
+categories are not implemented). The native app domain `nilos_app_t`
+(`25-app-domain.cil`) is deliberately **not** a member of the service `domain`
+attribute: its whole grant set is payload execute/entrypoint, its own `/proc`
+entries, the stdio pipes `nilrt` hands it, and read of the installed tree.
+`nilrt` applies it via `/proc/self/attr/exec` after the privilege drop
+(`LaunchSpec::selinux_context`); because the sandbox sets
+`PR_SET_NO_NEW_PRIVS`, the policy also carries the `nnp_nosuid_transition`
+capability and `process2 { nnp_transition nosuid_transition }` — without them
+the kernel returns EPERM with no AVC. What is still missing by design: an
+app→service IPC path (broker + per-app uid acceptance + socket visibility in
+the sandbox), MCS categories, and device-rootfs offline labeling.
 
 ### Inviolable Invariants (`90-neverallow.cil`)
 - **No Direct Hardware Access**: The app domain may never read or write raw
@@ -85,6 +105,7 @@ Every native and third-party application runs inside an isolated sandbox managed
    - Permissions support `DENIED`, `GRANTED`, and `GRANTED_WHILE_IN_USE` with 7-day auto-revocation.
    - Strict enforcement fails closed: a failed `/sys` mask, denied-device mask, or `PR_SET_NO_NEW_PRIVS` aborts the launch rather than running with the restriction missing.
 4. **Adversarial verification**: `runtime/nilrt/src/bin/nilrt-sandbox-attack.rs` attacks the sandbox from inside, and `build/sandbox-attack-test.py` runs it as root (CI gate; exits 77 when root namespaces are unavailable). See ADR-0018 for the findings this harness made real.
+5. **SELinux app domain**: a strict installed app additionally transitions to `nilos_app_t` on exec and never inherits the console (`nilrt` hands it pipes and relays lines with an `[app]` prefix, because `/dev/console` and `/dev/null` stay `device_t`). Proven end-to-end in the enforcing QEMU image (`tools/nilapp-probe`: sign → `nilpkg` install → launch installed payload, isolated uid). **Not yet proven:** the app opening a service socket — no `/run` view in the sandbox and no per-app uid in `ipc-policy.toml`. That broker is the top security task (development-plan P0-1.6); until it exists, "confined client" is proven only for the shell, not for apps.
 
 ---
 

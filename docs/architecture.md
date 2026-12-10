@@ -30,7 +30,7 @@ Official architectural ecosystem:
 │       NilHAL C-ABI · Safe Rust dlopen · Halium Bridge       │
 ├─────────────────────────────────────────────────────────────┤
 │                      Linux LTS Kernel                       │
-│    GKI Baseline · DRM/KMS Drivers · SELinux Enforcing       │
+│    GKI Baseline · DRM/KMS Drivers · SELinux enforcing (QEMU)│
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -68,7 +68,7 @@ The Onuron OS codebase is organized as a unified Cargo workspace:
 - `runtime/nillang`: NilLang lexer/parser, compiler (`nilc`) and bytecode VM.
 - `runtime/nilrt`: Process isolation sandbox with Linux namespaces, seccomp BPF filters, and permission broker.
 - `runtime/nilui`: Reactive declarative UI framework with spring physics.
-- `runtime/nilui-gpu`: High-performance Vulkan 2D graphics engine.
+- `runtime/nilui-gpu`: DRM/KMS present path (raw KMS ioctls) + hand-rolled Wayland server (no libwayland) + CPU compositing into that present path. The Vulkan context is a stub (`new()` returns `Err`); there is no GPU backend yet — see `docs/maturity.toml`.
 - `pkg/nilpkg`: Atomic package manager with Ed25519 signatures and SHA-256 integrity verification.
 
 ---
@@ -124,3 +124,44 @@ and `runtime/nilui/Cargo.toml` and fails if the framework gains a dependency on
 presentation, shell, execution or distribution crates, if `alap` gains a
 `path =` dependency, or if `nilui` depends on `shell`/`nilshell`/`nilui-gpu`.
 The lifecycle and persistence contracts themselves are in ADR-0033.
+
+---
+
+## 5. Evidence axes, milestone and the presenter budget
+
+Every feature claim in this project carries three independent axes (the
+columns of `docs/maturity.toml`, rendered into `README.md`). They must never
+be collapsed into one another:
+
+| Axis | Question it answers | Values |
+|---|---|---|
+| **Implemented** | Does the code exist, at what maturity tier? | production / functional-prototype / experimental / stub / not-implemented |
+| **Tested** | What automated evidence exercises it? | `qemu` (boot harness) / `automated` (cargo/python tests, incl. the `nilsim --selftest` walkthrough) / `not-run` / `none` |
+| **Hardware validated** | Has it run on a physical device? | `validated` / `qemu-only` / `not-validated` / `none` |
+
+As of 2026-12-10 **no subsystem is hardware-validated**. The SELinux app domain
+is the worked example of why the axes stay separate: `nilos_app_t` is
+*implemented*, *tested* (enforcing QEMU boot with `--require-app`, zero AVCs),
+and *not* hardware-validated — and an app talking to a service socket is a
+fourth, still-open design item (a broker that grants a permission, accepts the
+per-app uid, and makes the socket visible inside the sandbox), not a label.
+
+**Current milestone gate** (maintainer decision, 2026-12-10): one real phone
+(OnePlus 6T) booting Onuron OS, showing its own UI, with working touch,
+persistent storage, and one `.nilax` app running securely, evidenced by logs
+under `docs/evidence/`. Until that gate passes, the development order is
+native-app security → complete native pipeline → OnePlus 6T bring-up → real
+display/input → audio/camera/power → Android compatibility → production
+hardening, and UI generations, additional apps and new daemons are frozen.
+Tasks, dependencies and acceptance commands: `docs/development-plan.md`.
+
+**Hardware-presenter performance budget (target, not measured).** ADR-0042
+notes the simulator pays two soft-disc glow blends per frame and ~4× pixel
+work for 2× supersampling; that is acceptable for a desktop simulator and is
+*not* a hardware design. When the DRM/KMS presenter drives a real panel, the
+budget to validate on the 6T (development-plan P1-6.5) is: damage-limited
+redraw only (no full-frame composite per commit), the ambient-glow wash baked
+into the background surface instead of blended per frame, supersampling off
+by default unless the memory-bandwidth measurement justifies it, and the
+presenter woken by the existing eventfd/commit signal rather than polling.
+No frame-time number is claimed until a panel measures it.
