@@ -88,7 +88,9 @@ SHELL_CLIENT_EXPECTED = ["power", "net", "bus", "notify"]
 APP_CTX = re.compile(r"APP: ctx=(\S+)")
 APP_UID = re.compile(r"APP: uid=(\d+) gid=(\d+)")
 APP_PAYLOAD = re.compile(r"APP: payload=(\S+)")
-APP_PROBE = re.compile(r"APP PROBE: ([a-z]+)=(\S+)")
+APP_PROBE = re.compile(r"APP PROBE: ([a-z]+(?:-[a-z]+)?)=(\S+)")
+APP_POWER_OK = re.compile(r"APP POWER: ok\b")
+APP_POWER_DENIED = re.compile(r"APP POWER: denied\b")
 # Services nilinit starts eagerly and that write a readiness marker. Each must
 # report its own domain; a service that silently stayed in init_t would print
 # `init_t` here and fail the gate.
@@ -190,6 +192,10 @@ def parse_serial(text):
         probe_line = APP_PROBE.search(line)
         if probe_line:
             result["app"][probe_line.group(1)] = probe_line.group(2)
+        if APP_POWER_OK.search(line):
+            result["app"]["power_ok"] = "ok"
+        if APP_POWER_DENIED.search(line):
+            result["app"]["power_denied"] = "denied"
         avc = AVC.search(line)
         if avc:
             perms = avc.group(1).split()
@@ -214,12 +220,16 @@ def summarise_avcs(avcs):
     return sorted(table.items(), key=lambda kv: -kv[1])
 
 
-def run_qemu(qemu, kernel, image, timeout, post_boot=3.0):
+def run_qemu(qemu, kernel, image, timeout, post_boot=3.0, app_ipc=False):
+    cmdline = (
+        "console=ttyS0 panic=1 selinux=1 audit=1 root=/dev/ram0 rootfstype=tmpfs"
+        " onuron.selinux_report=1 onuron.shell_ipc_probe=1 onuron.app_probe=1"
+        + (" onuron.app_ipc_probe=1" if app_ipc else "")
+        + " onuron.activate=inputd,camerad,telephonyd,btd,nilttsd,nilupd,notifyd,nilimed,nilandroidd"
+    )
     cmd = [
         qemu, "-m", "1024", "-kernel", kernel, "-initrd", image,
-        "-append", "console=ttyS0 panic=1 selinux=1 audit=1 root=/dev/ram0 rootfstype=tmpfs"
-        " onuron.selinux_report=1 onuron.shell_ipc_probe=1 onuron.app_probe=1"
-        " onuron.activate=inputd,camerad,telephonyd,btd,nilttsd,nilupd,notifyd,nilimed,nilandroidd",
+        "-append", cmdline,
         "-nographic", "-no-reboot", "-cpu", "max",
     ]
     print("==> booting:", " ".join(cmd[:8]), "...")
@@ -277,6 +287,9 @@ def main(argv=None):
                         help="fail unless nilipcprobe gets a Pong from every confined service socket")
     parser.add_argument("--require-app", action="store_true",
                         help="fail unless a .nilax app installs and runs in the app SELinux domain")
+    parser.add_argument("--require-app-ipc", action="store_true",
+                        help="fail unless a confined app completes a granted broker request to powerd "
+                             "and is denied the same request without the grant (ADR-0044)")
     parser.add_argument("--log", help="write the serial log here")
     options = parser.parse_args(argv)
 
@@ -293,7 +306,12 @@ def main(argv=None):
         print("[SKIP] qemu-system-x86_64 not found", file=sys.stderr)
         return EXIT_SKIP
 
-    serial, timed_out = run_qemu(qemu, options.kernel, options.image, options.timeout)
+    serial, timed_out = run_qemu(
+        qemu, options.kernel, options.image, options.timeout,
+        # The broker probe launches the app twice; give the serial drain room.
+        post_boot=15.0 if options.require_app_ipc else 3.0,
+        app_ipc=options.require_app_ipc,
+    )
     if options.log:
         with open(options.log, "w", encoding="utf-8") as handle:
             handle.write(serial)
@@ -400,6 +418,19 @@ def main(argv=None):
             failures.append(f"the app did not execute the installed payload: {payload}")
         if app.get("launch") != "ok":
             failures.append(f"the app launch did not succeed: {app.get('launch')}")
+    if options.require_app_ipc:
+        if app.get("power_ok") != "ok":
+            failures.append(
+                "the granted app did not complete a broker request to powerd "
+                "(no 'APP POWER: ok' line)"
+            )
+        if app.get("power_denied") != "denied":
+            failures.append(
+                "the ungranted app was not denied by the broker "
+                "(no 'APP POWER: denied' line)"
+            )
+        if app.get("launch-granted") != "ok" or app.get("launch-denied") != "ok":
+            failures.append("the app IPC probe launches did not both succeed as processes")
     if domains:
         print(f"  domains     {len(domains)} service(s) self-reported")
         for service, reported in sorted(domains.items()):
@@ -426,6 +457,8 @@ def main(argv=None):
         print("[OK] the shell reached powerd, netd, nilbus and notifyd through its own clients")
     if options.require_app:
         print("[OK] a .nilax app installed and ran in nilos_app_t with an isolated uid")
+    if options.require_app_ipc:
+        print("[OK] a confined app completed a granted powerd request via the broker and was denied without the grant")
     return EXIT_OK
 
 

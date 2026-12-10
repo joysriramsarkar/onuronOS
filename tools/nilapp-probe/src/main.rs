@@ -68,18 +68,44 @@ fn ensure_dev_key(key_dir: &Path) -> Result<nilpkg::Ed25519SigningKey, String> {
     Ok(key)
 }
 
+/// Broker probe mode (ADR-0044): `ONURON_APP_IPC_PROBE=granted|denied` (set
+/// by nilinit from the `onuron.app_ipc_probe=1` cmdline token; bare `1` is
+/// treated as granted). Both halves pack the app *requesting* `power.read`;
+/// granted additionally puts it in the granted set (broker issues the grant),
+/// denied launches with an empty granted set. nilinit runs the two halves as
+/// separate processes, like the product launcher does per app launch.
+#[derive(PartialEq, Eq)]
+enum PowerProbe {
+    Off,
+    Granted,
+    Denied,
+}
+
+fn power_probe_mode() -> PowerProbe {
+    match std::env::var("ONURON_APP_IPC_PROBE") {
+        Ok(v) if v == "denied" => PowerProbe::Denied,
+        Ok(v) if !v.is_empty() => PowerProbe::Granted,
+        _ => PowerProbe::Off,
+    }
+}
+
 fn build_and_install() -> Result<PathBuf, String> {
     std::fs::create_dir_all(WORK_DIR).map_err(|e| format!("work dir: {e}"))?;
     let key_dir = Path::new(KEY_DIR);
     let key = ensure_dev_key(key_dir)?;
 
     let package = Path::new(WORK_DIR).join(format!("{APP_ID}.nilax"));
+    let permissions: Vec<String> = if power_probe_mode() != PowerProbe::Off {
+        vec!["power.read".to_string()]
+    } else {
+        Vec::new()
+    };
     nilpkg::pack_package(
         APP_ID,
         "App check",
         APP_VERSION,
         "headless native app payload",
-        Vec::new(),
+        permissions,
         Path::new(PAYLOAD),
         &package,
         &key,
@@ -129,7 +155,7 @@ fn set_fscreate(context: Option<&str>) -> Result<(), String> {
         .map_err(|e| format!("write fscreate: {e}"))
 }
 
-fn launch(executable: &Path) -> Result<(), String> {
+fn launch(executable: &Path, granted: &[String], args: &[String]) -> Result<(), String> {
     let uid = app_uid(APP_ID);
     let spec = LaunchSpec {
         app_id: APP_ID.to_string(),
@@ -146,7 +172,7 @@ fn launch(executable: &Path) -> Result<(), String> {
             .into_owned(),
         uid,
         gid: uid,
-        permissions: Vec::new(),
+        permissions: granted.to_vec(),
         strict_permissions: true,
         mediate_paths: true,
         read_only_paths: vec![Path::new(APP_ROOT)
@@ -156,8 +182,8 @@ fn launch(executable: &Path) -> Result<(), String> {
         memory_limit_bytes: Some(64 * 1024 * 1024),
         selinux_context: Some(APP_CONTEXT.to_string()),
     };
-    println!("APP PROBE: launching pid-domain={APP_CONTEXT} uid={uid}");
-    lifecycle::launch(&spec, &executable.to_string_lossy(), &[]).map_err(|e| e.to_string())
+    println!("APP PROBE: launching pid-domain={APP_CONTEXT} uid={uid} granted={granted:?}");
+    lifecycle::launch(&spec, &executable.to_string_lossy(), args).map_err(|e| e.to_string())
 }
 
 fn main() -> std::process::ExitCode {
@@ -165,7 +191,30 @@ fn main() -> std::process::ExitCode {
         Ok(path) => path,
         Err(e) => return std::process::ExitCode::from(fail("install", e) as u8),
     };
-    if let Err(e) = launch(&executable) {
+    match power_probe_mode() {
+        PowerProbe::Granted => {
+            // Manifest requests power.read, launcher grants it, so lifecycle
+            // issues the broker grant and powerd answers.
+            let granted = vec!["power.read".to_string()];
+            if let Err(e) = launch(&executable, &granted, &["--power".to_string()]) {
+                return std::process::ExitCode::from(fail("launch-granted", e) as u8);
+            }
+            println!("APP PROBE: launch-granted=ok");
+            println!("APP PROBE: launch=ok");
+            return std::process::ExitCode::SUCCESS;
+        }
+        PowerProbe::Denied => {
+            // Same installed app, same request, NO grant issued. The app's
+            // own line must read `APP POWER: denied ...`.
+            if let Err(e) = launch(&executable, &[], &["--power".to_string()]) {
+                return std::process::ExitCode::from(fail("launch-denied", e) as u8);
+            }
+            println!("APP PROBE: launch-denied=ok");
+            return std::process::ExitCode::SUCCESS;
+        }
+        PowerProbe::Off => {}
+    }
+    if let Err(e) = launch(&executable, &[], &[]) {
         return std::process::ExitCode::from(fail("launch", e) as u8);
     }
     println!("APP PROBE: launch=ok");

@@ -32,6 +32,8 @@ pub const FS_KEY_DESCRIPTOR_SIZE: usize = 8;
 
 // fscrypt v2 constants from include/uapi/linux/fscrypt.h.
 pub const FSCRYPT_POLICY_V2: u8 = 2;
+/// `fscrypt_policy_v1.version` is 0 in the UAPI (the "1" is not in the struct).
+pub const FSCRYPT_POLICY_V1: u8 = 0;
 pub const FSCRYPT_MODE_AES_256_XTS: u8 = 1;
 pub const FSCRYPT_MODE_AES_256_CTS: u8 = 4;
 pub const FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR: u32 = 1;
@@ -347,6 +349,93 @@ pub fn decide_policy(
     }
 }
 
+/// Extract the 8-byte master-key descriptor from a raw v1 policy buffer
+/// (`fscrypt_policy_v1`: version/contents/filenames/flags, then descriptor
+/// at offset 4). Returns `None` for non-v1 buffers. Pure so the v1 lock
+/// path's parsing is testable off Linux.
+pub fn v1_descriptor(policy: &[u8; 24]) -> Option<[u8; FS_KEY_DESCRIPTOR_SIZE]> {
+    if policy[0] != FSCRYPT_POLICY_V1 {
+        return None;
+    }
+    let mut descriptor = [0u8; FS_KEY_DESCRIPTOR_SIZE];
+    descriptor.copy_from_slice(&policy[4..4 + FS_KEY_DESCRIPTOR_SIZE]);
+    if descriptor.iter().all(|b| *b == 0) {
+        return None;
+    }
+    Some(descriptor)
+}
+
+/// Migration stance for a directory about to receive a policy (P1-3.3):
+/// fscrypt encrypts new files only, and the kernel rejects SET_POLICY on a
+/// non-empty directory, so a populated plaintext directory needs a factory
+/// reset (the documented stance in ADR-0019) or an explicit migration --
+/// never a silent "encrypted" claim over readable plaintext.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrationAssessment {
+    /// No policy yet and no files: safe to apply.
+    Empty,
+    /// No policy, but plaintext files already exist.
+    PlaintextFiles(usize),
+    /// A policy already exists (nothing to migrate).
+    Encrypted,
+}
+
+/// Pure decision behind [`assess_migration`].
+pub fn decide_migration(has_policy: bool, file_count: usize) -> MigrationAssessment {
+    if has_policy {
+        MigrationAssessment::Encrypted
+    } else if file_count > 0 {
+        MigrationAssessment::PlaintextFiles(file_count)
+    } else {
+        MigrationAssessment::Empty
+    }
+}
+
+/// Count regular files under `dir` (bounded walk) and assess migration.
+/// Best-effort: unreadable subdirectories are skipped, so the count is a
+/// lower bound -- enough to refuse a populated directory, never presented
+/// as an exact inventory.
+#[cfg(target_os = "linux")]
+pub fn assess_migration(dir: &std::path::Path, has_policy: bool) -> MigrationAssessment {
+    if has_policy {
+        return MigrationAssessment::Encrypted;
+    }
+    decide_migration(false, count_regular_files(dir))
+}
+
+#[cfg(target_os = "linux")]
+fn count_regular_files(dir: &std::path::Path) -> usize {
+    const LIMIT: usize = 100_000;
+    let mut count = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if count >= LIMIT {
+                return count;
+            }
+            let path = entry.path();
+            match std::fs::metadata(&path) {
+                Ok(md) if md.is_dir() => stack.push(path),
+                Ok(md) if md.is_file() => count += 1,
+                _ => {}
+            }
+        }
+    }
+    count
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn assess_migration(_dir: &std::path::Path, has_policy: bool) -> MigrationAssessment {
+    if has_policy {
+        MigrationAssessment::Encrypted
+    } else {
+        MigrationAssessment::Empty
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -575,9 +664,7 @@ mod linux {
     /// Read the directory's current policy. `Ok(None)` means "not encrypted"
     /// (the kernel returns `ENODATA`). The version is at union offset 0 and the
     /// v2 identifier at union offset 8 (`fscrypt_policy_v2` layout).
-    fn get_policy(
-        fd: std::os::unix::io::RawFd,
-    ) -> std::io::Result<Option<(u8, [u8; super::FSCRYPT_KEY_IDENTIFIER_SIZE])>> {
+    fn get_policy_raw(fd: std::os::unix::io::RawFd) -> std::io::Result<Option<[u8; 24]>> {
         let mut arg = FscryptGetPolicyExArg {
             policy_size: std::mem::size_of::<FscryptPolicyV2>() as u64,
             policy: [0u8; 24],
@@ -590,9 +677,20 @@ mod linux {
             }
             return Err(err);
         }
-        let mut id = [0u8; super::FSCRYPT_KEY_IDENTIFIER_SIZE];
-        id.copy_from_slice(&arg.policy[8..8 + super::FSCRYPT_KEY_IDENTIFIER_SIZE]);
-        Ok(Some((arg.policy[0], id)))
+        Ok(Some(arg.policy))
+    }
+
+    fn get_policy(
+        fd: std::os::unix::io::RawFd,
+    ) -> std::io::Result<Option<(u8, [u8; super::FSCRYPT_KEY_IDENTIFIER_SIZE])>> {
+        match get_policy_raw(fd)? {
+            None => Ok(None),
+            Some(policy) => {
+                let mut id = [0u8; super::FSCRYPT_KEY_IDENTIFIER_SIZE];
+                id.copy_from_slice(&policy[8..8 + super::FSCRYPT_KEY_IDENTIFIER_SIZE]);
+                Ok(Some((policy[0], id)))
+            }
+        }
     }
 
     fn unsupported(op: &str, err: std::io::Error) -> FscryptResult {
@@ -688,7 +786,22 @@ mod linux {
                     dir.display()
                 ))
             }
-            super::PolicyAction::Set => {}
+            super::PolicyAction::Set => {
+                // P1-3.3 stance: never silently set a policy over existing
+                // plaintext (the kernel rejects it with ENOTEMPTY anyway).
+                // Name the count so the user gets the honest instruction:
+                // factory reset / explicit migration first (ADR-0019).
+                if let super::MigrationAssessment::PlaintextFiles(n) =
+                    super::assess_migration(dir, false)
+                {
+                    return FscryptResult::unsupported(format!(
+                        "{} contains {} existing plaintext file(s); fscrypt encrypts new files only -- \
+                         factory reset or migrate first (ADR-0019), not retroactive encryption",
+                        dir.display(),
+                        n
+                    ));
+                }
+            }
         }
 
         let policy = FscryptPolicyV2 {
@@ -740,6 +853,16 @@ mod linux {
         spec
     }
 
+    fn spec_for_descriptor(desc: &[u8; super::FS_KEY_DESCRIPTOR_SIZE]) -> FscryptKeySpecifier {
+        let mut spec = FscryptKeySpecifier {
+            type_: super::FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR,
+            reserved: 0,
+            union_bytes: [0u8; 32],
+        };
+        spec.union_bytes[..desc.len()].copy_from_slice(desc);
+        spec
+    }
+
     fn map_errno(err: &std::io::Error) -> RemovalError {
         match err.raw_os_error() {
             Some(libc::ENOKEY) => RemovalError::KeyNotFound,
@@ -757,10 +880,10 @@ mod linux {
     /// Returns `(presence, user_count)`.
     fn get_key_status(
         fd: std::os::unix::io::RawFd,
-        id: &[u8; super::FSCRYPT_KEY_IDENTIFIER_SIZE],
+        spec: FscryptKeySpecifier,
     ) -> std::io::Result<(super::KeyPresence, u32)> {
         let mut arg = FscryptGetKeyStatusArg {
-            key_spec: spec_for_identifier(id),
+            key_spec: spec,
             reserved: [0u32; 6],
             status: 0,
             status_flags: 0,
@@ -789,12 +912,9 @@ mod linux {
 
     /// One `FS_IOC_REMOVE_ENCRYPTION_KEY` call (or an `_ALL_USERS` retry when
     /// another keyring user still claims the key).
-    fn remove_key(
-        fd: std::os::unix::io::RawFd,
-        id: &[u8; super::FSCRYPT_KEY_IDENTIFIER_SIZE],
-    ) -> RemovalAttempt {
+    fn remove_key(fd: std::os::unix::io::RawFd, spec: FscryptKeySpecifier) -> RemovalAttempt {
         let mut arg = FscryptRemoveKeyArg {
-            key_spec: spec_for_identifier(id),
+            key_spec: spec,
             removal_status_flags: 0,
             reserved: [0u32; 5],
         };
@@ -810,7 +930,7 @@ mod linux {
         // ALL_USERS (same CAP_SYS_ADMIN requirement) and re-read the flags.
         if flags & super::FSCRYPT_KEY_REMOVAL_STATUS_FLAG_OTHER_USERS != 0 {
             let mut all = FscryptRemoveKeyArg {
-                key_spec: spec_for_identifier(id),
+                key_spec: spec,
                 removal_status_flags: 0,
                 reserved: [0u32; 5],
             };
@@ -822,7 +942,7 @@ mod linux {
             flags |= all.removal_status_flags;
         }
 
-        let (status_after, user_count) = match get_key_status(fd, id) {
+        let (status_after, user_count) = match get_key_status(fd, spec) {
             Ok((presence, users)) => (Some(presence), users),
             // Older kernels (< 5.14) have REMOVE but not GET_KEY_STATUS. The
             // result is then reported as unverified rather than guessed.
@@ -911,7 +1031,7 @@ mod linux {
             }
         };
 
-        let existing = match get_policy(file.as_raw_fd()) {
+        let existing = match get_policy_raw(file.as_raw_fd()) {
             Ok(v) => v,
             Err(e) => {
                 return match e.raw_os_error() {
@@ -930,20 +1050,30 @@ mod linux {
             }
         };
         let display = dir.display().to_string();
-        let id = match existing {
+        // (key spec, hex label for the result). v1 policies name their key by
+        // the 8-byte descriptor at offset 4 (P1-3.2: evict those too, instead
+        // of refusing -- a v1 key left resident is still unlocked data).
+        let (spec, id_hex) = match existing {
             None => {
                 return super::EvictResult::not_encrypted(format!(
                     "{}: not encrypted; no key to evict",
                     display
                 ))
             }
-            Some((super::FSCRYPT_POLICY_V2, id)) => id,
-            Some((version, _)) => {
-                return super::EvictResult::failed(format!(
-                    "{}: policy version {} is not fscrypt v2; refusing to guess which key to evict",
-                    display, version
-                ))
+            Some(policy) if policy[0] == super::FSCRYPT_POLICY_V2 => {
+                let mut id = [0u8; super::FSCRYPT_KEY_IDENTIFIER_SIZE];
+                id.copy_from_slice(&policy[8..8 + super::FSCRYPT_KEY_IDENTIFIER_SIZE]);
+                (spec_for_identifier(&id), super::hex(&id))
             }
+            Some(policy) => match super::v1_descriptor(&policy) {
+                Some(desc) => (spec_for_descriptor(&desc), super::hex(&desc)),
+                None => {
+                    return super::EvictResult::failed(format!(
+                        "{}: policy version {} has no readable v1 descriptor or v2 identifier; refusing to guess which key to evict",
+                        display, policy[0]
+                    ))
+                }
+            },
         };
         // Drop the target directory's fd before removing: an inode using the
         // key that is still open makes the kernel keep the key (FILES_BUSY).
@@ -968,7 +1098,7 @@ mod linux {
         };
         let fd = anchor.as_raw_fd();
 
-        let before = match get_key_status(fd, &id) {
+        let before = match get_key_status(fd, spec) {
             Ok((presence, _)) => presence,
             Err(e) => match e.raw_os_error() {
                 // No status ioctl: still try the removal, but the result is
@@ -992,10 +1122,10 @@ mod linux {
                 RemovalAttempt::Err(RemovalError::KeyNotFound),
             ),
             super::EvictAction::Remove => {
-                super::interpret_removal(&display, before, remove_key(fd, &id))
+                super::interpret_removal(&display, before, remove_key(fd, spec))
             }
         };
-        result.key_identifier_hex = Some(super::hex(&id));
+        result.key_identifier_hex = Some(id_hex);
         result
     }
 }
@@ -1003,6 +1133,31 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v1_descriptor_extracts_offset_4_and_rejects_other_versions() {
+        let mut policy = [0u8; 24];
+        // fscrypt_policy_v1: version(0) contents filenames flags descriptor[8]
+        policy[0] = FSCRYPT_POLICY_V1;
+        policy[4..12].copy_from_slice(&[0xde, 0xad, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(v1_descriptor(&policy), Some([0xde, 0xad, 1, 2, 3, 4, 5, 6]));
+        policy[0] = FSCRYPT_POLICY_V2;
+        assert_eq!(v1_descriptor(&policy), None);
+        // Zero descriptor is not a usable key name.
+        let mut empty = [0u8; 24];
+        empty[0] = FSCRYPT_POLICY_V1;
+        assert_eq!(v1_descriptor(&empty), None);
+    }
+
+    #[test]
+    fn migration_assessment_distinguishes_empty_plaintext_and_encrypted() {
+        assert_eq!(decide_migration(true, 5), MigrationAssessment::Encrypted);
+        assert_eq!(decide_migration(false, 0), MigrationAssessment::Empty);
+        assert_eq!(
+            decide_migration(false, 3),
+            MigrationAssessment::PlaintextFiles(3)
+        );
+    }
 
     #[test]
     fn derive_key_is_64_bytes_and_deterministic() {

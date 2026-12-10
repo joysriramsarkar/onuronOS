@@ -207,6 +207,12 @@
 ;; tmpfs has fs_use_trans, so a socket created inside a labeled directory is
 ;; still tmpfs_t until an fscreate label is set; allow the bind for now.
 (allow socket_server tmpfs_t (sock_file (create read write open getattr setattr unlink rename)))
+;; A daemon that creates its socket's parent dir may need to make it
+;; traversable (nilsd::make_socket_connectable, ADR-0044). Socket file modes
+;; are not the authorization layer (SO_PEERCRED + policy is), so this is a
+;; mode-only grant on tmpfs dirs, not data access.
+(allow socket_server tmpfs_t (dir (setattr)))
+(allow powerd_t tmpfs_t (dir (setattr)))
 (allow socket_server self (unix_stream_socket (create bind listen accept connect read write getattr setattr)))
 
 ;; --- PID 1 (nilinit) --------------------------------------------------------

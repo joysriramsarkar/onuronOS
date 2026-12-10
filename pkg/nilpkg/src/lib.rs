@@ -267,6 +267,9 @@ pub const ALLOWED_PERMISSIONS: &[&str] = &[
     "bluetooth",
     "wifi",
     "cellular",
+    // Broker-gated service sockets (ADR-0044): read-only battery telemetry
+    // via powerd. Write/control power operations stay unpermissioned.
+    "power.read",
 ];
 
 pub fn check_compatibility(manifest: &Manifest) -> Result<(), String> {

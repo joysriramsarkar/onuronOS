@@ -1,0 +1,58 @@
+# ADR-0046 — Measured/verified boot design (design only; nothing implemented as boot trust)
+
+- **Status:** accepted (design); implementation NOT RUN (P1-1.1/1.2/1.5 open)
+- **Date:** 2026-12-10
+- **Owning layer:** bootloader → kernel → initramfs → `nilinit` → `nilupd` slot metadata.
+- **Closes:** plan P1-1.3 (design). Does not close P1-1.1, P1-1.2, P1-1.4, P1-1.5.
+- **Builds on:** ADR-0035 (release signature gate), ADR-0039 (four distinct claims).
+
+## Context
+
+Updates are signed, but nothing verifies what the bootloader loads. The
+project has repeatedly refused to call update signing "verified boot". This
+ADR records the intended design so the implementation slices (P1-1.1/1.2/1.5)
+have a fixed contract, and so the limits are stated before code exists.
+
+## Design
+
+1. **Software root first (QEMU-provable slice).** The release pipeline signs
+   a manifest covering kernel image, initramfs and kernel cmdline
+   (Ed25519, ADR-0035 scheme, real release key when it exists). The digest
+   is passed to `nilinit` out-of-band of the cmdline where possible
+   (bootloader-provided `/proc/cmdline` is caller-controlled in QEMU, so in
+   QEMU this proves *tamper evidence*, not a hardware root — stated plainly
+   in every log line). `nilinit` refuses to supervise services on mismatch
+   and drops to recovery.
+2. **Slot binding (P1-1.2).** The same digest pair is recorded in `nilupd`
+   slot metadata at apply time (the slot meta already records tree/image
+   digests); rollback to a slot whose recorded digest no longer matches the
+   signed release manifest is refused. A downgraded slot is detectable
+   because its index is inside the signed metadata, not beside it.
+3. **TPM measured boot (hardware slice).** Where a TPM exists: kernel/init
+   measure into PCRs 8/9 along the shim→kernel→initramfs chain, event log
+   preserved at `/sys/kernel/security/tpm0/binary_bios_measurements`-style
+   path, attestation is a *release/verification* act (check-release with a
+   quote), never a boot-time gate on the device itself. No TPM exists in
+   QEMU or on the 6T by default, so this stays PLANNED until hardware.
+4. **OnePlus 6T bootloader reality (P1-1.4).** The stock ABL verifies only
+   OnePlus-signed chains. On an unlocked bootloader there is no Onuron root
+   of trust unless the bootloader accepts our key — it does not. The honest
+   6T stance today: unlocked bootloader + signed-userspace verification
+   (this ADR's slice 1) + recovery path. AVB `vbmeta` with our key is only
+   meaningful where a bootloader honours it (ADR-0039); we do not build one
+   speculatively.
+
+## Non-goals / honesty rules
+
+- No "verified boot" claim without a booting device log showing refusal of
+  a tampered image (P1-1.5 negative tests: tampered initramfs, wrong key,
+  downgraded slot — QEMU-bootable once slice 1 lands).
+- The custom `ONURON_VBMETA_V1` descriptor remains a prototype that no
+  bootloader parses; it is not this design's mechanism.
+- A QEMU pass proves the *checking code*, not a hardware root of trust.
+
+## Validation path (when implemented)
+
+- `build/qemu-*-test.py` extension: tampered initramfs refused (recovery),
+  good image boots; wrong-key and downgrade-index cases fail closed.
+- Until then: this ADR is the only deliverable, and P1-1.1/1.2/1.5 stay open.

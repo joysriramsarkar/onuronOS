@@ -58,7 +58,7 @@
 (class fd (use))
 
 (class sock_file
-  (ioctl read write open getattr setattr create unlink rename lock append map))
+  (ioctl read write open getattr setattr create unlink rename lock append map mounton))
 
 (class unix_stream_socket
   (create bind connect connectto listen accept read write getattr setattr

@@ -62,8 +62,8 @@ jobs:
         # Short gate for the F3 harness; the scheduled workflow runs it for 4h.
         timeout-minutes: 6
         run: python3 build/qemu-soak.py --duration 45 --interval 5
-      # The recovery decision logic is arch-neutral userspace; it is wired into
-      # the x86_64 leg to keep the aarch64 job's runtime bounded.
+      # The recovery decision logic is arch-neutral userspace; this leg runs
+      # it on x86_64 and the aarch64 job below runs the same harness (P1-4.5).
       - name: QEMU recovery-path test (flag, boot counter, factory reset, corrupt disk)
         timeout-minutes: 12
         run: python3 build/qemu-recovery-test.py
@@ -97,6 +97,11 @@ jobs:
       - name: QEMU ARM64 end-to-end reboot persistence test
         timeout-minutes: 3
         run: python3 build/qemu-persistence-test.py --target qemu-aarch64
+      # P1-4.5 parity: the recovery harness already accepts --target; run the
+      # same flag/counter/reset/corrupt-disk boots on aarch64 that x86_64 gets.
+      - name: QEMU ARM64 recovery-path test (flag, boot counter, factory reset, corrupt disk)
+        timeout-minutes: 4
+        run: python3 build/qemu-recovery-test.py --target qemu-aarch64
       - name: Upload ARM64 build manifest artifact
         uses: actions/upload-artifact@v4
         if: always()

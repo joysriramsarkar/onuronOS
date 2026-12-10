@@ -70,6 +70,12 @@ make defconfig
   --enable TMPFS_XATTR \
   --enable EXT4_FS \
   --enable EXT4_FS_SECURITY \
+  --enable FS_ENCRYPTION \
+  --enable CRYPTO_CTS \
+  --enable CRYPTO_XTS \
+  --enable CRYPTO_CBC \
+  --enable CRYPTO_AES \
+  --enable CRYPTO_SHA256 \
   --enable VIRTIO \
   --enable VIRTIO_PCI \
   --enable VIRTIO_BLK \
@@ -94,6 +100,9 @@ for sym in \
   CONFIG_AUDIT=y \
   CONFIG_TMPFS_XATTR=y \
   CONFIG_EXT4_FS=y \
+  CONFIG_FS_ENCRYPTION=y \
+  CONFIG_CRYPTO_CTS=y \
+  CONFIG_CRYPTO_XTS=y \
   CONFIG_BLK_DEV_INITRD=y
 do
   if ! grep -qx "$sym" .config; then

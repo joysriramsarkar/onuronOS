@@ -125,6 +125,34 @@ audit: type=1400 audit(1.2:3): avc:  denied  { read open } for pid=12 comm="nild
             harness.SHELL_CLIENT_EXPECTED, ["power", "net", "bus", "notify"]
         )
 
+    def test_parses_app_power_broker_results(self):
+        serial = (
+            "[app] APP POWER: ok simulated=true capacity=85 status=Discharging\n"
+            "[app] APP POWER: denied powerd is not reachable on any known socket\n"
+            "APP PROBE: launch-granted=ok\n"
+            "APP PROBE: launch-denied=ok\n"
+        )
+        parsed = harness.parse_serial(serial)
+        self.assertEqual(parsed["app"]["power_ok"], "ok")
+        self.assertEqual(parsed["app"]["power_denied"], "denied")
+        self.assertEqual(parsed["app"]["launch-granted"], "ok")
+        self.assertEqual(parsed["app"]["launch-denied"], "ok")
+
+    def test_release_boot_paths_never_emit_selinux_off(self):
+        # P1-2.4: onuron.selinux=off is a logged bring-up opt-out only. The
+        # release image path (build.py, qemu boot scripts, mkinitramfs) must
+        # never put the token on a product cmdline; only the Android
+        # container bring-up harness may opt in explicitly.
+        import pathlib
+        top = pathlib.Path(HERE).parent
+        offenders = []
+        for rel in ("build/build.py", "build/build.sh", "build/mkinitramfs.py",
+                    "build/qemu-boot.sh", "build/qemu-boot.ps1"):
+            path = top / rel
+            if path.is_file() and "onuron.selinux=off" in path.read_text(encoding="utf-8", errors="ignore"):
+                offenders.append(rel)
+        self.assertEqual(offenders, [])
+
     def test_parses_the_app_payload_report(self):
         serial = (
             "[app] APP: ctx=system_u:system_r:nilos_app_t\n"

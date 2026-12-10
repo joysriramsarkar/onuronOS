@@ -56,10 +56,24 @@ struct PolicyFile {
     services: HashMap<String, ServicePolicy>,
 }
 
+/// Default directory holding per-app broker grants (ADR-0044).
+///
+/// The launcher (running as root, e.g. nilrt via `lifecycle::launch`) writes
+/// one `<uid>.grant` file per granted app uid, listing the services that
+/// uid may use. Daemons read it at connect time; the directory is on the
+/// tmpfs `/run`, is recreated every boot, and is invisible to apps (0700
+/// root). A missing directory simply means "no app grants" (fail closed).
+pub const DEFAULT_APP_GRANTS_DIR: &str = "/run/nilos/app-grants";
+
+/// Environment override for the app-grants directory (tests, bring-up).
+pub const APP_GRANTS_ENV: &str = "ONURON_APP_GRANTS_DIR";
+
 /// A parsed IPC authorization policy.
 #[derive(Debug, Clone, Default)]
 pub struct IpcPolicy {
     services: HashMap<String, ServicePolicy>,
+    /// Per-app broker grants (ADR-0044). `None` = static policy only.
+    app_grants_dir: Option<std::path::PathBuf>,
 }
 
 impl IpcPolicy {
@@ -69,6 +83,7 @@ impl IpcPolicy {
             toml::from_str(text).map_err(|e| format!("invalid IPC policy: {e}"))?;
         Ok(IpcPolicy {
             services: file.services,
+            app_grants_dir: None,
         })
     }
 
@@ -81,7 +96,7 @@ impl IpcPolicy {
     /// absent or malformed (logged, not fatal — an unreadable policy must not
     /// stop daemons from booting, but it must also not silently allow).
     pub fn load_or_builtin(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
+        let mut policy = match std::fs::read_to_string(path) {
             Ok(text) => match Self::from_toml(&text) {
                 Ok(p) => p,
                 Err(e) => {
@@ -90,7 +105,15 @@ impl IpcPolicy {
                 }
             },
             Err(_) => Self::builtin(),
-        }
+        };
+        policy.app_grants_dir = Some(app_grants_dir());
+        policy
+    }
+
+    /// Attach (or replace) the per-app broker-grants directory.
+    pub fn with_app_grants_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.app_grants_dir = Some(dir.into());
+        self
     }
 
     /// The policy for a service, if defined.
@@ -100,9 +123,16 @@ impl IpcPolicy {
 
     /// Decide whether `cred` may talk to `service`. Unknown services are
     /// denied so every new socket has to be added to the policy deliberately.
+    ///
+    /// Order: the static policy first; then the per-app broker grants
+    /// (ADR-0044) — a launcher-issued grant file naming this peer uid and
+    /// this exact service. The uid is kernel-attested (`SO_PEERCRED`), and
+    /// only the root launcher may write grant files, so an app cannot
+    /// self-grant. A grant for one service never implies another.
     pub fn authorize(&self, service: &str, cred: PeerCred) -> Result<(), String> {
         match self.services.get(service) {
             Some(policy) if policy.permits(cred) => Ok(()),
+            Some(_) if self.app_grant_allows(service, cred.uid) => Ok(()),
             Some(_) => Err(format!(
                 "denied: uid {} gid {} pid {} is not permitted to use '{}'",
                 cred.uid, cred.gid, cred.pid, service
@@ -113,6 +143,48 @@ impl IpcPolicy {
             )),
         }
     }
+
+    fn app_grant_allows(&self, service: &str, uid: u32) -> bool {
+        let Some(dir) = &self.app_grants_dir else {
+            return false;
+        };
+        grant_file_allows(dir, uid, service)
+    }
+}
+
+/// The app-grants directory for this process: env override, else default.
+pub fn app_grants_dir() -> std::path::PathBuf {
+    match std::env::var(APP_GRANTS_ENV) {
+        Ok(v) if !v.is_empty() => std::path::PathBuf::from(v),
+        _ => std::path::PathBuf::from(DEFAULT_APP_GRANTS_DIR),
+    }
+}
+
+/// True when `<dir>/<uid>.grant` exists, is acceptably owned, and names
+/// `service`. Owner rule (Unix): the file must be owned by root or by this
+/// process's euid (the production case is root-owned files read by a root
+/// daemon; unit tests run as the file owner). Anything else is refused.
+pub fn grant_file_allows(dir: &Path, uid: u32, service: &str) -> bool {
+    let path = dir.join(format!("{uid}.grant"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::metadata(&path) {
+            Ok(md) => {
+                let owner = md.uid();
+                let euid = unsafe { libc::geteuid() };
+                if owner != 0 && owner != euid {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    text.lines()
+        .any(|line| line.trim() == format!("service={service}"))
 }
 
 /// Look up an already-open policy, or the built-in one if loading failed.
@@ -264,6 +336,36 @@ mod tests {
         .unwrap();
         assert!(policy.authorize("shellonly", cred(1000, 0, 1)).is_ok());
         assert!(policy.authorize("shellonly", cred(0, 0, 1)).is_err());
+    }
+
+    #[test]
+    fn app_grant_allows_only_the_named_service_for_that_uid() {
+        let dir = std::env::temp_dir().join(format!("nilpolicy-grants-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("18441.grant"),
+            "service=powerd\napp_id=org.onuron.appcheck\n",
+        )
+        .unwrap();
+        let policy = IpcPolicy::from_toml(DEFAULT_POLICY_TOML)
+            .unwrap()
+            .with_app_grants_dir(&dir);
+        // Granted: the exact service for the exact (kernel-attested) uid.
+        assert!(policy.authorize("powerd", cred(18441, 18441, 7)).is_ok());
+        // Same uid, different service: no grant.
+        assert!(policy.authorize("netd", cred(18441, 18441, 7)).is_err());
+        // Different uid, same service: no grant.
+        assert!(policy.authorize("powerd", cred(18442, 18442, 7)).is_err());
+        // Static policy still wins for its own uids without any grant file.
+        assert!(policy.authorize("powerd", cred(1000, 1000, 7)).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_grants_dir_means_no_app_access() {
+        let policy = IpcPolicy::from_toml(DEFAULT_POLICY_TOML).unwrap();
+        assert!(policy.authorize("powerd", cred(18441, 18441, 7)).is_err());
     }
 
     #[test]
