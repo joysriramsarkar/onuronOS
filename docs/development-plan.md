@@ -408,7 +408,7 @@ Tasks:
 
 - [ ] P1-3.1 Suspend/screen-off eviction once a product suspend hook exists;
       otherwise document why only explicit lock evicts.
-- [x] P1-3.2 Lock evicts v1 policies: the descriptor at offset 4 of the raw policy is extracted (`v1_descriptor`, unit-tested) and removed via a DESCRIPTOR key spec through the same status-verified path; unknown versions still fail closed instead of guessing. QEMU coverage of a v1 directory is NOT RUN (probe drives v2 dirs). Evict v1/unknown policies instead of refusing them (or document
+- [x] P1-3.2 Lock evicts v1 policies: the descriptor at offset 4 of the raw policy is extracted (`v1_descriptor`, unit-tested) and removed via a DESCRIPTOR key spec through the same status-verified path; unknown versions still fail closed instead of guessing. QEMU coverage landed: `build/fscrypt-probe.py` now also creates a real v1-policy directory (descriptor key spec + 12-byte v1 policy), and the probe proves `nilkeyd fscrypt lock` evicts it, a second lock is idempotent, and the data reads back after the descriptor key is re-added. Evict v1/unknown policies instead of refusing them (or document
       the migration requirement).
 - [x] P1-3.3 Factory-reset-only stance kept, now with detection: `assess_migration`/`decide_migration` count existing plaintext files and apply refuses with the count + reset/migrate instruction instead of an opaque ENOTEMPTY (unit-tested). No migration tool is built (recorded stance in ADR-0019 + this plan). Plaintext-to-encrypted migration tool (or a factory-reset-only
       stance with a test that detects plaintext).

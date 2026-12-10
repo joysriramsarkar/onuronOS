@@ -144,6 +144,43 @@ static int add_probe_key(int fd) {
     return ioctl(fd, _IOWR('f', 23, struct fscrypt_add_key_arg), buf);
 }
 
+/* Legacy v1 policy (12 bytes): version byte 0, 8-byte key descriptor at
+ * offset 4. The descriptor is userspace-chosen, so the key must be added
+ * with a DESCRIPTOR key specifier (type 1, root-only) before the policy
+ * can be set. This is the on-disk shape pre-v2 Android/older fscrypt
+ * directories still carry; nilkeyd lock must evict it too (P1-3.2). */
+struct fscrypt_policy_v1_probe {
+    unsigned char version; /* FSCRYPT_POLICY_V1 = 0 */
+    unsigned char contents_encryption_mode;
+    unsigned char filenames_encryption_mode;
+    unsigned char flags;
+    unsigned char master_key_descriptor[8];
+};
+
+static int add_descriptor_key(int fd, const unsigned char desc[8]) {
+    unsigned char buf[ADD_KEY_HEADER + KEY_LEN];
+    memset(buf, 0, sizeof(buf));
+    struct fscrypt_key_specifier *spec = (struct fscrypt_key_specifier *)buf;
+    spec->type = 1; /* FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR */
+    memcpy(spec->u, desc, 8);
+    unsigned int *raw_size = (unsigned int *)(buf + sizeof(*spec));
+    *raw_size = KEY_LEN;
+    for (int i = 0; i < KEY_LEN; i++)
+        buf[ADD_KEY_HEADER + i] = (unsigned char)(0xA0 + i);
+    return ioctl(fd, _IOWR('f', 23, struct fscrypt_add_key_arg), buf);
+}
+
+static int set_v1_policy(int fd, const unsigned char desc[8]) {
+    struct fscrypt_policy_v1_probe pol;
+    memset(&pol, 0, sizeof(pol));
+    pol.version = 0;
+    pol.contents_encryption_mode = 1;  /* AES-256-XTS */
+    pol.filenames_encryption_mode = 4; /* AES-256-CTS */
+    pol.flags = 0;
+    memcpy(pol.master_key_descriptor, desc, 8);
+    return ioctl(fd, _IOR('f', 19, struct fscrypt_policy_v1_probe), &pol);
+}
+
 static int run_nilkeyd_at(const char *sub, const char *pin, const char *dir,
                            const char *record, const char *secret) {
     char *argv[12];
@@ -532,7 +569,93 @@ int main(void) {
         say("PROBE: FAIL second apply while unlocked was not idempotent\n");
         finish(1);
     }
-    say("PROBE: READY fscrypt v2 eviction/idempotence/unlock verified\n");
+    // ── Legacy v1 policy directory: nilkeyd lock must evict it too ──────────
+    // A v1 directory names its key by an 8-byte descriptor, not a v2
+    // identifier. Locking must extract that descriptor (offset 4) and
+    // remove the key by descriptor spec -- refusing v1 would leave the
+    // data unlocked while reporting "locked" elsewhere.
+    {
+        static const unsigned char desc[8] = {'v', '1', 'p', 'r', 'o', 'b', 'e', '!'};
+        if (mkdir("/data/v1legacy", 0700) < 0 && errno != EEXIST) {
+            say("PROBE: FAIL mkdir /data/v1legacy: %s\n", strerror(errno));
+            finish(1);
+        }
+        int vfd = open("/data/v1legacy", O_RDONLY | O_DIRECTORY);
+        if (vfd < 0) {
+            say("PROBE: FAIL open /data/v1legacy: %s\n", strerror(errno));
+            finish(1);
+        }
+        if (add_descriptor_key(vfd, desc) < 0) {
+            say("PROBE: FAIL ADD_KEY by descriptor: %s\n", strerror(errno));
+            finish(1);
+        }
+        if (set_v1_policy(vfd, desc) < 0) {
+            say("PROBE: FAIL SET_ENCRYPTION_POLICY v1: %s\n", strerror(errno));
+            finish(1);
+        }
+        close(vfd);
+        int vf = open("/data/v1legacy/probe.txt", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (vf < 0) {
+            say("PROBE: FAIL create v1 encrypted file: %s\n", strerror(errno));
+            finish(1);
+        }
+        if (write(vf, "v1-secret", 9) != 9) {
+            say("PROBE: FAIL write v1 encrypted file\n");
+            finish(1);
+        }
+        close(vf);
+        sync();
+
+        if (run_nilkeyd_lock("/data/v1legacy") != 0) {
+            say("PROBE: FAIL nilkeyd lock did not evict the v1 key\n");
+            finish(1);
+        }
+        int rf = open("/data/v1legacy/probe.txt", O_RDONLY);
+        int rerr = errno;
+        if (rf >= 0) {
+            say("PROBE: FAIL v1 file still readable after lock\n");
+            finish(1);
+        }
+        if (rerr != ENOENT && rerr != ENOKEY && rerr != EACCES) {
+            say("PROBE: FAIL unexpected errno after v1 lock: %s (want ENOENT/ENOKEY/EACCES)\n",
+                strerror(rerr));
+            finish(1);
+        }
+        say("PROBE: V1 LOCKED (descriptor key evicted); read denied (%s)\n",
+            strerror(rerr));
+
+        // Locking a v1 directory again is idempotent, like v2.
+        if (run_nilkeyd_lock("/data/v1legacy") != 0) {
+            say("PROBE: FAIL locking an already-locked v1 directory was an error\n");
+            finish(1);
+        }
+        say("PROBE: v1 lock is idempotent\n");
+
+        // Eviction is not deletion: re-adding the descriptor key must make
+        // the file readable with its original contents.
+        vfd = open("/data/v1legacy", O_RDONLY | O_DIRECTORY);
+        if (vfd < 0 || add_descriptor_key(vfd, desc) < 0) {
+            say("PROBE: FAIL re-add v1 descriptor key: %s\n", strerror(errno));
+            finish(1);
+        }
+        close(vfd);
+        rf = open("/data/v1legacy/probe.txt", O_RDONLY);
+        if (rf < 0) {
+            say("PROBE: FAIL v1 file unreadable after descriptor re-add: %s\n",
+                strerror(errno));
+            finish(1);
+        }
+        char vbuf[16] = {0};
+        ssize_t vn = read(rf, vbuf, sizeof(vbuf) - 1);
+        close(rf);
+        if (vn != 9 || memcmp(vbuf, "v1-secret", 9) != 0) {
+            say("PROBE: FAIL unexpected plaintext in v1 file after re-add\n");
+            finish(1);
+        }
+        say("PROBE: V1 READABLE after descriptor re-add (data intact)\n");
+    }
+
+    say("PROBE: READY fscrypt v2 eviction/idempotence/unlock + v1 eviction verified\n");
     finish(0);
     return 0;
 }
