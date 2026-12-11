@@ -78,6 +78,13 @@ impl Default for DeviceAccessPolicy {
         allowed.insert(PathBuf::from("/dev/hwbinder"));
         allowed.insert(PathBuf::from("/dev/vbinder"));
         allowed.insert(PathBuf::from("/dev/vndbinder"));
+        // Display-bridge DRM nodes (bring-up gate only; recreated
+        // by number on the container /dev). The render node cannot
+        // modeset; the card node rides along because GBM queries
+        // the primary node for scanout buffers (measured). This
+        // does not loosen allow_direct_drm_master beyond the gate.
+        allowed.insert(PathBuf::from("/dev/dri/renderD128"));
+        allowed.insert(PathBuf::from("/dev/dri/card0"));
 
         Self {
             allow_raw_evdev: false,
@@ -199,6 +206,8 @@ mod tests {
         assert!(profile.is_device_permitted(Path::new("/dev/binder")));
         assert!(profile.is_device_permitted(Path::new("/dev/hwbinder")));
         assert!(profile.is_device_permitted(Path::new("/dev/vbinder")));
+        assert!(profile.is_device_permitted(Path::new("/dev/dri/renderD128")));
+        assert!(profile.is_device_permitted(Path::new("/dev/dri/card0")));
         // kmsg stays forbidden at the policy level; the bring-up env
         // gate in spawn is the only way a node ever appears, and it is
         // not a mount source the plan cross-check accepts.

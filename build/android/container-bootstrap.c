@@ -136,6 +136,11 @@ int main(int argc, char **argv) {
             setenv("ONURON_ANDROID_ALLOW_NO_USERNS", "1", 1);
         } else if (strcmp(argv[i], "--allow-kmsg") == 0) {
             setenv("ONURON_ANDROID_ALLOW_KMSG", "1", 1);
+        } else if (strcmp(argv[i], "--display-bridge") == 0) {
+            // Spawn the host Wayland compositor for Waydroid's
+            // hwcomposer (run 7 blocker). Opt-in flag only, same as
+            // the other bring-up gates above.
+            setenv("ONURON_ANDROID_DISPLAY_BRIDGE", "1", 1);
         } else if (strcmp(argv[i], "--no-copy") == 0) {
             // Skip the tmpfs staging copy: hand nilandroidd the baked
             // layout in place. nilandroidd's enter_container_root has

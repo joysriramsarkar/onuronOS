@@ -178,8 +178,8 @@ impl Encoder {
     pub fn begin(object_id: u32, opcode: u16) -> Self {
         let mut e = Self::new();
         e.buf.extend_from_slice(&object_id.to_ne_bytes());
-        e.buf.extend_from_slice(&0u16.to_ne_bytes()); // size placeholder
         e.buf.extend_from_slice(&opcode.to_ne_bytes());
+        e.buf.extend_from_slice(&0u16.to_ne_bytes()); // size placeholder
         e
     }
 
@@ -263,7 +263,7 @@ impl Encoder {
         if size > MAX_MESSAGE_SIZE || size > u16::MAX as usize {
             return Err(WireError::BadSize(size.min(u16::MAX as usize) as u16));
         }
-        self.buf[4..6].copy_from_slice(&(size as u16).to_ne_bytes());
+        self.buf[6..8].copy_from_slice(&(size as u16).to_ne_bytes());
         Ok(EncodedMessage {
             bytes: std::mem::take(&mut self.buf),
             fds: std::mem::take(&mut self.fds),
@@ -422,8 +422,13 @@ pub fn decode_message(bytes: &[u8]) -> Result<(u32, u16, &[u8]), WireError> {
         });
     }
     let object_id = u32::from_ne_bytes(bytes[0..4].try_into().unwrap());
-    let size = u16::from_ne_bytes(bytes[4..6].try_into().unwrap());
-    let opcode = u16::from_ne_bytes(bytes[6..8].try_into().unwrap());
+    // Header word 2 is (size << 16) | opcode: on the wire (LE) the
+    // opcode comes first, then the size. (Both halves of this codec
+    // had them swapped, so our own client/server agreed with each
+    // other while every real libwayland client desynced — caught by
+    // running the Waydroid hwcomposer against this server.)
+    let opcode = u16::from_ne_bytes(bytes[4..6].try_into().unwrap());
+    let size = u16::from_ne_bytes(bytes[6..8].try_into().unwrap());
     if (size as usize) < HEADER_SIZE || size % 4 != 0 || size as usize > MAX_MESSAGE_SIZE {
         return Err(WireError::BadSize(size));
     }
@@ -444,7 +449,7 @@ pub fn declared_size(bytes: &[u8]) -> Result<usize, WireError> {
             available: bytes.len(),
         });
     }
-    let size = u16::from_ne_bytes(bytes[4..6].try_into().unwrap());
+    let size = u16::from_ne_bytes(bytes[6..8].try_into().unwrap());
     if (size as usize) < HEADER_SIZE || size % 4 != 0 || size as usize > MAX_MESSAGE_SIZE {
         return Err(WireError::BadSize(size));
     }
@@ -486,8 +491,8 @@ mod tests {
 
         let expected: Vec<u8> = vec![
             0x01, 0x00, 0x00, 0x00, // object_id = 1
+            0x00, 0x00, // opcode = 0 (header word 2: (size << 16) | opcode)
             0x28, 0x00, // size = 40
-            0x00, 0x00, // opcode = 0
             0x01, 0x00, 0x00, 0x00, // name = 1
             0x0e, 0x00, 0x00, 0x00, // string length = 14 ("wl_compositor" + NUL)
             b'w', b'l', b'_', b'c', b'o', b'm', b'p', b'o', b's', b'i', b't', b'o', b'r', 0x00,
@@ -593,21 +598,21 @@ mod tests {
     #[test]
     fn rejects_size_smaller_than_header() {
         let mut bytes = vec![0u8; HEADER_SIZE];
-        bytes[4..6].copy_from_slice(&4u16.to_ne_bytes());
+        bytes[6..8].copy_from_slice(&4u16.to_ne_bytes());
         assert_eq!(decode_message(&bytes), Err(WireError::BadSize(4)));
     }
 
     #[test]
     fn rejects_size_not_multiple_of_four() {
         let mut bytes = vec![0u8; 12];
-        bytes[4..6].copy_from_slice(&10u16.to_ne_bytes());
+        bytes[6..8].copy_from_slice(&10u16.to_ne_bytes());
         assert_eq!(decode_message(&bytes), Err(WireError::BadSize(10)));
     }
 
     #[test]
     fn rejects_size_past_the_buffer() {
         let mut bytes = vec![0u8; HEADER_SIZE];
-        bytes[4..6].copy_from_slice(&64u16.to_ne_bytes());
+        bytes[6..8].copy_from_slice(&64u16.to_ne_bytes());
         assert!(matches!(
             decode_message(&bytes),
             Err(WireError::Truncated { .. })

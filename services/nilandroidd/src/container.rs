@@ -254,6 +254,13 @@ pub struct ContainerManager {
     state: ContainerState,
     #[cfg(target_os = "linux")]
     child: Option<std::process::Child>,
+    /// Host Wayland compositor for the display bridge (bring-up
+    /// only, `ONURON_ANDROID_DISPLAY_BRIDGE=1`): Waydroid's
+    /// hwcomposer is a Wayland client and exits without a host
+    /// compositor socket (run 7). Killed on stop; never spawned
+    /// in the product default.
+    #[cfg(target_os = "linux")]
+    display_child: Option<std::process::Child>,
 }
 
 impl ContainerManager {
@@ -278,11 +285,118 @@ impl ContainerManager {
             state,
             #[cfg(target_os = "linux")]
             child: None,
+            #[cfg(target_os = "linux")]
+            display_child: None,
         }
     }
 
     pub fn state(&self) -> &ContainerState {
         &self.state
+    }
+
+    /// Bring-up display bridge: spawn the host Wayland compositor
+    /// (`wayland_compositor`, the ADR-0047 CPU wl_shm server) and
+    /// return the runtime dir whose `wayland-0` socket the mount
+    /// plan binds into the container at `/run/user/1000` — where
+    /// Waydroid's hwcomposer looks for it (`WAYLAND_DISPLAY=
+    /// wayland-0`, `XDG_RUNTIME_DIR=/run/user/1000` from its rc).
+    /// Gated on `ONURON_ANDROID_DISPLAY_BRIDGE=1`: without the gate
+    /// nothing is spawned and the container has no display socket,
+    /// exactly as before. Failure to spawn is loud but non-fatal —
+    /// the container still launches, hwcomposer exits, and the
+    /// serial log says why. The socket is chmod 0666 so the
+    /// container's graphics uid can connect (bring-up only).
+    #[cfg(target_os = "linux")]
+    fn start_display_bridge(&mut self) -> Option<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let gate = std::env::var("ONURON_ANDROID_DISPLAY_BRIDGE").unwrap_or_default();
+        if gate.is_empty() || gate == "0" {
+            return None;
+        }
+        let bin = std::env::var("ONURON_WAYLAND_COMPOSITOR_BIN")
+            .unwrap_or_else(|_| "/usr/bin/wayland_compositor".to_string());
+        let dir = self.layout.runtime_dir.join("wayland-bridge");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!(
+                "[nilandroidd] display bridge: cannot create {}: {e} (continuing without)",
+                dir.display()
+            );
+            return None;
+        }
+        // libwayland refuses $XDG_RUNTIME_DIR unless it is owned by
+        // the connecting uid with mode 0700 (wl_display_connect
+        // checks both). The container client is uid 1000, so the
+        // bridge dir must be uid-1000-owned 0700 — root-owned 0755
+        // was measured failing in the guest ("Couldn't open
+        // Wayland display") while the root-run host probe passed.
+        // The compositor (running as the daemon's uid, root in
+        // bring-up) creates the socket inside regardless.
+        match nix::unistd::chown(
+            &dir,
+            Some(nix::unistd::Uid::from_raw(1000)),
+            Some(nix::unistd::Gid::from_raw(1000)),
+        ) {
+            Ok(()) => {}
+            Err(e) => eprintln!(
+                "[nilandroidd] display bridge: cannot chown {}: {e}",
+                dir.display()
+            ),
+        }
+        if let Err(e) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)) {
+            eprintln!(
+                "[nilandroidd] display bridge: cannot chmod {}: {e}",
+                dir.display()
+            );
+        }
+        let socket = dir.join("wayland-0");
+        let _ = std::fs::remove_file(&socket);
+        let child = std::process::Command::new(&bin)
+            .args(["--socket"])
+            .arg(&socket)
+            .args(["--no-input", "--width", "1080", "--height", "2400"])
+            .env("XDG_RUNTIME_DIR", &dir)
+            .spawn();
+        let mut child = match child {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!(
+                    "[nilandroidd] display bridge: cannot spawn {bin}: {e} (continuing without)"
+                );
+                return None;
+            }
+        };
+        // Wait (bounded) for the listening socket to appear.
+        let mut up = false;
+        for _ in 0..100 {
+            if socket.exists() {
+                up = true;
+                break;
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                eprintln!("[nilandroidd] display bridge: compositor exited early: {status}");
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if !up {
+            eprintln!(
+                "[nilandroidd] display bridge: socket {} never appeared",
+                socket.display()
+            );
+            let _ = child.kill();
+            return None;
+        }
+        if let Err(e) = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666)) {
+            eprintln!("[nilandroidd] display bridge: cannot chmod socket: {e}");
+        }
+        eprintln!(
+            "[nilandroidd] display bridge up: {} serving {}",
+            bin,
+            socket.display()
+        );
+        self.display_child = Some(child);
+        Some(dir)
     }
 
     /// Refresh `Running` against the real child so a container that died is not
@@ -343,7 +457,8 @@ impl ContainerManager {
 
         #[cfg(target_os = "linux")]
         {
-            let child = spawn_container(&self.layout, &self.profile, &init)?;
+            let bridge_dir = self.start_display_bridge();
+            let child = spawn_container(&self.layout, &self.profile, &init, bridge_dir)?;
             let pid = child.id();
             self.child = Some(child);
             self.state = ContainerState::Running { pid };
@@ -363,6 +478,10 @@ impl ContainerManager {
     pub fn stop(&mut self) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         {
+            if let Some(mut display) = self.display_child.take() {
+                let _ = display.kill();
+                let _ = display.wait();
+            }
             if let Some(mut child) = self.child.take() {
                 let pid = child.id() as i32;
                 // Signal the whole process group: the container init forks the
@@ -419,7 +538,9 @@ fn spawn_container(
     layout: &ContainerLayout,
     profile: &ContainerProfile,
     init: &Path,
+    bridge_dir: Option<PathBuf>,
 ) -> Result<std::process::Child, String> {
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
@@ -431,6 +552,34 @@ fn spawn_container(
     ] {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+
+    // Early-boot skeleton vold needs before init's post-fs-data
+    // mkdirs run: vold starts `on early-fs` and opendirs
+    // /data/misc/vold (and uses /metadata/vold), both of which only
+    // exist on a real device because a previous boot created them
+    // on persistent partitions. On a fresh container data dir vold
+    // dies with ENOENT and its reboot_on_failure takes the whole
+    // container down in an orderly shutdown (measured in the guest
+    // run where everything else had just started working).
+    for (path, mode) in [
+        (layout.data_dir.join("misc/vold"), 0o700),
+        (layout.rootfs.join("metadata/vold"), 0o700),
+    ] {
+        if let Err(e) = std::fs::create_dir_all(&path) {
+            eprintln!(
+                "[nilandroidd] warning: cannot create early-boot dir {}: {e}",
+                path.display()
+            );
+            continue;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)) {
+            eprintln!(
+                "[nilandroidd] warning: cannot chmod early-boot dir {}: {e}",
+                path.display()
+            );
+        }
     }
 
     // Cross-check the mount plan against the device policy before doing any
@@ -451,7 +600,132 @@ fn spawn_container(
     // PID/mount/IPC/UTS/NET/USER namespaces and writes its own uid/gid map so
     // the container's root is scoped to that user namespace.
     let rootfs = layout.rootfs.clone();
-    let plan = plan_container_mounts(layout);
+    let mut plan = plan_container_mounts(layout);
+    // Display bridge (bring-up gate): bind the host compositor's
+    // runtime dir onto the container's /run/user/1000, where
+    // Waydroid's hwcomposer expects $XDG_RUNTIME_DIR/wayland-0.
+    // Non-fatal mount: a missing socket degrades to the run-7
+    // behaviour (hwcomposer exits) instead of blocking launch.
+    if let Some(dir) = &bridge_dir {
+        // The bind target's parent chain must be traversable by the
+        // container's graphics uid: apply_bind_mounts creates
+        // /run/user/1000 with PID 1's umask 077, leaving /run/user
+        // 0700 root-owned — uid 1000 cannot traverse it and the
+        // hwcomposer connect dies before reaching the socket
+        // (measured: perfect probe stats at exec, zero connects).
+        let run_user = rootfs.join("run").join("user");
+        let _ = std::fs::create_dir_all(&run_user);
+        if let Err(e) = std::fs::set_permissions(&run_user, std::fs::Permissions::from_mode(0o755))
+        {
+            eprintln!(
+                "[nilandroidd] display bridge: cannot chmod {}: {e}",
+                run_user.display()
+            );
+        }
+        plan.push(ContainerMount {
+            source: dir.display().to_string(),
+            target: "/run/user/1000".into(),
+            fstype: None,
+            read_only: false,
+            no_dev: true,
+            no_suid: true,
+            fatal: false,
+        });
+        // Properties init needs before early-init triggers, which
+        // the extracted image does not set (Waydroid-the-host
+        // injects them through its own property channel):
+        //
+        // - ro.hardware.gralloc=minigbm_gbm_mesa: enables the GBM
+        //   allocator service (its rc gate); without it the ashmem
+        //   @2.0 allocator wins and fails (no /dev/ashmem).
+        // - ro.apex.updatable=false: this is a flattened-APEX image
+        //   (apexd reports "does not support updatable APEX"), but
+        //   the generated sysprop defaults to true, so init clones
+        //   a second (default) mount namespace and spawns zygote
+        //   there with an fs-root mount that is a clone of the
+        //   container root mount. Kernel path rendering then walks
+        //   past the root mount into the anchor bind's ancestry and
+        //   leaks "/run/onuron-root-anchor/..." into zygote fd paths
+        //   (ART allowlist fatal, measured). One namespace — the
+        //   flattened truth — keeps root mount and file mounts the
+        //   same object.
+        //
+        // Injected into both /default.prop and /vendor/default.prop
+        // (both are load sources init attempts; /default.prop alone
+        // did not fire the gralloc trigger in the guest). The
+        // vendor tree normally has no default.prop; bridge mode
+        // creates it. Idempotent; existing different values win.
+        fn inject_props(path: &Path, wanted: &[&str]) {
+            use std::io::Write;
+            let existing = std::fs::read_to_string(path).unwrap_or_default();
+            let mut to_append: Vec<&str> = Vec::new();
+            for line in wanted {
+                let key = line.split('=').next().unwrap_or(line);
+                let prefix = format!("{key}=");
+                if let Some(found) = existing.lines().find(|l| l.starts_with(&prefix)) {
+                    if found.trim() != *line {
+                        eprintln!(
+                            "[nilandroidd] display bridge: {} already sets {}; leaving it",
+                            path.display(),
+                            found.trim()
+                        );
+                    }
+                } else {
+                    to_append.push(line);
+                }
+            }
+            if to_append.is_empty() {
+                return;
+            }
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).append(true);
+            let result = opts.open(path).and_then(|mut f| {
+                if !existing.is_empty() && !existing.ends_with('\n') {
+                    f.write_all(b"\n")?;
+                }
+                for line in &to_append {
+                    f.write_all(line.as_bytes())?;
+                    f.write_all(b"\n")?;
+                }
+                Ok(())
+            });
+            match result {
+                Ok(()) => eprintln!(
+                    "[nilandroidd] display bridge: {} appended {}",
+                    path.display(),
+                    to_append.join(", ")
+                ),
+                Err(e) => eprintln!(
+                    "[nilandroidd] display bridge: cannot write {}: {e}",
+                    path.display()
+                ),
+            }
+        }
+        let bridge_props: &[&str] = &[
+            "ro.hardware.gralloc=minigbm_gbm_mesa",
+            "ro.apex.updatable=false",
+        ];
+        inject_props(&rootfs.join("default.prop"), bridge_props);
+        inject_props(&layout.vendor_dir.join("default.prop"), bridge_props);
+    }
+    // Display bridge also needs a GBM render node: minigbm gralloc
+    // allocates through /dev/dri/renderD*, and without one it falls
+    // back to ashmem (absent in mainline kernels). Resolve the
+    // host's DRM nodes NOW, while /dev/dri is still the host's
+    // devtmpfs view; the child recreates them by number on the
+    // container tmpfs /dev after pivot.
+    let bridge_render: Vec<(String, u64, u64)> = if bridge_dir.is_some() {
+        let found = host_dri_nodes();
+        if found.is_empty() {
+            eprintln!(
+                "[nilandroidd] display bridge: no host DRM nodes under /dev/dri; \
+                 gralloc will fall back (and likely fail)"
+            );
+        }
+        found
+    } else {
+        Vec::new()
+    };
     let old_root = rootfs.join(".onuron-old-root");
     let hostname = format!("onuron-android-{}", std::process::id() % 1000);
 
@@ -475,6 +749,7 @@ fn spawn_container(
     let plan_for_child = plan.clone();
     let hostname_for_child = hostname.clone();
     let system_dir_for_child = layout.system_dir.clone();
+    let bridge_render_for_child = bridge_render.clone();
 
     unsafe {
         cmd.pre_exec(move || {
@@ -650,7 +925,7 @@ fn spawn_container(
             // Fresh procfs, now that this process is PID 1 in the new
             // namespace and the mount namespace belongs to its user namespace.
             mount_procfs().map_err(|e| fail("mount /proc", e))?;
-            create_container_dev_nodes();
+            create_container_dev_nodes(&bridge_render_for_child);
             Ok(())
         });
     }
@@ -675,6 +950,7 @@ fn container_path(rootfs: &Path, host_path: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "linux")]
+/// (Anchor pivot fallback when used: see the EINVAL branch below.)
 fn enter_container_root(rootfs: &Path, old_root: &Path) -> Result<(), String> {
     use nix::unistd::{chdir, chroot, pivot_root};
 
@@ -696,11 +972,22 @@ fn enter_container_root(rootfs: &Path, old_root: &Path) -> Result<(), String> {
         // pivot_root() refuses when the *path root* is the mount-namespace
         // root, because it must move the old root under put_old. An initramfs
         // boot has exactly that shape (the kernel's rootfs mount is
-        // self-parented), so the syscall returns EINVAL. Bind the current root
-        // onto an anchor and chroot into it: the path root gains a parent
-        // without changing the tree. Only done when the direct call failed, so
-        // a normal root keeps the simpler path (and can still create a user
-        // namespace afterwards).
+        // self-parented: mnt_has_parent(root_mnt) is false), so the syscall
+        // returns EINVAL. Bind the current root onto an anchor and chroot
+        // into it: the path root gains a parent without changing the tree.
+        // Only done when the direct call failed, so a normal root keeps the
+        // simpler path (and can still create a user namespace afterwards).
+        //
+        // Known wart: the anchor bind remains the new root's parent mount,
+        // so path rendering for pre-pivot mounts can leak the anchor
+        // mountpoint ("/run/onuron-root-anchor/...") — Android ART's fd
+        // allowlist fatally rejects the anchored trace_marker spelling
+        // (measured: zygote abort in forkSystemServer). The chroot+detach
+        // alternative was tried and rejected: detaching the parent mount
+        // orphans the new root and subsequent mounts fail ENOENT
+        // (standalone probe verified both behaviors). Callers compensate
+        // for the anchor case by covering tracefs (see
+        // create_container_dev_nodes).
         let anchor = Path::new("/run/onuron-root-anchor");
         std::fs::create_dir_all(anchor).map_err(|e| format!("mkdir {}: {e}", anchor.display()))?;
         nix::mount::mount(
@@ -724,15 +1011,17 @@ fn enter_container_root(rootfs: &Path, old_root: &Path) -> Result<(), String> {
         }
     }
 
-    // After pivot_root the old root is reachable at put_old *inside* the new
-    // root, not at its host path. Using the host path here silently skipped the
-    // detach and left the host root mounted inside the container.
-    let put_old = container_path(rootfs, old_root);
-    if let Err(e) = nix::mount::umount2(&put_old, nix::mount::MntFlags::MNT_DETACH) {
-        eprintln!(
-            "[nilandroidd] warning: old-root detach failed at {}: {e}",
-            put_old.display()
-        );
+    {
+        // After pivot_root the old root is reachable at put_old *inside* the new
+        // root, not at its host path. Using the host path here silently skipped the
+        // detach and left the host root mounted inside the container.
+        let put_old = container_path(rootfs, old_root);
+        if let Err(e) = nix::mount::umount2(&put_old, nix::mount::MntFlags::MNT_DETACH) {
+            eprintln!(
+                "[nilandroidd] warning: old-root detach failed at {}: {e}",
+                put_old.display()
+            );
+        }
     }
 
     // chdir("/") is mandatory: a retained CWD under the old root would let the
@@ -889,7 +1178,7 @@ fn mount_procfs() -> Result<(), String> {
 /// pre-created (Waydroid's LXC config mounts the same set) and init
 /// does not create them.
 #[cfg(target_os = "linux")]
-fn create_container_dev_nodes() {
+fn create_container_dev_nodes(dri_nodes: &[(String, u64, u64)]) {
     use nix::mount::{mount, MsFlags};
     use nix::sys::stat::{makedev, mknod, Mode, SFlag};
 
@@ -1011,6 +1300,91 @@ fn create_container_dev_nodes() {
             "[nilandroidd] warning: binderfs mount failed ({e}); container has no binder devices"
         ),
     }
+
+    // Display-bridge DRM nodes (host rdevs resolved pre-pivot by
+    // the parent; the host /dev is unreachable from here). The
+    // render node is allocation-only; the card node rides along
+    // because GBM/minigbm query the primary node while creating
+    // scanout buffers (measured: render-only made every bo_create
+    // fail). Bridge-gated bring-up only.
+    if !dri_nodes.is_empty() {
+        let _ = std::fs::create_dir_all("/dev/dri");
+        // Umask 077 would leave /dev/dri 0700 root-owned and the
+        // graphics uid could not traverse it to open the nodes
+        // (measured: minigbm "Unable to find or open DRM node").
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions("/dev/dri", std::fs::Permissions::from_mode(0o755))
+        {
+            eprintln!("[nilandroidd] warning: cannot chmod /dev/dri: {e}");
+        }
+        for (name, major, minor) in dri_nodes {
+            let path = format!("/dev/dri/{name}");
+            let _ = std::fs::remove_file(&path);
+            match mknod(
+                path.as_str(),
+                SFlag::S_IFCHR,
+                Mode::from_bits_truncate(0o666),
+                makedev(*major, *minor),
+            ) {
+                Ok(()) => {
+                    // mknod's mode is masked by umask 077 (-> 0600);
+                    // the graphics uid needs rw like udev nodes.
+                    if let Err(e) =
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))
+                    {
+                        eprintln!("[nilandroidd] warning: cannot chmod {path}: {e}");
+                    }
+                    eprintln!(
+                        "[nilandroidd] display bridge: drm node {path} recreated ({major}:{minor})"
+                    );
+                }
+                Err(e) => eprintln!("[nilandroidd] warning: cannot create {path}: {e}"),
+            }
+        }
+    }
+}
+
+/// Host DRM nodes to recreate in the container: the first render
+/// node plus the primary card node, as (name, major, minor) rows.
+/// Deterministic: lowest names win.
+#[cfg(target_os = "linux")]
+fn host_dri_nodes() -> Vec<(String, u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut names: Vec<String> = match std::fs::read_dir("/dev/dri") {
+        Ok(rd) => rd
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("renderD") || n.starts_with("card"))
+            .collect(),
+        Err(_) => return Vec::new(),
+    };
+    names.sort();
+    let mut out = Vec::new();
+    let mut seen_render = false;
+    let mut seen_card = false;
+    for name in names {
+        let is_render = name.starts_with("renderD");
+        if is_render && seen_render {
+            continue;
+        }
+        if !is_render && seen_card {
+            continue;
+        }
+        if let Ok(md) = std::fs::metadata(format!("/dev/dri/{name}")) {
+            let rdev = md.rdev();
+            out.push((
+                name,
+                u64::from(libc::major(rdev)),
+                u64::from(libc::minor(rdev)),
+            ));
+            if is_render {
+                seen_render = true;
+            } else {
+                seen_card = true;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(target_os = "linux")]

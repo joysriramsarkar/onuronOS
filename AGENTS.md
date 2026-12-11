@@ -534,6 +534,15 @@ reading the code:
   `attach` current until another `attach` replaces it. The server originally took
   it with `mem::take`, so a client that attached once and committed many frames
   was drawn exactly once.
+- **Header word 2 is `(size << 16) | opcode`.** Both encoder and decoder
+  originally had the halves swapped, so our own client/server agreed while
+  every real libwayland client desynced at the first message (found by
+  running the Waydroid hwcomposer against the compositor; reproduced on the
+  host with a C client). Hand-computed test vectors must use spec order.
+- **Pool storage must outlive the pool object.** Clients destroy
+  `wl_shm_pool` right after `create_buffer`; buffers stay valid until
+  destroyed. Dropping storage at DESTROY made the first commit fail with
+  "buffer refers to a pool that is gone".
 - **A protocol violation must not leak descriptors.** `break`ing out of the
   session loop skipped the descriptor cleanup, leaking one fd per malformed
   message until the fd table filled. Descriptors now live in `FdGuard`, which
