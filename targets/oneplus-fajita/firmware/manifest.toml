@@ -32,114 +32,133 @@ note = "This manifest lists only the files installed by firmware-oneplus-sdm845.
 
 [[files]]
 path = "lib/firmware/postmarketos/tfa98xx.cnt"
+sha256 = "43df73e9bd78efa1f78d3d171d9f5aff561e04281d642ac0b162ec6bba36b7a7"
 purpose = "TFA98xx speaker amplifier tuning (audio)"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/postmarketos/qca/crbtfw21.tlv"
+sha256 = "2410840a5d3e8f29b5d0b36e53da6f7cc3e1e4e5e7bfabe7e7cea908d55eb824"
 purpose = "QCA Bluetooth firmware patch"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qca/oneplus6/crnv21.bin"
+sha256 = "12b6244bc3819272c94db4d14beb39edd00b4221638389b9f7da5d902dcb0d1b"
 purpose = "QCA WCN3990 WiFi NVRAM / board data"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/oneplus6/slpi.mbn"
+sha256 = "8eaad6f726ad8f561bf7f57eae5cfa9f8ce4eaa21c5dc2ddbd876e1bb983243e"
 purpose = "SLPI (sensor low-power island) firmware"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/oneplus6/slpir.jsn"
+sha256 = "5343b1141c19ab1e1d22583941e05984834f7c8060de92212b3cc330b370a65b"
 purpose = "SLPI firmware metadata"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/oneplus6/slpius.jsn"
+sha256 = "68e78c2cca89c18931ca1b241abf277bda1b75d939d8a8573bfabc43f049ed26"
 purpose = "SLPI firmware metadata"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/oneplus6/venus.mbn"
+sha256 = "5aca9eeb067c0f2b852351d79faff0797ec1d378817cb5181ac1c8669ba8773a"
 purpose = "Venus video encode/decode firmware"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/oneplus6/wlanmdsp.mbn"
+sha256 = "141b2c6f58e95c0288c543073b83f3821b11c4c360e9ed8f91eca141a4368b79"
 purpose = "WLAN MAC DSP firmware"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/oneplus6/a630_zap.mbn"
+sha256 = "9780956733759d24740b3df5bd804e5dddc48bc0e956271b0288631890080df9"
 purpose = "Adreno A630 zap shader (GPU / display bring-up)"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/oneplus6/adsp.mbn"
+sha256 = "d7be2977263061155b2694a140548783f7cd40108cc72b7816a3ef41b95dc923"
 purpose = "Audio DSP firmware"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/oneplus6/adspr.jsn"
+sha256 = "4781dc9312fa017b0e611c752dae2183c0f205af8300b28417a496dae511b0a5"
 purpose = "Audio DSP firmware metadata"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/oneplus6/adspua.jsn"
+sha256 = "d6c6376f53e5449eb4f7b9e5a30679ebc2a9afaad28c13ff171f979e7b1af1f6"
 purpose = "Audio DSP firmware metadata"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/oneplus6/cdsp.mbn"
+sha256 = "89a4e3cfc3a34aaff43455a82c0208ab175c6340188d3ef5c35f793b9303e836"
 purpose = "Compute DSP firmware"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/oneplus6/cdspr.jsn"
+sha256 = "15e148599165b38f68e62302d63c87caa5f0b164deb81aa419bbb4ecf920bc4b"
 purpose = "Compute DSP firmware metadata"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/oneplus6/ipa_fws.mbn"
+sha256 = "aaa3508196ee7a0807dd92a1e0cc32ee071d6f28c51f42c8a791842017505d0f"
 purpose = "IPA (network accelerator) firmware"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/oneplus6/mba.mbn"
+sha256 = "816f734cfd4346e434f97589a534205470c5d415766123e8f56db45dcd5d7217"
 purpose = "Modem boot authenticator"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/oneplus6/modem.mbn"
+sha256 = "d7387fe1d377e7fe98a77fc8dd83690bfaaa3abe79623360285ddd8ee4184b5c"
 purpose = "Modem firmware"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/oneplus6/modemr.jsn"
+sha256 = "44ebb965dd299e798c69914718ae23525db343b5f2169b81e686bdd7db841e3d"
 purpose = "Modem firmware metadata"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/oneplus6/modemuw.jsn"
+sha256 = "e75d94b61df3e86c5b3f7a976d93f726cb85f2b897a8ea80a0924b9bb9c1a3bf"
 purpose = "Modem firmware metadata"
 required = true
 verified = false

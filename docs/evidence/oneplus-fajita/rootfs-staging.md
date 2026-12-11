@@ -49,6 +49,36 @@ firmware injection at manifest paths against the real fajita
 manifest, missing-firmware failure, modules copy, non-empty output
 refusal) — all pass.
 
+## Firmware-present staging + assembly attempt (2026-12-11)
+
+- Firmware fetched from the manifest's pinned upstream commit
+  (`firmware-oneplus-sdm845` @ `176ca713…`, gitlab archive tarball,
+  57,944,020 B): all **19/19 manifest files present** (85.6 MB).
+- Hashes pinned into `targets/oneplus-fajita/firmware/manifest.toml`
+  via `build/record-firmware.py` (19 sha256 lines inserted;
+  `verified` left `false` — flipping it is the human review step,
+  rung 13 half-done). `--check` passes.
+- Staging rerun with `--firmware-dir`: rootfs 156 MB,
+  `firmware: present (19 files)` in the staging manifest.
+- Full assembly attempted with the real prebuilt kernel/DTB
+  (sha256 re-verified against kernel-build.md), the staged rootfs
+  and the firmware dir:
+
+  ```
+  [FAIL] boot.img is 102772736 bytes, larger than boot_a
+  (67108864 bytes from LineageOS BOARD_BOOTIMAGE_PARTITION_SIZE ...)
+  ```
+
+  The pipeline refused and wrote no `boot.img` (fail-closed, as
+  designed). Conclusion: **firmware does not fit in the ramdisk**
+  under the boot_a bound. The runtime home for these files must be
+  the firmware partitions (`modem`/`dsp`/`bluetooth`/`vendor`
+  roles in target.toml) mounted by nilinit and linked from
+  `/lib/firmware` — that mounting/symlink contract is the next
+  design step before any flashable image (rung 15) can exist.
+  The 88,737,264 B `initramfs.cpio.gz` intermediate from the
+  attempt remains in `out/oneplus-fajita/` (uncommitted).
+
 ## Still open for rung 14 to close
 
 - Reviewed firmware set injected (rung 13: hashes recorded via
