@@ -514,10 +514,12 @@ Tasks:
       extracted (`build/android/extract-image.py`) and booted under
       nilinit supervision (`container-android-boot-test.py`). Third
       run: init passes first+second stage, binder serves
-      transactions, zygote starts; init then hits InitFatalReboot
-      after servicemanager exits 4 times as a critical process
-      (its death reason is logged to a logd that cannot exec —
-      extraction strips Android uid/gid ownership, next fix).
+      transactions, zygote starts, and init stays alive a full
+      2400 s guest window (no critical-process fatal). Fixes en
+      route: uid/gid preserved via debugfs-stat manifests (logd
+      execs again); binderfs inodes are 0600 so nilandroidd chmods
+      bound binder files 0666 for uid-1000 servicemanager;
+      CONFIG_PSI enabled in the compat kernel (lmkd).
       Root causes bisected and fixed en route: 4 GiB guest RAM
       wall truncates the initramfs unpack mid-archive; MS_NODEV on
       the /dev tmpfs kills init pre-banner; pre-creating

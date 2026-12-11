@@ -35,6 +35,7 @@ rootfs walk — the bind mounts provide them.
 """
 import argparse
 import gzip
+import json
 import os
 import shutil
 import stat
@@ -62,8 +63,14 @@ EXIT_SKIP = 77
 ROOTFS_PRUNE = {"system", "vendor", "product", "system_ext"}
 
 
-def tree_entries(src_dir, prune_top=()):
-    """cpio entries for a whole extracted image tree (files/dirs/symlinks)."""
+def tree_entries(src_dir, prune_top=(), owners=None):
+    """cpio entries for a whole extracted image tree (files/dirs/symlinks).
+
+    `owners` maps relpath -> {"uid","gid","mode"} from the image
+    (extract-image.py --owners); entries become 5-tuples carrying
+    uid/gid for the cpio header. Without a manifest entry, uid/gid
+    default to 0 and the mode comes from the extracted tree."""
+    owners = owners or {}
     entries = []
     for dirpath, dirnames, filenames in os.walk(src_dir):
         dirnames.sort()
@@ -74,21 +81,30 @@ def tree_entries(src_dir, prune_top=()):
             full = os.path.join(dirpath, name)
             arc = name if rel == "." else f"{rel}/{name}"
             st = os.lstat(full)
+            own = owners.get(arc)
+            uid = own["uid"] if own else 0
+            gid = own["gid"] if own else 0
+
+            def mode_with(type_bits, fallback):
+                perm = own["mode"] if own else (st.st_mode & fallback)
+                return type_bits | perm
+
             if stat.S_ISLNK(st.st_mode):
-                entries.append(cpio_newc.symlink_entry(arc, os.readlink(full)))
+                e = cpio_newc.symlink_entry(arc, os.readlink(full))
+                entries.append((e[0], mode_with(stat.S_IFLNK, 0o777), e[2], uid, gid))
             elif stat.S_ISDIR(st.st_mode):
-                entries.append((cpio_newc.os_path(arc), stat.S_IFDIR | (st.st_mode & 0o777), b""))
+                entries.append((cpio_newc.os_path(arc), mode_with(stat.S_IFDIR, 0o777), b"", uid, gid))
             elif stat.S_ISREG(st.st_mode):
                 # Lazy file source: the tree is multi-GB; materialising
                 # every body in RAM OOMs a small dev host (measured).
                 # write_entries_gz streams these from disk.
-                entries.append((cpio_newc.os_path(arc), stat.S_IFREG | (st.st_mode & 0o7777), ("__file__", full)))
+                entries.append((cpio_newc.os_path(arc), mode_with(stat.S_IFREG, 0o7777), ("__file__", full), uid, gid))
             # device nodes/fifos in an image tree are not carried; the
             # container creates its own /dev entries deliberately.
     return entries
 
 
-def android_entries(rootfs_dir, system_dir, vendor_dir, bootstrap_bytes, services_text, diagnostic_launcher=False):
+def android_entries(rootfs_dir, system_dir, vendor_dir, bootstrap_bytes, services_text, diagnostic_launcher=False, owners_by_tree=None):
     # Parent dirs must exist as entries: the kernel initramfs unpacker
     # aborts the whole unpack at the first entry whose parent is missing
     # (measured: no error line, base system boots, tail entries absent).
@@ -103,10 +119,12 @@ def android_entries(rootfs_dir, system_dir, vendor_dir, bootstrap_bytes, service
     # file copy: nilandroidd's host-side probe needs an executable
     # init under rootfs, and the interpreter resolves inside the
     # container from the /system bind mount.
-    for name, mode, body in tree_entries(rootfs_dir, prune_top=ROOTFS_PRUNE):
+    owners_by_tree = owners_by_tree or {}
+    for entry in tree_entries(rootfs_dir, prune_top=ROOTFS_PRUNE, owners=owners_by_tree.get("rootfs")):
+        name, mode, body = entry[0], entry[1], entry[2]
         if name == "init":
             continue
-        entries.append((f"{STUB_BASE}/rootfs/{name}", mode, body))
+        entries.append((f"{STUB_BASE}/rootfs/{name}", mode, body, *entry[3:]))
     if diagnostic_launcher:
         # /init is a diagnostic front-end that probes then execs init.
         launcher_src = os.path.join(HERE, "container-launcher.c")
@@ -118,13 +136,19 @@ def android_entries(rootfs_dir, system_dir, vendor_dir, bootstrap_bytes, service
     else:
         with open(os.path.join(system_dir, "bin", "init"), "rb") as handle:
             init_body = handle.read()
-    entries.append(cpio_newc.file_entry(f"{STUB_BASE}/rootfs/init", init_body, 0o100755))
+    init_own = (owners_by_tree.get("system") or {}).get("bin/init")
+    init_entry = cpio_newc.file_entry(f"{STUB_BASE}/rootfs/init", init_body, 0o100755)
+    if init_own and not diagnostic_launcher:
+        entries.append((init_entry[0], init_entry[1], init_entry[2], init_own["uid"], init_own["gid"]))
+    else:
+        entries.append(init_entry)
     entries.append(cpio_newc.dir_entry(f"{STUB_BASE}/data"))
     entries.append(cpio_newc.file_entry("usr/bin/container-bootstrap", bootstrap_bytes, 0o100755))
     entries.append(cpio_newc.file_entry("etc/nilos/services.toml", services_text.encode()))
     for prefix, src in (("system", system_dir), ("vendor", vendor_dir)):
-        for name, mode, body in tree_entries(src):
-            entries.append((f"{STUB_BASE}/{prefix}/{name}", mode, body))
+        for entry in tree_entries(src, owners=owners_by_tree.get(prefix)):
+            name, mode, body = entry[0], entry[1], entry[2]
+            entries.append((f"{STUB_BASE}/{prefix}/{name}", mode, body, *entry[3:]))
     return entries
 
 
@@ -134,11 +158,11 @@ def write_entries_gz(path, entries):
     Header layout mirrors cpio_newc.write_newc exactly."""
     ino = 1
 
-    def header(name, mode, size):
+    def header(name, mode, size, uid=0, gid=0):
         name_bytes = name.encode("utf-8") + b"\0"
         hdr = cpio_newc.MAGIC + b"".join(
             f"{v:08x}".encode()
-            for v in (ino, mode, 0, 0, 1, 0, size, 0, 0, 0, 0, len(name_bytes), 0)
+            for v in (ino, mode, uid, gid, 1, 0, size, 0, 0, 0, 0, len(name_bytes), 0)
         )
         pad = b"\0" * (cpio_newc._align4(len(hdr) + len(name_bytes)) - (len(hdr) + len(name_bytes)))
         return hdr + name_bytes + pad
@@ -150,10 +174,12 @@ def write_entries_gz(path, entries):
 
     with open(path, "wb") as raw:
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=6) as out:
-            for name, mode, body in entries:
+            for entry in entries:
+                name, mode, body = entry[0], entry[1], entry[2]
+                uid, gid = (entry[3], entry[4]) if len(entry) > 4 else (0, 0)
                 if isinstance(body, tuple):  # ("__file__", path)
                     size = os.path.getsize(body[1])
-                    out.write(header(name, mode, size))
+                    out.write(header(name, mode, size, uid, gid))
                     with open(body[1], "rb") as handle:
                         while True:
                             chunk = handle.read(1 << 20)
@@ -161,7 +187,7 @@ def write_entries_gz(path, entries):
                                 break
                             out.write(chunk)
                 else:
-                    out.write(header(name, mode, len(body)))
+                    out.write(header(name, mode, len(body), uid, gid))
                     out.write(body)
                     size = len(body)
                 pad4(out, size)
@@ -204,6 +230,9 @@ def main(argv=None):
     parser.add_argument("--rootfs-dir", required=True, help="extracted image root tree (outer system.img root)")
     parser.add_argument("--system-dir", required=True, help="extracted Android system/ tree (inner partition)")
     parser.add_argument("--vendor-dir", required=True, help="extracted Android vendor/ tree")
+    parser.add_argument("--rootfs-owners", help="owners manifest JSON for the rootfs tree (extract-image.py --owners)")
+    parser.add_argument("--system-owners", help="owners manifest JSON for the system tree")
+    parser.add_argument("--vendor-owners", help="owners manifest JSON for the vendor tree")
     parser.add_argument("--qemu")
     parser.add_argument("--cc", default="gcc")
     parser.add_argument("--timeout", type=int, default=300)
@@ -266,6 +295,17 @@ def main(argv=None):
             services_text = services_with_android(handle.read())
 
         print("==> baking Android tree into initramfs (this takes a while)...")
+        def load_owners(path):
+            if not path:
+                return None
+            with open(path, encoding="utf-8") as fh:
+                return json.load(fh)
+
+        owners_by_tree = {
+            "rootfs": load_owners(options.rootfs_owners),
+            "system": load_owners(options.system_owners),
+            "vendor": load_owners(options.vendor_owners),
+        }
         merged = cpio_newc.merge(
             base_entries,
             android_entries(
@@ -275,6 +315,7 @@ def main(argv=None):
                 bootstrap_bytes,
                 services_text,
                 diagnostic_launcher=options.diagnostic_launcher,
+                owners_by_tree=owners_by_tree,
             ),
         )
         boot_initrd = os.path.join(workdir, "android-initramfs.cpio.gz")

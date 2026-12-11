@@ -56,6 +56,7 @@ make defconfig
   --enable DEVTMPFS_MOUNT \
   --enable CGROUPS \
   --enable CGROUP_SCHED \
+  --enable PSI \
   --enable TMPFS \
   --enable USER_NS \
   --enable SERIAL_8250_CONSOLE \
