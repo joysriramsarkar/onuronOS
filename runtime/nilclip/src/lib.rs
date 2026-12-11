@@ -55,7 +55,7 @@ impl ClipClient {
             if let Some(value) = reply.strip_prefix("VALUE ") {
                 return Ok(Some(value.to_string()));
             }
-            return Err(format!("clipd: unexpected GET reply: {reply:?}"));
+            Err(format!("clipd: unexpected GET reply: {reply:?}"))
         }
         #[cfg(not(unix))]
         Err("clipd socket is unavailable on this platform".into())
@@ -87,7 +87,7 @@ impl ClipClient {
             if reply == "OK" {
                 return Ok(());
             }
-            return Err(format!("clipd refused SET: {reply}"));
+            Err(format!("clipd refused SET: {reply}"))
         }
         #[cfg(not(unix))]
         {
@@ -109,7 +109,7 @@ impl ClipClient {
             if reply == "OK" {
                 return Ok(());
             }
-            return Err(format!("clipd refused CLEAR: {reply}"));
+            Err(format!("clipd refused CLEAR: {reply}"))
         }
         #[cfg(not(unix))]
         Err("clipd socket is unavailable on this platform".into())

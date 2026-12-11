@@ -7426,8 +7426,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The OS window can be smaller than our logical canvas (Windows display
     // scaling, small screens). Present through a letterboxed resampler so the
     // whole 390x796 shell is always visible instead of being cropped.
-    let mut present_w = SCREEN_WIDTH;
-    let mut present_h = SCREEN_HEIGHT;
+    let present_w = SCREEN_WIDTH;
+    let present_h = SCREEN_HEIGHT;
     #[cfg(target_os = "windows")]
     unsafe {
         let mut r = [0i32; 4];
@@ -9808,6 +9808,7 @@ fn mix_px(bg: u32, fg: u32, alpha_256: u32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
+#[allow(clippy::too_many_arguments)]
 fn composite_zoom_layer(
     bg_buf: &[u32],
     fg_buf: &[u32],
@@ -9848,6 +9849,7 @@ fn composite_zoom_layer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn composite_vertical_layer(
     bg_buf: &[u32],
     fg_buf: &[u32],

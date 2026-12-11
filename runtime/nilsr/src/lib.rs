@@ -47,11 +47,11 @@ impl SrClient {
                 text: text.to_string(),
                 priority,
             };
-            return Self::request_json(
+            Self::request_json(
                 nilprotocol::MessageType::SrAnnounce,
                 nilprotocol::MessageType::SrStatusInfo,
                 &req,
-            );
+            )
         }
         #[cfg(not(unix))]
         {
@@ -73,11 +73,11 @@ impl SrClient {
         #[cfg(unix)]
         {
             let req = nilprotocol::SrFocusRequest { node: node.clone() };
-            return Self::request_json(
+            Self::request_json(
                 nilprotocol::MessageType::SrFocus,
                 nilprotocol::MessageType::SrStatusInfo,
                 &req,
-            );
+            )
         }
         #[cfg(not(unix))]
         {
@@ -91,7 +91,7 @@ impl SrClient {
         #[cfg(unix)]
         {
             let req = nilprotocol::Frame::new(nilprotocol::MessageType::SrNext, 1, Vec::new());
-            return Self::request_with_frame(req, nilprotocol::MessageType::SrAnnouncement);
+            Self::request_with_frame(req, nilprotocol::MessageType::SrAnnouncement)
         }
         #[cfg(not(unix))]
         Err("nilsr socket is unavailable on this platform".into())
@@ -113,7 +113,7 @@ impl SrClient {
         #[cfg(unix)]
         {
             let req = nilprotocol::Frame::new(nilprotocol::MessageType::SrStatus, 1, Vec::new());
-            return Self::request_with_frame(req, nilprotocol::MessageType::SrStatusInfo);
+            Self::request_with_frame(req, nilprotocol::MessageType::SrStatusInfo)
         }
         #[cfg(not(unix))]
         Err("nilsr socket is unavailable on this platform".into())
@@ -133,7 +133,7 @@ impl SrClient {
                 nilprotocol::MessageType::SrExpandedText,
                 &req,
             )?;
-            return Ok(expanded.text);
+            Ok(expanded.text)
         }
         #[cfg(not(unix))]
         {

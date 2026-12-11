@@ -31,7 +31,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy Linter Check
-        run: cargo clippy --workspace --all-targets -- -W clippy::all
+        run: cargo clippy --workspace --all-targets -- -D clippy::all
 
       - name: Maturity table drift check
         run: python3 build/gen-maturity.py --check

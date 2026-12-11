@@ -662,8 +662,9 @@ verification is a release gate. Effort: L–XL.
       process, not a CI step.
 - [ ] Pin e2fsprogs and the Rust toolchain for cross-machine reproducibility;
       document the remaining variance.
-- [ ] `cargo-deny` sources/licenses gates; remove the pre-existing clippy
-      warnings from merged crates.
+- [ ] `cargo-deny` sources/licenses gates. (Pre-existing clippy warnings
+      removed 2026-12-11: workspace is at zero warnings and the CI gate
+      is now `-D clippy::all`.)
 
 Acceptance: two machines produce identical artifacts (same toolchain) and a
 release verifies. Effort: M.

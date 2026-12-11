@@ -281,24 +281,21 @@ fn main() {
             );
 
             let policy = nilsd::auth::load_default_policy();
-            for stream in listener.incoming() {
-                if let Ok(mut sock) = stream {
-                    let Some(basis) =
-                        nilsd::auth::authorize_stream_with_basis(&policy, "netd", &sock)
-                    else {
-                        continue;
-                    };
-                    let broker_peer = basis == nilsd::auth::AuthorizationBasis::AppGrant;
-                    thread::spawn(move || {
-                        while let Ok(frame) = Frame::read_from(&mut sock) {
-                            let resp = handle_ipc_request_for(&frame, broker_peer);
-                            if let Err(e) = resp.write_to(&mut sock) {
-                                eprintln!("[netd] IPC send error: {}", e);
-                                break;
-                            }
+            for mut sock in listener.incoming().flatten() {
+                let Some(basis) = nilsd::auth::authorize_stream_with_basis(&policy, "netd", &sock)
+                else {
+                    continue;
+                };
+                let broker_peer = basis == nilsd::auth::AuthorizationBasis::AppGrant;
+                thread::spawn(move || {
+                    while let Ok(frame) = Frame::read_from(&mut sock) {
+                        let resp = handle_ipc_request_for(&frame, broker_peer);
+                        if let Err(e) = resp.write_to(&mut sock) {
+                            eprintln!("[netd] IPC send error: {}", e);
+                            break;
                         }
-                    });
-                }
+                    }
+                });
             }
         });
     }

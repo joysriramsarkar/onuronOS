@@ -1103,7 +1103,7 @@ fn handle_one(listener: &OwnedFd, resolver: &PathResolver, pid: u32, policy: &Ap
     resp.id = notif.id;
     match decision {
         Ok(Verdict::Open { path, flags, mode }) => {
-            match inject_open(&listener, notif.id, &path, flags, mode, pid) {
+            match inject_open(listener, notif.id, &path, flags, mode, pid) {
                 AddfdOutcome::Installed(fd) => resp.val = fd,
                 AddfdOutcome::Fallback => {
                     // Kernel without ADDFD (or O_PATH/O_TMPFILE): CONTINUE keeps

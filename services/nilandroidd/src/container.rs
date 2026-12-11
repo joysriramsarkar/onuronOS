@@ -420,7 +420,6 @@ fn spawn_container(
     profile: &ContainerProfile,
     init: &Path,
 ) -> Result<std::process::Child, String> {
-    use nix::sched::{unshare, CloneFlags};
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 

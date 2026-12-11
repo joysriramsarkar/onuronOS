@@ -14,21 +14,6 @@ use nilprotocol::{
     CameraFramePayload, CameraInfoPayload, CameraSetTorchPayload, Frame, MessageType,
 };
 
-#[cfg(unix)]
-extern "C" {
-    fn ioctl(fd: libc::c_int, req: libc::c_long, arg: *mut std::ffi::c_void) -> libc::c_int;
-    fn mmap(
-        addr: *mut std::ffi::c_void,
-        len: usize,
-        prot: libc::c_int,
-        flags: libc::c_int,
-        fd: libc::c_int,
-        offset: libc::off_t,
-    ) -> *mut std::ffi::c_void;
-    fn munmap(addr: *mut std::ffi::c_void, len: usize) -> libc::c_int;
-    fn open(path: *const libc::c_char, flags: libc::c_int) -> libc::c_int;
-}
-
 pub const CAMERA_SOCK_PATH: &str = "/run/nilos/camera.sock";
 
 #[derive(Debug, Clone)]
@@ -327,8 +312,7 @@ fn capture_v4l2_frame_inner(node: &str) -> Result<Vec<u8>, String> {
         let _ = unsafe { libc::close(fd) };
         return Err("VIDIOC_REQBU failed".to_string());
     }
-    // Map buffers.
-    let mut base: *mut std::ffi::c_void = std::ptr::null_mut();
+    // Map buffers (after QUERYBUF below fills each m.offset).
     let mut bufs: [v4l2_buffer; 4] = std::array::from_fn(|i| v4l2_buffer {
         index: i as u32,
         r#type: V4L2_BUF_TYPE_VIDEO_CAPTURE,
@@ -351,6 +335,32 @@ fn capture_v4l2_frame_inner(node: &str) -> Result<Vec<u8>, String> {
             let _ = unsafe { libc::close(fd) };
             return Err("VIDIOC_QUERYBUF failed".to_string());
         }
+        // mmap this buffer and keep the pointer in m.start (the
+        // userspace convention for V4L2_MEMORY_MMAP). The previous
+        // code never mapped anything: `base` stayed null and the
+        // "frame" slice was built from a null pointer (UB, caught
+        // by rustc's invalid_null_arguments lint).
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                buf.m.length,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                buf.m.offset as libc::off_t,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            for b in bufs.iter_mut() {
+                if !b.m.start.is_null() {
+                    let _ = unsafe { libc::munmap(b.m.start, b.m.length) };
+                    b.m.start = std::ptr::null_mut();
+                }
+            }
+            let _ = unsafe { libc::close(fd) };
+            return Err("mmap buffer failed".to_string());
+        }
+        buf.m.start = ptr;
     }
     // VIDIOC_STREAMON
     {
@@ -361,7 +371,12 @@ fn capture_v4l2_frame_inner(node: &str) -> Result<Vec<u8>, String> {
             buffers: [0; 1],
         };
         if unsafe { libc::ioctl(fd, 0x40044807, &mut so as *mut _) } != 0 {
-            let _ = unsafe { libc::munmap(base, 1) };
+            for b in bufs.iter_mut() {
+                if !b.m.start.is_null() {
+                    let _ = unsafe { libc::munmap(b.m.start, b.m.length) };
+                    b.m.start = std::ptr::null_mut();
+                }
+            }
             let _ = unsafe { libc::close(fd) };
             return Err("VIDIOC_STREAMON failed".to_string());
         }
@@ -387,23 +402,44 @@ fn capture_v4l2_frame_inner(node: &str) -> Result<Vec<u8>, String> {
         };
         if unsafe { libc::ioctl(fd, 0x40044809, &mut b as *mut _) } != 0 {
             let _ = unsafe { libc::ioctl(fd, 0x40044808, &mut rb as *mut _) };
-            let _ = unsafe { libc::munmap(base, 1) };
+            for bb in bufs.iter_mut() {
+                if !bb.m.start.is_null() {
+                    let _ = unsafe { libc::munmap(bb.m.start, bb.m.length) };
+                    bb.m.start = std::ptr::null_mut();
+                }
+            }
             let _ = unsafe { libc::close(fd) };
             return Err("VIDIOC_DQBUF failed".to_string());
         }
+        // Copy the captured frame out of the dequeued buffer.
+        let idx = (b.index as usize).min(bufs.len() - 1);
+        let len = (b.bytesused as usize).min(bufs[idx].m.length);
+        let frame = if bufs[idx].m.start.is_null() {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(bufs[idx].m.start as *const u8, len) }.to_vec()
+        };
+        let _ = unsafe { libc::ioctl(fd, 0x40044808, &mut rb as *mut _) }; // VIDIOC_STREAMOFF
+        for bb in bufs.iter_mut() {
+            if !bb.m.start.is_null() {
+                let _ = unsafe { libc::munmap(bb.m.start, bb.m.length) };
+                bb.m.start = std::ptr::null_mut();
+            }
+        }
+        let _ = unsafe { libc::close(fd) };
+        return Ok(frame);
     }
-    let slice = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, bufs[0].m.length.max(1)) };
-    let _ = unsafe { libc::ioctl(fd, 0x40044808, &mut rb as *mut _) }; // VIDIOC_STREAMOFF
-    let _ = unsafe { libc::munmap(base, 1) };
-    let _ = unsafe { libc::close(fd) };
-    Ok(slice.to_vec())
+    #[allow(unreachable_code)]
+    {
+        Err("unreachable".to_string())
+    }
 }
 
 /// Public entry: real capture on Unix, honest error otherwise.
 fn capture_v4l2_frame(_node: &str) -> Result<Vec<u8>, String> {
     #[cfg(unix)]
     {
-        return capture_v4l2_frame_inner(_node);
+        capture_v4l2_frame_inner(_node)
     }
     #[cfg(not(unix))]
     {

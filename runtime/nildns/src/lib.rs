@@ -52,11 +52,11 @@ impl DnsClient {
             let req = nilprotocol::DnsResolveRequest {
                 domain: domain.to_string(),
             };
-            return Self::request_json(
+            Self::request_json(
                 nilprotocol::MessageType::DnsResolve,
                 nilprotocol::MessageType::DnsResolveResult,
                 &req,
-            );
+            )
         }
         #[cfg(not(unix))]
         {
@@ -80,7 +80,7 @@ impl DnsClient {
         #[cfg(unix)]
         {
             let req = nilprotocol::Frame::new(nilprotocol::MessageType::DnsStats, 1, Vec::new());
-            return Self::request_with_frame(req, nilprotocol::MessageType::DnsStatsResult);
+            Self::request_with_frame(req, nilprotocol::MessageType::DnsStatsResult)
         }
         #[cfg(not(unix))]
         Err("dnsd socket is unavailable on this platform".into())
@@ -104,10 +104,10 @@ impl DnsClient {
                 nilprotocol::MessageType::DnsInsertResult,
                 &req,
             )?;
-            return match resp.get("inserted").and_then(|v| v.as_bool()) {
+            match resp.get("inserted").and_then(|v| v.as_bool()) {
                 Some(true) => Ok(()),
                 _ => Err("dnsd did not confirm the cache insert".to_string()),
-            };
+            }
         }
         #[cfg(not(unix))]
         {

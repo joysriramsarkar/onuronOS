@@ -81,26 +81,24 @@ fn main() {
     if let Ok(listener) = nilsd::first_listener_or_bind("/run/nilos/ime.sock") {
         let _ = nilsd::notify_ready("nilimed", Some("/run/nilos/ime.sock"));
         let policy = nilsd::auth::load_default_policy();
-        for stream in listener.incoming() {
-            if let Ok(mut s) = stream {
-                // C1: unauthorized clients must not drive the IME.
-                if !nilsd::auth::authorize_stream(&policy, "nilimed", &s) {
-                    continue;
-                }
-                let mut buf = [0u8; 512];
-                if let Ok(n) = s.read(&mut buf) {
-                    if n >= 4 && &buf[..4] == &nilprotocol::PROTOCOL_MAGIC {
-                        let mut cursor = std::io::Cursor::new(&buf[..n]);
-                        if let Ok(frame) = Frame::read_from(&mut cursor) {
-                            let resp = handle_ipc_request(&engine, &frame);
-                            let _ = resp.write_to(&mut s);
-                            continue;
-                        }
+        for mut s in listener.incoming().flatten() {
+            // C1: unauthorized clients must not drive the IME.
+            if !nilsd::auth::authorize_stream(&policy, "nilimed", &s) {
+                continue;
+            }
+            let mut buf = [0u8; 512];
+            if let Ok(n) = s.read(&mut buf) {
+                if n >= 4 && buf[..4] == nilprotocol::PROTOCOL_MAGIC {
+                    let mut cursor = std::io::Cursor::new(&buf[..n]);
+                    if let Ok(frame) = Frame::read_from(&mut cursor) {
+                        let resp = handle_ipc_request(&engine, &frame);
+                        let _ = resp.write_to(&mut s);
+                        continue;
                     }
-                    let input = String::from_utf8_lossy(&buf[..n]).trim().to_string();
-                    let output = engine.transliterate(&input);
-                    let _ = s.write_all(output.as_bytes());
                 }
+                let input = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+                let output = engine.transliterate(&input);
+                let _ = s.write_all(output.as_bytes());
             }
         }
     }

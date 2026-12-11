@@ -1309,23 +1309,21 @@ pub fn run_daemon() -> ! {
             let _ = nilsd::notify_ready("nilupd", Some(&sock_path));
 
             let policy = nilsd::auth::load_default_policy();
-            for stream in listener.incoming() {
-                if let Ok(mut sock) = stream {
-                    if !nilsd::auth::authorize_stream(&policy, "nilupd", &sock) {
-                        continue;
-                    }
-                    let root = root_ipc.clone();
-                    let key = key_ipc.clone();
-                    std::thread::spawn(move || {
-                        while let Ok(frame) = Frame::read_from(&mut sock) {
-                            let resp = handle_ipc_request(&frame, &root, &key);
-                            if let Err(e) = resp.write_to(&mut sock) {
-                                eprintln!("[nilupd] IPC send error: {e}");
-                                break;
-                            }
-                        }
-                    });
+            for mut sock in listener.incoming().flatten() {
+                if !nilsd::auth::authorize_stream(&policy, "nilupd", &sock) {
+                    continue;
                 }
+                let root = root_ipc.clone();
+                let key = key_ipc.clone();
+                std::thread::spawn(move || {
+                    while let Ok(frame) = Frame::read_from(&mut sock) {
+                        let resp = handle_ipc_request(&frame, &root, &key);
+                        if let Err(e) = resp.write_to(&mut sock) {
+                            eprintln!("[nilupd] IPC send error: {e}");
+                            break;
+                        }
+                    }
+                });
             }
         });
     }

@@ -85,70 +85,67 @@ fn main() {
         let store_path = NotificationClient::default_store_path();
         if let Ok(listener) = nilsd::first_listener_or_bind("/run/nilos/notify.sock") {
             println!("[notifyd] Notification Broker active on /run/nilos/notify.sock");
-            for stream in listener.incoming() {
-                if let Ok(mut s) = stream {
-                    // C1: only explicitly authorized peers may post banners.
-                    // Broker-granted app peers (ADR-0044 amendment) post
-                    // under their grant-file identity, never a claimed one.
-                    let Some(basis) =
-                        nilsd::auth::authorize_stream_with_basis(&policy, "notifyd", &s)
-                    else {
-                        continue;
-                    };
-                    let attributed_app: Option<String> =
-                        if basis == nilsd::auth::AuthorizationBasis::AppGrant {
-                            match nilsd::auth::peer_cred(&s) {
-                                Ok(cred) => Some(
-                                    policy
-                                        .app_grant_app_id("notifyd", cred)
-                                        .unwrap_or_else(|| format!("uid:{}", cred.uid)),
-                                ),
-                                Err(e) => {
-                                    eprintln!(
+            for mut s in listener.incoming().flatten() {
+                // C1: only explicitly authorized peers may post banners.
+                // Broker-granted app peers (ADR-0044 amendment) post
+                // under their grant-file identity, never a claimed one.
+                let Some(basis) = nilsd::auth::authorize_stream_with_basis(&policy, "notifyd", &s)
+                else {
+                    continue;
+                };
+                let attributed_app: Option<String> =
+                    if basis == nilsd::auth::AuthorizationBasis::AppGrant {
+                        match nilsd::auth::peer_cred(&s) {
+                            Ok(cred) => Some(
+                                policy
+                                    .app_grant_app_id("notifyd", cred)
+                                    .unwrap_or_else(|| format!("uid:{}", cred.uid)),
+                            ),
+                            Err(e) => {
+                                eprintln!(
                                     "[notifyd] cannot read peer credentials for attribution: {e}"
                                 );
-                                    continue;
-                                }
+                                continue;
                             }
-                        } else {
-                            None
-                        };
-                    let mut head = [0u8; 4];
-                    let Ok(n) = s.read(&mut head) else {
-                        continue;
-                    };
-                    if n == 0 {
-                        continue;
-                    }
-                    if n == 4 && head == nilprotocol::PROTOCOL_MAGIC {
-                        let mut wire = std::io::Cursor::new(head.to_vec()).chain(&mut s);
-                        match Frame::read_from(&mut wire) {
-                            Ok(frame) => {
-                                let response = handle_framed(&frame);
-                                let _ = nilprotocol::write_frame(&mut s, &response);
-                            }
-                            Err(e) => eprintln!("[notifyd] malformed frame: {e}"),
                         }
-                        continue;
-                    }
-                    // Legacy line protocol (the client writes `app|title|body`).
-                    let mut buf = vec![0u8; 1024];
-                    let used = head[..n].to_vec();
-                    let extra = s.read(&mut buf).unwrap_or(0);
-                    let mut msg = used;
-                    msg.extend_from_slice(&buf[..extra]);
-                    let msg = String::from_utf8_lossy(&msg);
-                    if let Some(item) =
-                        process_notification_message(&store_path, &msg, attributed_app.as_deref())
-                    {
-                        println!(
-                            "[NOTIFY BANNER] [{}] {}: {}",
-                            item.app, item.title, item.body
-                        );
-                        let _ = s.write_all(b"OK\n");
                     } else {
-                        let _ = s.write_all(b"ERR empty\n");
+                        None
+                    };
+                let mut head = [0u8; 4];
+                let Ok(n) = s.read(&mut head) else {
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                }
+                if n == 4 && head == nilprotocol::PROTOCOL_MAGIC {
+                    let mut wire = std::io::Cursor::new(head.to_vec()).chain(&mut s);
+                    match Frame::read_from(&mut wire) {
+                        Ok(frame) => {
+                            let response = handle_framed(&frame);
+                            let _ = nilprotocol::write_frame(&mut s, &response);
+                        }
+                        Err(e) => eprintln!("[notifyd] malformed frame: {e}"),
                     }
+                    continue;
+                }
+                // Legacy line protocol (the client writes `app|title|body`).
+                let mut buf = vec![0u8; 1024];
+                let used = head[..n].to_vec();
+                let extra = s.read(&mut buf).unwrap_or(0);
+                let mut msg = used;
+                msg.extend_from_slice(&buf[..extra]);
+                let msg = String::from_utf8_lossy(&msg);
+                if let Some(item) =
+                    process_notification_message(&store_path, &msg, attributed_app.as_deref())
+                {
+                    println!(
+                        "[NOTIFY BANNER] [{}] {}: {}",
+                        item.app, item.title, item.body
+                    );
+                    let _ = s.write_all(b"OK\n");
+                } else {
+                    let _ = s.write_all(b"ERR empty\n");
                 }
             }
         }

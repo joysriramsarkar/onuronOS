@@ -54,7 +54,7 @@ impl SoftBusControl {
             tokio::spawn(async move {
                 let mut buf = [0u8; 2048];
                 if let Ok(n) = stream.read(&mut buf).await {
-                    if n >= 4 && &buf[..4] == &nilprotocol::PROTOCOL_MAGIC {
+                    if n >= 4 && buf[..4] == nilprotocol::PROTOCOL_MAGIC {
                         let mut cursor = std::io::Cursor::new(&buf[..n]);
                         if let Ok(frame) = nilprotocol::Frame::read_from(&mut cursor) {
                             let reply = ctrl.handle_frame(&frame).await;
