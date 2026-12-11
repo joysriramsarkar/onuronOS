@@ -57,6 +57,8 @@ make defconfig
   --enable CGROUPS \
   --enable CGROUP_SCHED \
   --enable PSI \
+  --enable DM_VERITY \
+  --enable FS_VERITY \
   --enable TMPFS \
   --enable USER_NS \
   --enable SERIAL_8250_CONSOLE \
