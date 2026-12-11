@@ -109,6 +109,32 @@ unverified on hardware (rung 19), firmware partition contents
 unverified (the vendor-partition firmware layout on a real fajita
 is the open device question), `flashing_allowed = false`.
 
+## vbmeta + append-DTB assembly (2026-12-11)
+
+Pipeline gained `--vbmeta` (official AOSP `avbtool`, not vendored;
+located via `--avbtool`/`$AVBTOOL`/`PATH`/`~/toolchain/avb/`):
+hash-footer on a boot copy + chained vbmeta.img
+(`SHA256_RSA2048`, rollback slot 2), verified end-to-end with
+`avbtool verify_image --follow_chain_partitions` inside the build
+(fail-closed: any avbtool error removes boot.img and fails).
+Signing key is caller-supplied and never recorded beyond its
+public-key digest — the locally used key is a throwaway test key
+outside the repo; a real trust decision is rung 15's remaining half.
+
+Spec default flipped to `append_dtb = true` (postmarketOS appends
+the DTB for fajita; ADR-0029). Final assembly:
+
+```
+boot.img : out/oneplus-fajita/boot.img (64798720 bytes, append-dtb layout)
+sha256   : a5f27339913f64908fdd86ee262ca26a7dc4c6f36977fca3e40032c8fd824a10
+vbmeta.img: 1728 bytes, chained boot descriptor, verify passed
+verification: boot_image_parse=passed, device_boot=not_run
+```
+
+Still NOT flashable by our gates: vbmeta partition size is
+`unknown` (GPT unread), no vbmeta is flashed, `flashing_allowed`
+stays `false`.
+
 ## Still open for rung 14 to close
 
 - Reviewed firmware set (`verified` flip after source review —

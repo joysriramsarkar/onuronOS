@@ -786,6 +786,98 @@ def run_check(args) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _avbtool_cmd(args):
+    """Locate Google's avbtool (official AVB tooling). Deliberately NOT
+    vendored: it is a large single-file tool from AOSP external/avb;
+    supply it via --avbtool, $AVBTOOL, PATH, or the dev toolchain dir."""
+    candidates = [
+        getattr(args, "avbtool", None),
+        os.environ.get("AVBTOOL"),
+        shutil.which("avbtool"),
+        os.path.expanduser("~/toolchain/avb/avbtool.py"),
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return [sys.executable, cand] if cand.endswith(".py") else [cand]
+    raise BuildError(
+        "avbtool not found: pass --avbtool PATH, set $AVBTOOL, put avbtool "
+        "on PATH, or place the official avbtool.py at ~/toolchain/avb/"
+    )
+
+
+def build_vbmeta(args, spec, boot_path, out_dir, partition_limit):
+    """Build vbmeta.img (chained, boot slot) + AVB-footered boot copy.
+
+    Fail-closed: any avbtool error aborts the build. The signing key
+    is caller-supplied (PEM path); it is never copied into the output
+    or recorded beyond its public-key digest. Test keys used for
+    bring-up must be treated as untrusted (see ladder rung 15)."""
+    if not getattr(args, "vbmeta_key", None):
+        raise BuildError("--vbmeta requires --vbmeta-key PATH (RSA private key PEM; never committed)")
+    cmd = _avbtool_cmd(args)
+    boot_partition = spec["device"].get("boot_partitions", ["boot_a"])[0]
+    logical = boot_partition.rsplit("_", 1)[0] if boot_partition.endswith(("_a", "_b")) else boot_partition
+
+    boot_avb_path = os.path.join(out_dir, "boot_avb.img")
+    shutil.copyfile(boot_path, boot_avb_path)
+
+    def run_avb(argv):
+        _run(cmd + argv, cwd=out_dir)
+
+    run_avb([
+        "add_hash_footer",
+        "--image", boot_avb_path,
+        "--partition_name", logical,
+        "--partition_size", str(partition_limit),
+        "--algorithm", "SHA256_RSA2048",
+        "--key", args.vbmeta_key,
+        "--rollback_index", "0",
+    ])
+    pubkey_path = os.path.join(out_dir, "vbmeta_pubkey.bin")
+    run_avb(["extract_public_key", "--key", args.vbmeta_key, "--output", pubkey_path])
+    pubkey_sha1 = hashlib.sha1(open(pubkey_path, "rb").read()).hexdigest()
+    vbmeta_path = os.path.join(out_dir, "vbmeta.img")
+    run_avb([
+        "make_vbmeta_image",
+        "--output", vbmeta_path,
+        "--algorithm", "SHA256_RSA2048",
+        "--key", args.vbmeta_key,
+        "--rollback_index", "0",
+        "--chain_partition", f"{logical}:2:{pubkey_path}",
+    ])
+
+    # Verify the whole chain the way a bootloader would: vbmeta
+    # signature + chained boot hash footer, in a scratch dir where
+    # the chained image sits under its partition name.
+    vdir = os.path.join(out_dir, ".vbmeta-verify")
+    os.makedirs(vdir, exist_ok=True)
+    try:
+        shutil.copyfile(vbmeta_path, os.path.join(vdir, "vbmeta.img"))
+        shutil.copyfile(boot_avb_path, os.path.join(vdir, f"{logical}.img"))
+        _run(cmd + ["verify_image", "--image", os.path.join(vdir, "vbmeta.img"),
+                    "--follow_chain_partitions"], cwd=out_dir)
+    finally:
+        shutil.rmtree(vdir, ignore_errors=True)
+    os.remove(pubkey_path)
+
+    record = {
+        "path": _rel(vbmeta_path),
+        "sha256": sha256_file(vbmeta_path),
+        "size_bytes": os.path.getsize(vbmeta_path),
+        "algorithm": "SHA256_RSA2048",
+        "partition_name": logical,
+        "partition_size": partition_limit,
+        "rollback_index": 0,
+        "rollback_index_location": 2,
+        "public_key_sha1": pubkey_sha1,
+        "signing_key": "external-supplied (path not recorded; never committed)",
+        "avbtool": os.path.basename(cmd[-1]),
+        "verification": "avbtool verify_image passed (vbmeta signature + chained boot hash)",
+    }
+    boot_avb_record = _hash_record(boot_avb_path, "boot image with AVB hash footer")
+    return record, boot_avb_record
+
+
 def run_build(args) -> int:
     spec = load_spec(args.spec)
     errors = validate_spec(spec)
@@ -849,6 +941,17 @@ def run_build(args) -> int:
         handle.write(image)
     boot_sha = sha256_file(boot_path)
 
+    vbmeta_record = None
+    boot_avb_record = None
+    if getattr(args, "vbmeta", False):
+        try:
+            vbmeta_record, boot_avb_record = build_vbmeta(args, spec, boot_path, out_dir, limit)
+        except BaseException:
+            # A failed run must leave no boot image behind.
+            if os.path.exists(boot_path):
+                os.remove(boot_path)
+            raise
+
     artifacts = {
         "boot.img": {
             "path": _rel(boot_path),
@@ -871,6 +974,9 @@ def run_build(args) -> int:
             "status": "built_and_locally_verified_not_booted",
         }
     }
+    if vbmeta_record is not None:
+        artifacts["vbmeta.img"] = vbmeta_record
+        artifacts["boot_avb.img"] = boot_avb_record
 
     manifest = {
         "schema": 1,
@@ -904,7 +1010,7 @@ def run_build(args) -> int:
         "status": {
             "boot.img": "built_and_locally_verified_not_booted",
             "dtbo.img": "not_produced",
-            "vbmeta.img": "not_produced",
+            "vbmeta.img": "built_and_avb_verified_not_flashed" if vbmeta_record else "not_produced",
             "system.img": "not_produced",
             "vendor.img": "not_produced",
             "userdata.img": "not_produced",
@@ -967,6 +1073,10 @@ def main(argv=None) -> int:
     )
     parser.add_argument("--initramfs", help="prebuilt initramfs.cpio.gz")
     parser.add_argument("--firmware-dir", help="directory containing lib/firmware/...")
+    parser.add_argument("--vbmeta", action="store_true",
+                        help="also build vbmeta.img (chained, signed) + AVB-footered boot copy")
+    parser.add_argument("--vbmeta-key", help="RSA private key PEM for --vbmeta (never committed/recorded)")
+    parser.add_argument("--avbtool", help="path to Google avbtool (or $AVBTOOL / PATH / ~/toolchain/avb/avbtool.py)")
     parser.add_argument("--out", help="output directory (default: target output_dir)")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     parser.add_argument("--keep-objdir", action="store_true")
