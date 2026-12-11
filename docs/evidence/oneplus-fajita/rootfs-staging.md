@@ -79,10 +79,40 @@ refusal) — all pass.
   The 88,737,264 B `initramfs.cpio.gz` intermediate from the
   attempt remains in `out/oneplus-fajita/` (uncommitted).
 
+## Partitions-mode assembly (2026-12-11, second attempt)
+
+Firmware moved out of the ramdisk: staging `--firmware-mode
+partitions` (default) copies no payload files; it stages empty
+placeholder dirs `lib/firmware/{qcom,qca,postmarketos}` and records
+the expected runtime links in the staging manifest. (Symlinks
+cannot be staged: `build/mkinitramfs.py` deliberately rejects
+symlinks in an initramfs rootfs.) nilinit now mounts the active
+slot's `vendor` partition read-only at `/mnt/vendor`
+(`mount_firmware_partitions`, slot from
+`androidboot.slot_suffix=`, best-effort with honest logs) and
+creates `/lib/firmware/<top>` → `/mnt/vendor/firmware/<top>` links
+for tops the mounted vendor actually provides.
+
+Assembly with the real kernel/DTB + partitions-mode staging:
+
+```
+boot.img : out/oneplus-fajita/boot.img (64802816 bytes)
+sha256   : 3910fd28b25b09d2dbfaaf7cdac29152e56d53833cf49513cea0a48b72eb2099
+verification: boot_image_parse=passed, device_boot=not_run
+[OK] header v2, page 4096, kernel 13910273, ramdisk 50766092, dtb 111249
+[OK] id matches the payload
+```
+
+64,802,816 B < boot_a bound 67,108,864 B. This image is still NOT
+flashable by our own gates: no vbmeta (rung 15), DTB field layout
+unverified on hardware (rung 19), firmware partition contents
+unverified (the vendor-partition firmware layout on a real fajita
+is the open device question), `flashing_allowed = false`.
+
 ## Still open for rung 14 to close
 
-- Reviewed firmware set injected (rung 13: hashes recorded via
-  `build/record-firmware.py` after source review; `verified` flip
-  is a human step).
+- Reviewed firmware set (`verified` flip after source review —
+  hashes are pinned, rung 13 half-done) and its runtime partition
+  layout proven on a device.
 - On-device proof that nilinit mounts UFS `userdata` at `/data`
   and services start from it (rung 20/25).
