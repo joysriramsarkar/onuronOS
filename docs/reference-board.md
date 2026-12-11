@@ -153,7 +153,7 @@ file, test or command that a reader can run.
 | 11 | An arm64 userspace initramfs packaged | [x] | `build/mkinitramfs.py --target qemu-aarch64` (41,931,395 B, `2ccce2b5…747f2`); this is the generic arm64 flavour, not a fajita rootfs |
 | 12 | `boot.img` assembled from real kernel + DTB + arm64 initramfs | [x] | `out/oneplus-fajita/boot-parts-only.img` (55,967,744 B) verifies with `mkbootimg.py verify`; it is parts-only and not flashable |
 | 13 | Firmware blobs with recorded checksums | [ ] | `firmware/manifest.toml` lists 19 files with `verified = false`; `build/record-firmware.py` now pins per-file `sha256` (review-then-flip-verified) but no reviewed firmware set exists yet to record from |
-| 14 | A fajita-specific rootfs (`/data` on UFS, device services, firmware in the image) | [ ] | the generic arm64 initramfs has no UFS/`/data` layout |
+| 14 | A fajita-specific rootfs (`/data` on UFS, device services, firmware in the image) | [ ] | staging assembler exists (`build/fajita/make_fajita_rootfs.py`, `build/test_fajita_rootfs.py`): copies the generic arm64 rootfs, adds device mountpoints (`/data`, `/mnt/vendor/op2`, `/persist`), injects hash-verified firmware at manifest paths when `--firmware-dir` is supplied, optional kernel modules; a parts-only staging tree + manifest were produced locally (`out/oneplus-fajita/rootfs`, firmware recorded absent). Still open: reviewed firmware in the image (rung 13) and on-device UFS/`/data` proof (rung 25) |
 | 15 | A flashable image (firmware + `vbmeta`/AVB decision) | [ ] | blocked on 13–14; no `vbmeta.img` is produced |
 | 16 | Bootloader unlock on the device | [ ] | not run; carrier variants may refuse; unlock wipes userdata |
 | 17 | Flash `boot.img` to the inactive slot | [ ] | not run; `FLASHING.md` describes the sequence, no device |
@@ -168,8 +168,10 @@ file, test or command that a reader can run.
 | 26 | Recovery / EDL restore path exercised | [ ] | not run; EDL needs an authenticated firehose (do not promise it) |
 
 Rungs 1–12 are software claims: the spec, packer, real kernel/DTB build, arm64
-initramfs and the assembled (parts-only) image. Nothing above rung 12 has run on
-a phone, and `docs/adr/0029-fajita-boot-image.md` lists what is still missing.
+initramfs and the assembled (parts-only) image. Rung 14 has a staging
+assembler + synthetic tests; its firmware/UFS halves stay open with
+rungs 13/25. Nothing above rung 12 has run on a phone, and
+`docs/adr/0029-fajita-boot-image.md` lists what is still missing.
 
 ## 4b. Bring-up ladder (Xiaomi POCO F1 / beryllium, ADR-0043)
 
