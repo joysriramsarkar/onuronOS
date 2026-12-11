@@ -7426,8 +7426,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The OS window can be smaller than our logical canvas (Windows display
     // scaling, small screens). Present through a letterboxed resampler so the
     // whole 390x796 shell is always visible instead of being cropped.
-    let present_w = SCREEN_WIDTH;
-    let present_h = SCREEN_HEIGHT;
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut present_w = SCREEN_WIDTH;
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut present_h = SCREEN_HEIGHT;
     #[cfg(target_os = "windows")]
     unsafe {
         let mut r = [0i32; 4];
