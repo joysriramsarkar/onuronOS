@@ -369,6 +369,109 @@ fn mount_data_partition() {
     );
 }
 
+/// Active A/B slot suffix (`_a`/`_b`) from the kernel command line.
+/// Pure parser so it is unit-testable; defaults to `_a` when absent.
+fn slot_suffix_from_cmdline(cmdline: &str) -> &'static str {
+    for tok in cmdline.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("androidboot.slot_suffix=") {
+            return if v == "_b" { "_b" } else { "_a" };
+        }
+    }
+    "_a"
+}
+
+/// Mount the vendor partition read-only at /mnt/vendor so the
+/// rootfs firmware symlinks (`/lib/firmware/<top>` ->
+/// `/mnt/vendor/firmware/<top>`, staged by make_fajita_rootfs.py in
+/// `partitions` mode) resolve. Firmware does not fit the ramdisk
+/// under the boot_a bound (measured: 102,772,736 B image vs
+/// 67,108,864 B bound), so it lives on its partitions at runtime.
+/// Best-effort like the data candidates: absent partition (QEMU)
+/// logs a warning and boot continues — drivers then fail
+/// individually on missing firmware, init does not.
+fn mount_firmware_partitions() {
+    #[cfg(target_os = "linux")]
+    {
+        load_kernel_modules();
+        let _ = fs::create_dir_all("/mnt/vendor");
+        let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        let slot = slot_suffix_from_cmdline(&cmdline);
+        let dev = format!("/dev/disk/by-partlabel/vendor{slot}");
+        let mut tries = 0;
+        while tries < 10 && !std::path::Path::new(&dev).exists() {
+            thread::sleep(Duration::from_millis(100));
+            tries += 1;
+        }
+        if !std::path::Path::new(&dev).exists() {
+            log_warn(&format!(
+                "No vendor partition at {dev} — /lib/firmware symlinks dangle (firmware unavailable)"
+            ));
+            return;
+        }
+        match nix::mount::mount(
+            Some(dev.as_str()),
+            "/mnt/vendor",
+            Some("ext4"),
+            nix::mount::MsFlags::MS_RDONLY,
+            None::<&str>,
+        ) {
+            Ok(()) => {
+                log_ok(&format!(
+                    "Vendor partition mounted: {dev} → /mnt/vendor (ro)"
+                ));
+                link_firmware_dirs();
+            }
+            Err(e) => log_warn(&format!(
+                "Could not mount vendor partition {dev}: {e} — firmware unavailable"
+            )),
+        }
+    }
+}
+
+/// Link `/lib/firmware/<top>` -> `/mnt/vendor/firmware/<top>` for
+/// every top directory the mounted vendor partition actually
+/// provides. The staging rootfs carries empty placeholder dirs
+/// (mkinitramfs rejects symlinks in an initramfs); a placeholder is
+/// replaced, a real non-empty dir is left alone and logged.
+fn link_firmware_dirs() {
+    let vendor_fw = std::path::Path::new("/mnt/vendor/firmware");
+    let Ok(entries) = fs::read_dir(vendor_fw) else {
+        log_warn("Vendor partition has no firmware/ directory — kernel firmware unavailable");
+        return;
+    };
+    let _ = fs::create_dir_all("/lib/firmware");
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let target = format!("/mnt/vendor/firmware/{}", name.to_string_lossy());
+        let link = std::path::Path::new("/lib/firmware").join(&name);
+        match fs::symlink_metadata(&link) {
+            Ok(md) if md.file_type().is_symlink() => continue,
+            Ok(md) if md.is_dir() => {
+                // Placeholder from staging: replace only when empty.
+                let empty = match fs::read_dir(&link) {
+                    Ok(mut rd) => rd.next().is_none(),
+                    Err(_) => false,
+                };
+                if empty {
+                    let _ = fs::remove_dir(&link);
+                } else {
+                    log_warn(&format!(
+                        "Keeping non-empty {} instead of firmware symlink",
+                        link.display()
+                    ));
+                    continue;
+                }
+            }
+            Ok(_) => continue,
+            Err(_) => {}
+        }
+        match std::os::unix::fs::symlink(&target, &link) {
+            Ok(()) => log_info(&format!("Firmware link: {} -> {target}", link.display())),
+            Err(e) => log_warn(&format!("Could not link {}: {e}", link.display())),
+        }
+    }
+}
+
 fn check_live_install() {
     if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
         if cmdline.contains("onuron.install=1") || cmdline.contains("nilos.install=1") {
@@ -999,6 +1102,7 @@ fn main() {
 
     setup_cgroups();
     mount_data_partition();
+    mount_firmware_partitions();
     load_selinux();
     note_fscrypt_deferred();
 
@@ -1253,6 +1357,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_suffix_parsing() {
+        assert_eq!(
+            slot_suffix_from_cmdline("console=ttyMSM0 androidboot.slot_suffix=_b"),
+            "_b"
+        );
+        assert_eq!(
+            slot_suffix_from_cmdline("androidboot.slot_suffix=_a quiet"),
+            "_a"
+        );
+        assert_eq!(slot_suffix_from_cmdline("console=ttyS0"), "_a");
+        assert_eq!(slot_suffix_from_cmdline("androidboot.slot_suffix=_x"), "_a");
+        assert_eq!(slot_suffix_from_cmdline(""), "_a");
+    }
 
     #[test]
     fn test_embedded_services_config_is_valid() {

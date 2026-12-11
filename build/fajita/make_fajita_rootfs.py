@@ -52,13 +52,25 @@ def _load_build_fajita():
 
 
 def assemble_rootfs(base_rootfs, out_dir, firmware_dir=None, firmware_records=None,
-                    modules_dir=None):
-    """Copy base -> out, overlay device dirs, inject firmware/modules.
+                    modules_dir=None, firmware_mode="partitions"):
+    """Copy base -> out, overlay device dirs, place firmware/modules.
 
     `firmware_records` is the list returned by
-    build_fajita.resolve_firmware (path/sha256 per file); when given,
-    each file is copied from firmware_dir into the staging rootfs at
-    its manifest path. Returns the staging manifest dict."""
+    build_fajita.resolve_firmware (path/sha256 per file). Modes:
+
+    * ``partitions`` (default): firmware files are NOT copied into
+      the ramdisk (the full set does not fit boot_a — measured
+      102,772,736 B image vs the 67,108,864 B bound). Instead each
+      top directory under ``lib/firmware/`` becomes a symlink to
+      ``/mnt/vendor/firmware/<top>``, where nilinit mounts the
+      vendor partition at runtime. The per-file partition mapping
+      inside the vendor image is device-side knowledge and stays
+      unverified until hardware answers it.
+    * ``ramdisk``: copy every file into the staging rootfs at its
+      manifest path (fits only small vendor sets; kept for
+      comparison and QEMU experiments).
+
+    Returns the staging manifest dict."""
     if os.path.exists(out_dir) and os.listdir(out_dir):
         raise FileExistsError(f"output dir not empty: {out_dir} (refusing to overwrite)")
     os.makedirs(out_dir, exist_ok=True)
@@ -70,18 +82,37 @@ def assemble_rootfs(base_rootfs, out_dir, firmware_dir=None, firmware_records=No
         os.makedirs(target, exist_ok=True)
         overlays.append(rel)
 
-    firmware_manifest = {"status": "absent", "files": []}
+    firmware_manifest = {"status": "absent", "mode": firmware_mode, "files": [], "links": []}
+    firmware_manifest_links = []
     if firmware_records is not None:
         if not firmware_dir:
             raise ValueError("firmware_records given without firmware_dir")
-        copied = []
-        for rec in firmware_records:
-            src = os.path.join(firmware_dir, rec["path"])
-            dst = os.path.join(out_dir, rec["path"])
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copy2(src, dst)
-            copied.append(rec)
-        firmware_manifest = {"status": "present", "files": copied}
+        if firmware_mode == "ramdisk":
+            for rec in firmware_records:
+                src = os.path.join(firmware_dir, rec["path"])
+                dst = os.path.join(out_dir, rec["path"])
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(src, dst)
+        elif firmware_mode == "partitions":
+            # No symlinks in the staging tree: mkinitramfs deliberately
+            # rejects symlinks in an initramfs rootfs. nilinit creates
+            # /lib/firmware/<top> -> /mnt/vendor/firmware/<top> links
+            # at boot once the vendor partition is mounted (only for
+            # tops actually present there). Stage empty placeholder
+            # dirs so the layout is discoverable in the manifest.
+            tops = sorted({rec["path"].split("/")[2] for rec in firmware_records
+                           if rec["path"].startswith("lib/firmware/")})
+            for top in tops:
+                os.makedirs(os.path.join(out_dir, "lib", "firmware", top), exist_ok=True)
+            firmware_manifest_links = tops
+        else:
+            raise ValueError(f"unknown firmware mode: {firmware_mode}")
+        firmware_manifest = {
+            "status": "present",
+            "mode": firmware_mode,
+            "files": firmware_records,
+            "links": firmware_manifest_links,
+        }
 
     modules_manifest = {"status": "absent"}
     if modules_dir:
@@ -105,6 +136,8 @@ def main(argv=None):
                         help="generic arm64 rootfs (out/qemu-aarch64/rootfs)")
     parser.add_argument("--out", required=True, help="staging rootfs directory to create")
     parser.add_argument("--firmware-dir", help="directory containing the manifest-listed firmware files")
+    parser.add_argument("--firmware-mode", choices=["partitions", "ramdisk"], default="partitions",
+                        help="partitions: symlink lib/firmware tops to /mnt/vendor/firmware (default; ramdisk injection does not fit boot_a)")
     parser.add_argument("--modules-dir", help="kernel modules tree (optional; config builds core in)")
     parser.add_argument("--spec", default=os.path.join(TOP, "targets", "oneplus-fajita", "target.toml"))
     args = parser.parse_args(argv)
@@ -122,6 +155,7 @@ def main(argv=None):
             firmware_dir=os.path.abspath(args.firmware_dir) if args.firmware_dir else None,
             firmware_records=records,
             modules_dir=os.path.abspath(args.modules_dir) if args.modules_dir else None,
+            firmware_mode=args.firmware_mode,
         )
     except (bf.BuildError, FileExistsError, ValueError) as exc:
         print(f"FAIL: {exc}")
