@@ -529,6 +529,22 @@ mod linux {
         pub const MEMFD_CREATE: u32 = 279;
         pub const STATX: u32 = 291;
         pub const RSEQ: u32 = 293;
+        // Startup-path additions (arm64 guest probe SIGSEGV bisect):
+        // clone3/close_range are used by modern std/musl startup and
+        // fall back gracefully only on ENOSYS — under EPERM-default
+        // they fault. faccessat/faccessat2, getcpu, membarrier,
+        // capget, getpgid are read-only queries of the same class as
+        // already-allowed neighbours. Audited individually; no
+        // blanket groups.
+        pub const CAPGET: u32 = 126;
+        pub const PPOLL: u32 = 73;
+        pub const GETPGID: u32 = 155;
+        pub const FACCESSAT: u32 = 48;
+        pub const MEMBARRIER: u32 = 283;
+        pub const GETCPU: u32 = 309;
+        pub const CLONE3: u32 = 435;
+        pub const CLOSE_RANGE: u32 = 436;
+        pub const FACCESSAT2: u32 = 439;
 
         pub const ALLOWED_SYSCALLS: &[u32] = &[
             GETCWD,
@@ -632,6 +648,15 @@ mod linux {
             MEMFD_CREATE,
             STATX,
             RSEQ,
+            CAPGET,
+            PPOLL,
+            GETPGID,
+            FACCESSAT,
+            MEMBARRIER,
+            GETCPU,
+            CLONE3,
+            CLOSE_RANGE,
+            FACCESSAT2,
         ];
 
         /// See the x86-64 list. arm64 has no legacy `open`/`unlink`/`mkdir`

@@ -234,6 +234,27 @@ impl AppPolicy {
     /// Everything else follows the pure policy: a permission-bearing device is
     /// gated by its permission, a write needs `storage.write`, a read needs
     /// `storage.read`.
+    /// Like [`AppPolicy::check_mediated_path`], but `host_path` is the
+    /// same target expressed in the supervisor's (host) namespace —
+    /// `/proc/<app-pid>/root` + the logical path — for pivot_root
+    /// launches where the app's view (`/data/...`) differs from the
+    /// host layout (`<rootfs>/data/...`, which is where `data_dir`
+    /// points). A host-mapped path inside `data_dir` is the app's
+    /// private storage regardless of its in-rootfs spelling.
+    pub fn check_mediated_path_mapped(
+        &self,
+        path: &Path,
+        host_path: Option<&Path>,
+        write: bool,
+    ) -> PermissionDecision {
+        if let Some(host) = host_path {
+            if is_within(host, &self.data_dir) {
+                return PermissionDecision::Allowed;
+            }
+        }
+        self.check_mediated_path(path, write)
+    }
+
     pub fn check_mediated_path(&self, path: &Path, write: bool) -> PermissionDecision {
         if is_within(path, &self.data_dir) {
             return PermissionDecision::Allowed;
@@ -565,6 +586,39 @@ mod tests {
         assert!(p
             .check_mediated_path(Path::new("/dev/null"), true)
             .is_allowed());
+    }
+
+    #[test]
+    fn mapped_mediated_check_allows_rootfs_data_spelling() {
+        // pivot_root launch: data_dir is host-spelled
+        // (<rootfs>/data) while the app sees /data. The host-mapped
+        // path must be recognised as private storage; the logical
+        // spelling alone (previous behaviour) denied it.
+        let mut p = policy(&[]);
+        p.data_dir = PathBuf::from("/var/tmp/app/rootfs/data");
+        assert_eq!(
+            p.check_mediated_path(Path::new("/data/ok.txt"), true)
+                .denied_permission(),
+            Some("storage.write"),
+            "unmapped logical spelling is not under the host data dir"
+        );
+        assert!(p
+            .check_mediated_path_mapped(
+                Path::new("/data/ok.txt"),
+                Some(Path::new("/var/tmp/app/rootfs/data/ok.txt")),
+                true,
+            )
+            .is_allowed());
+        // A host path outside the mapped data dir stays denied.
+        assert_eq!(
+            p.check_mediated_path_mapped(
+                Path::new("/data/../secret"),
+                Some(Path::new("/var/tmp/app/rootfs/secret")),
+                true,
+            )
+            .denied_permission(),
+            Some("storage.write")
+        );
     }
 
     #[test]

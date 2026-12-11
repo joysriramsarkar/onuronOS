@@ -40,9 +40,43 @@ reasoning — on a normal /data-backed rootfs the direct pivot is
 unchanged). This was a real product-path bug: any pivot_root app
 launch from an initramfs-root boot would have failed.
 
+## arm64 run (P0-2.4, same day)
+
+`build/permission-mediation-test.py --arch aarch64` (pinned Alpine
+vmlinuz-virt, sha256 verified against `targets/qemu-aarch64/target.toml`;
+launcher is now the Rust bin `nilrt-mediate-init` for both arches):
+all three cases pass identically (`MEDIATION_RC=0`).
+
+Bugs found by the arm64 run, fixed in-tree:
+
+- **Probe SIGSEGV at startup under the arm64 filter.** The arm64
+  allowlist was missing syscalls musl/Rust startup needs; with the
+  EPERM default the probe died before main. Bisected additions
+  (each audited, read-only or same-class as existing entries):
+  `ppoll` (73 — musl's `poll()` on arm64; this was the killer:
+  x86_64 has `poll` in its list, arm64 only ever had epoll variants),
+  `clone3`, `close_range`, `faccessat`, `faccessat2`, `getcpu`,
+  `membarrier`, `capget`, `getpgid`. Unknown-arch launches still
+  fail closed (`Err` in both filter builders).
+- **Rootfs data-dir classification + writable bind.** In pivot mode
+  the supervisor classified the *logical* path (`/data/ok.txt`)
+  against the *host*-spelled data_dir and denied storage.write;
+  and the writable-path bind targeted the host spelling inside
+  the pivoted root (useless nested tree), leaving /data EROFS
+  after the read-only remount. Fixes: supervisor maps logical →
+  host spelling via the config rootfs (not /proc readlink — after
+  an anchor-chroot pivot that reports the anchor path, measured);
+  `apply_permission_restrictions` binds the in-rootfs data path
+  onto itself (pivoted computed pre-pivot). Both arches now pass
+  the rootfs case deterministically (an earlier x86_64 pass was a
+  stale-artifact accident — harness artifact pick is now
+  mtime-based and prefers plain bin artifacts over libtest
+  harnesses, which otherwise run as /init and panic).
+
 ## What this does not prove
 
-- arm64 mediation (P0-2.4) still open.
+- arm64 mediation is proven only for the deny/camera/rootfs cases
+  above on the pinned Alpine kernel in QEMU.
 - The mediated *background* helper path (`launch_background` via
   `nilrt-sandbox-helper`) is covered by its own tests, not this run.
 - No physical device: kernel is the compat defconfig build in QEMU.

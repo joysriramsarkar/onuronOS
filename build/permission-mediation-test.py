@@ -15,6 +15,8 @@ Exit codes: 0 verified, 1 failed, 77 host/image cannot run it (not a pass).
 Usage:
   python3 build/permission-mediation-test.py \
       --kernel ~/kbuild-binderfs/bzImage
+  python3 build/permission-mediation-test.py --arch aarch64 \
+      --kernel out/qemu-aarch64/vmlinuz-virt
 """
 import argparse
 import glob
@@ -31,55 +33,90 @@ sys.path.insert(0, os.path.join(TOP, "build", "android"))
 
 import cpio_newc  # noqa: E402  (shared with the Android harnesses)
 
-INIT_SOURCE = os.path.join(HERE, "mediate-init.c")
 EXIT_OK, EXIT_FAIL, EXIT_SKIP = 0, 1, 77
 
+ARCHES = {
+    "x86_64": {
+        "triple": "x86_64-unknown-linux-musl",
+        "qemu": "qemu-system-x86_64",
+        "kernel_default": "~/kbuild-binderfs/bzImage",
+        "console": "ttyS0",
+    },
+    "aarch64": {
+        "triple": "aarch64-unknown-linux-musl",
+        "qemu": "qemu-system-aarch64",
+        "kernel_default": "out/qemu-aarch64/vmlinuz-virt",
+        "console": "ttyAMA0",
+    },
+}
 
-def find_artifact(name):
-    hits = glob.glob(os.path.join(TOP, "target", "x86_64-unknown-linux-musl", "release", "deps", f"{name}-*"))
+
+def find_artifact(triple, name):
+    # Prefer the plain bin artifact (target/<triple>/release/<dashed-name>):
+    # deps/ also contains libtest harnesses built from the same bin
+    # source, and picking one as /init runs 0 tests then panics
+    # "Attempted to kill init" (measured).
+    dashed = name.replace("_", "-")
+    plain = os.path.join(TOP, "target", triple, "release", dashed)
+    if os.path.isfile(plain) and os.access(plain, os.X_OK):
+        return plain
+    hits = glob.glob(os.path.join(TOP, "target", triple, "release", "deps", f"{name}-*"))
     hits = [h for h in hits if os.path.isfile(h) and os.access(h, os.X_OK)]
-    return sorted(hits)[-1] if hits else None
+    # Newest by mtime: stale hashes accumulate across rebuilds and a
+    # lexicographic pick can silently run an old binary.
+    return max(hits, key=os.path.getmtime) if hits else None
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--kernel", default=os.path.expanduser("~/kbuild-binderfs/bzImage"))
+    parser.add_argument("--arch", choices=sorted(ARCHES), default="x86_64")
+    parser.add_argument("--kernel", help="default: per-arch pinned kernel (see ARCHES)")
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--qemu")
     parser.add_argument("--workdir", help="keep the boot image + serial log here")
     options = parser.parse_args(argv)
 
+    arch = ARCHES[options.arch]
+    kernel = options.kernel or os.path.expanduser(arch["kernel_default"])
+    if not os.path.isabs(kernel):
+        kernel = os.path.join(TOP, kernel)
+
     if sys.platform != "linux":
         print("skip: needs QEMU on Linux; host is " + sys.platform)
         return EXIT_SKIP
-    if not os.path.isfile(options.kernel):
-        print(f"skip: kernel missing at {options.kernel} (build via build/android/build-binderfs-kernel.sh)")
+    if not os.path.isfile(kernel):
+        print(f"skip: kernel missing at {kernel}")
         return EXIT_SKIP
-    qemu = options.qemu or shutil.which("qemu-system-x86_64")
-    if not qemu:
-        print("skip: qemu-system-x86_64 not found")
+    if options.arch == "aarch64":
+        # Verify the pinned Alpine kernel against targets/qemu-aarch64.
+        import hashlib
+        import tomllib
+
+        with open(os.path.join(TOP, "targets", "qemu-aarch64", "target.toml"), "rb") as fh:
+            pinned = tomllib.load(fh)["kernel"]["sha256"]
+        digest = hashlib.sha256(open(kernel, "rb").read()).hexdigest()
+        if digest != pinned:
+            print(f"skip: aarch64 kernel sha256 {digest[:12]} != pinned {pinned[:12]}")
+            return EXIT_SKIP
+    qemu = options.qemu or shutil.which(arch["qemu"]) or os.path.expanduser(
+        f"~/toolchain/root/usr/bin/{arch['qemu']}"
+    )
+    if not (qemu and os.path.exists(qemu)):
+        print(f"skip: {arch['qemu']} not found")
         return EXIT_SKIP
 
-    test_bin = find_artifact("permission_mediation")
-    probe_bin = find_artifact("nilrt_permission_probe")
-    if not test_bin or not probe_bin:
+    triple = arch["triple"]
+    test_bin = find_artifact(triple, "permission_mediation")
+    probe_bin = find_artifact(triple, "nilrt_permission_probe")
+    init_bin = find_artifact(triple, "nilrt_mediate_init")
+    if not test_bin or not probe_bin or not init_bin:
         print("skip: musl test binaries not built; run:")
-        print("  cargo build --release --target x86_64-unknown-linux-musl \\")
-        print("      -p nilrt --tests --bins")
+        print(f"  cargo build --release --target {triple} -p nilrt --tests --bins")
         return EXIT_SKIP
 
     workdir = options.workdir or tempfile.mkdtemp(prefix="onuron-mediation-")
     os.makedirs(workdir, exist_ok=True)
     try:
-        init_bin = os.path.join(workdir, "mediate-init")
-        compiled = subprocess.run(
-            ["gcc", "-static", "-O2", "-o", init_bin, INIT_SOURCE],
-            capture_output=True, text=True,
-        )
-        if compiled.returncode != 0:
-            print("FAIL: mediate-init compile failed:\n" + compiled.stderr)
-            return EXIT_FAIL
-
         def entry(path):
             with open(path, "rb") as fh:
                 return fh.read()
@@ -100,13 +137,24 @@ def main(argv=None):
         with gzip.open(initrd, "wb", compresslevel=6) as fh:
             fh.write(cpio_newc.write_newc(entries))
 
-        cmd = [
-            qemu, "-m", "1024",
-            "-kernel", options.kernel,
-            "-initrd", initrd,
-            "-append", "console=ttyS0 panic=-1",
-            "-nographic", "-no-reboot", "-cpu", "max", "-smp", "2",
-        ]
+        if options.arch == "aarch64":
+            cmd = [
+                qemu, "-m", "1024",
+                "-machine", "virt",
+                "-cpu", "cortex-a72",
+                "-kernel", kernel,
+                "-initrd", initrd,
+                "-append", f"console={arch['console']} panic=-1 audit=1",
+                "-nographic", "-no-reboot", "-smp", "2",
+            ]
+        else:
+            cmd = [
+                qemu, "-m", "1024",
+                "-kernel", kernel,
+                "-initrd", initrd,
+                "-append", f"console={arch['console']} panic=-1",
+                "-nographic", "-no-reboot", "-cpu", "max", "-smp", "2",
+            ]
         print("==> booting mediation test as guest root")
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=options.timeout)

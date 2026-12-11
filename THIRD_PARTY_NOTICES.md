@@ -15,7 +15,7 @@ It is an inventory, not legal advice. It does not decide whether any combination
 | — third-party | 273 |
 | Non-Rust components | 7 |
 | Bundled assets | 14 |
-| Vendored project C sources | 9 |
+| Vendored project C sources | 8 |
 | Unknown / unverified licenses | 0 |
 
 ## Non-Rust components
@@ -119,7 +119,6 @@ C sources committed to this repository. They are project-owned and carry the rep
 | `build/android/container-init.c` | project | AGPL-3.0-only | Project-owned C source committed to this repository; no third-party license header is present. |
 | `build/android/container-launcher.c` | project | AGPL-3.0-only | Project-owned C source committed to this repository; no third-party license header is present. |
 | `build/fscrypt-probe.c` | project | AGPL-3.0-only | Project-owned C source committed to this repository; no third-party license header is present. |
-| `build/mediate-init.c` | project | AGPL-3.0-only | Project-owned C source committed to this repository; no third-party license header is present. |
 | `build/powercut-probe.c` | project | AGPL-3.0-only | Project-owned C source committed to this repository; no third-party license header is present. |
 | `hal/fingerprint/fingerprint.c` | project | AGPL-3.0-only | Project-owned C source committed to this repository; no third-party license header is present. |
 | `hal/light/light.c` | project | AGPL-3.0-only | Project-owned C source committed to this repository; no third-party license header is present. |

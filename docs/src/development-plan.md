@@ -209,8 +209,12 @@ Tasks:
       nilrt's pivot_root had no anchor retry, so rootfs launches from
       an initramfs-root boot failed EINVAL. Evidence:
       `docs/evidence/permission-mediation-qemu.md`.
-- [ ] P0-2.4 Build and run the mediation test on aarch64 (QEMU), including the
-      arm64 syscall table; fail closed on an unknown arch.
+- [x] P0-2.4 Build and run the mediation test on aarch64 (QEMU), including the
+      arm64 syscall table; fail closed on an unknown arch. Done:
+      `--arch aarch64` guest run green (deny/camera/rootfs);
+      arm64 allowlist completed (ppoll was the startup killer);
+      pivot-mode data-dir classification + writable-bind fixes.
+      Evidence: `docs/evidence/permission-mediation-qemu.md`.
 - [x] P0-2.5 Add a devices-cgroup plan (or document the accepted risk) for
       device-node access, per the C2 review. Documented in ADR-0018: masking is
       the mechanism today; a devices cgroup/LSM path is the revisit trigger.

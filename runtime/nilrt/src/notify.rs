@@ -380,12 +380,20 @@ fn mode_type(mode: libc::mode_t) -> libc::mode_t {
 pub struct PathResolver {
     proc_fd: OwnedFd,
     pid: u32,
+    /// Host path of the app rootfs when the launch pivots (config is
+    /// authoritative: after an anchor-chroot pivot, /proc/<pid>/root
+    /// readlink reports the anchor path, not the rootfs — measured).
+    rootfs: Option<PathBuf>,
 }
 
 impl PathResolver {
-    pub fn new(proc_fd: OwnedFd, pid: u32) -> io::Result<Self> {
+    pub fn new(proc_fd: OwnedFd, pid: u32, rootfs: Option<PathBuf>) -> io::Result<Self> {
         // Fail early if the app is already gone or /proc is unusable.
-        let resolver = Self { proc_fd, pid };
+        let resolver = Self {
+            proc_fd,
+            pid,
+            rootfs,
+        };
         let _ = resolver.open_root()?;
         Ok(resolver)
     }
@@ -400,6 +408,31 @@ impl PathResolver {
             &self.proc_name("root"),
             libc::O_PATH | libc::O_DIRECTORY,
         )
+    }
+
+    /// The app's root expressed in the supervisor's namespace, for
+    /// mapping a resolved logical path back to its host spelling
+    /// (policy classification of the private data dir in pivot_root
+    /// launches, where the two spellings differ). `None` when the
+    /// app root is the host root itself (no mapping needed).
+    pub fn host_root_path(&self) -> Option<PathBuf> {
+        if let Some(rootfs) = &self.rootfs {
+            return Some(rootfs.clone());
+        }
+        let root = self.proc_link("root").ok()?;
+        if root == Path::new("/") {
+            None
+        } else {
+            Some(root)
+        }
+    }
+
+    /// Map a resolved logical path to its host spelling under the
+    /// app root, e.g. `/data/ok.txt` -> `<rootfs-host-path>/data/ok.txt`.
+    pub fn map_to_host(&self, logical: &Path) -> Option<PathBuf> {
+        let root = self.host_root_path()?;
+        let rel = logical.strip_prefix("/").ok()?;
+        Some(root.join(rel))
     }
 
     fn proc_link(&self, suffix: &str) -> Result<PathBuf, ResolveError> {
@@ -609,8 +642,14 @@ fn render(components: &[OsString]) -> PathBuf {
 
 // ── Decision + supervisor ───────────────────────────────────────────────────
 
-fn decide_path(policy: &AppPolicy, path: &Path, write: bool) -> Result<(), String> {
-    match policy.check_mediated_path(path, write) {
+fn decide_path(
+    policy: &AppPolicy,
+    resolver: &PathResolver,
+    path: &Path,
+    write: bool,
+) -> Result<(), String> {
+    let host_path = resolver.map_to_host(path);
+    match policy.check_mediated_path_mapped(path, host_path.as_deref(), write) {
         PermissionDecision::Allowed => Ok(()),
         PermissionDecision::Denied { permission, reason } => Err(format!(
             "{} needs '{}' ({reason})",
@@ -653,7 +692,7 @@ fn decide(
             let resolved = resolver
                 .resolve(dirfd, &path, true)
                 .map_err(|e| e.to_string())?;
-            decide_path(policy, &resolved, is_write_open(flags))?;
+            decide_path(policy, resolver, &resolved, is_write_open(flags))?;
             Ok(Verdict::Open {
                 path: resolved,
                 flags: flags as i32,
@@ -673,7 +712,7 @@ fn decide(
             let resolved = resolver
                 .resolve(dirfd, Path::new(&path), true)
                 .map_err(|e| e.to_string())?;
-            decide_path(policy, &resolved, is_write_open(flags))?;
+            decide_path(policy, resolver, &resolved, is_write_open(flags))?;
             // open_how carries resolve/extension semantics we do not reproduce;
             // fall back to CONTINUE for this rare syscall.
             Ok(Verdict::Continue)
@@ -683,7 +722,7 @@ fn decide(
             let resolved = resolver
                 .resolve(dirfd, Path::new(&path), false)
                 .map_err(|e| e.to_string())?;
-            decide_path(policy, &resolved, true)?;
+            decide_path(policy, resolver, &resolved, true)?;
             Ok(Verdict::Continue)
         }
         Mediation::Truncate { path } => {
@@ -691,7 +730,7 @@ fn decide(
             let resolved = resolver
                 .resolve(libc::AT_FDCWD, Path::new(&path), true)
                 .map_err(|e| e.to_string())?;
-            decide_path(policy, &resolved, true)?;
+            decide_path(policy, resolver, &resolved, true)?;
             Ok(Verdict::Continue)
         }
         Mediation::Rename {
@@ -707,11 +746,11 @@ fn decide(
             let old_resolved = resolver
                 .resolve(old_dirfd, Path::new(&old_path), false)
                 .map_err(|e| e.to_string())?;
-            decide_path(policy, &old_resolved, true)?;
+            decide_path(policy, resolver, &old_resolved, true)?;
             let new_resolved = resolver
                 .resolve(new_dirfd, Path::new(&new_path), false)
                 .map_err(|e| e.to_string())?;
-            decide_path(policy, &new_resolved, true)?;
+            decide_path(policy, resolver, &new_resolved, true)?;
             Ok(Verdict::Continue)
         }
     }
@@ -722,6 +761,9 @@ pub struct Start {
     pub listener: OwnedFd,
     pub app_pid: u32,
     pub policy: AppPolicy,
+    /// Host path of the app rootfs when the launch pivots (see
+    /// `PathResolver::host_root_path`); `None` for no-rootfs launches.
+    pub rootfs: Option<PathBuf>,
 }
 
 /// A running notification supervisor. Dropping it asks the thread to stop and
@@ -765,6 +807,7 @@ impl Supervisor {
                     proc_fd,
                     start.app_pid,
                     start.policy,
+                    start.rootfs,
                     thread_stop,
                     thread_wake,
                 );
@@ -830,6 +873,7 @@ fn run(
     proc_fd: OwnedFd,
     app_pid: u32,
     policy: AppPolicy,
+    rootfs: Option<PathBuf>,
     stop: Arc<AtomicBool>,
     wake: Arc<OwnedFd>,
 ) {
@@ -844,7 +888,7 @@ fn run(
             );
         }
     }
-    let resolver = match PathResolver::new(proc_fd, app_pid) {
+    let resolver = match PathResolver::new(proc_fd, app_pid, rootfs) {
         Ok(resolver) => resolver,
         Err(e) => {
             // The listener is dropped here: mediated syscalls now get ENOSYS,
@@ -1304,7 +1348,7 @@ mod tests {
         .unwrap();
         let pid = std::process::id();
         let dir = TempTree::new("root");
-        (PathResolver::new(proc_fd, pid).unwrap(), dir)
+        (PathResolver::new(proc_fd, pid, None).unwrap(), dir)
     }
 
     #[test]
