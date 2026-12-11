@@ -178,10 +178,10 @@ impl NotificationClient {
             stream
                 .read_to_string(&mut reply)
                 .map_err(|e| format!("notifyd reply read failed: {e}"))?;
-            return match reply.trim() {
+            match reply.trim() {
                 "OK" => Ok(()),
                 other => Err(format!("notifyd refused the notification: {other:?}")),
-            };
+            }
         }
         #[cfg(not(unix))]
         {

@@ -99,8 +99,6 @@ impl rustls::client::danger::ServerCertVerifier for ToFUVerifier {
 // ── Active QUIC peer session ──────────────────────────────────────────────────
 
 pub struct QuicPeerSession {
-    pub remote_id: String,
-    pub remote_addr: SocketAddr,
     connection: Connection,
 }
 
@@ -133,11 +131,7 @@ impl QuicPeerSession {
 
         println!("[nilbus:quic] TLS 1.3 QUIC stream established → {remote_id} @ {remote_addr}");
 
-        Ok(Self {
-            remote_id: remote_id.to_string(),
-            remote_addr,
-            connection,
-        })
+        Ok(Self { connection })
     }
 
     pub async fn send_packet(&self, data: &[u8]) -> Result<(), String> {
@@ -156,29 +150,5 @@ impl QuicPeerSession {
             .map_err(|e| format!("write data: {e}"))?;
         send.finish().map_err(|e| format!("finish: {e}"))?;
         Ok(())
-    }
-
-    pub async fn recv_packet(&self) -> Result<Vec<u8>, String> {
-        let mut recv = self
-            .connection
-            .accept_uni()
-            .await
-            .map_err(|e| format!("accept_uni: {e}"))?;
-
-        let mut len_buf = [0u8; 4];
-        recv.read_exact(&mut len_buf)
-            .await
-            .map_err(|e| format!("read len: {e}"))?;
-        let len = u32::from_le_bytes(len_buf) as usize;
-
-        if len > 16 * 1024 * 1024 {
-            return Err(format!("packet too large: {len} bytes"));
-        }
-
-        let mut buf = vec![0u8; len];
-        recv.read_exact(&mut buf)
-            .await
-            .map_err(|e| format!("read data: {e}"))?;
-        Ok(buf)
     }
 }

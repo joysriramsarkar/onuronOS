@@ -300,24 +300,22 @@ fn main() {
                 let mgr = Arc::clone(&manager);
                 thread::spawn(move || {
                     let policy = nilsd::auth::load_default_policy();
-                    for stream in listener.incoming() {
-                        if let Ok(mut stream) = stream {
-                            if !nilsd::auth::authorize_stream(&policy, "btd", &stream) {
-                                continue;
-                            }
-                            let mgr = Arc::clone(&mgr);
-                            thread::spawn(move || {
-                                while let Ok(frame) = nilprotocol::read_frame(&mut stream) {
-                                    let resp = {
-                                        let mut m = mgr.lock().unwrap();
-                                        handle_ipc_request(&frame, &mut m)
-                                    };
-                                    if nilprotocol::write_frame(&mut stream, &resp).is_err() {
-                                        break;
-                                    }
-                                }
-                            });
+                    for mut stream in listener.incoming().flatten() {
+                        if !nilsd::auth::authorize_stream(&policy, "btd", &stream) {
+                            continue;
                         }
+                        let mgr = Arc::clone(&mgr);
+                        thread::spawn(move || {
+                            while let Ok(frame) = nilprotocol::read_frame(&mut stream) {
+                                let resp = {
+                                    let mut m = mgr.lock().unwrap();
+                                    handle_ipc_request(&frame, &mut m)
+                                };
+                                if nilprotocol::write_frame(&mut stream, &resp).is_err() {
+                                    break;
+                                }
+                            }
+                        });
                     }
                 });
             }

@@ -87,6 +87,7 @@ impl RegistryLock {
                     .read(true)
                     .write(true)
                     .create(true)
+                    .truncate(false)
                     .open(&lock_path);
                 if let Ok(file) = file_res {
                     use std::os::unix::io::AsRawFd;

@@ -69,11 +69,11 @@ impl PerfClient {
                 launch_type: launch_type.to_string(),
                 latency_ms,
             };
-            return Self::request_record(
+            Self::request_record(
                 nilprotocol::MessageType::PerfRecordLaunch,
                 nilprotocol::MessageType::PerfLaunchResult,
                 &req,
-            );
+            )
         }
         #[cfg(not(unix))]
         {
@@ -101,11 +101,11 @@ impl PerfClient {
         #[cfg(unix)]
         {
             let req = nilprotocol::PerfFrameRequest { frame_time_ms };
-            return Self::request_record(
+            Self::request_record(
                 nilprotocol::MessageType::PerfRecordFrame,
                 nilprotocol::MessageType::PerfFrameResult,
                 &req,
-            );
+            )
         }
         #[cfg(not(unix))]
         Err("nilperf socket is unavailable on this platform".into())

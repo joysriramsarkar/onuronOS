@@ -42,11 +42,11 @@ impl TraceClient {
             let req = nilprotocol::TraceStartRequest {
                 categories: categories.iter().map(|s| s.to_string()).collect(),
             };
-            return Self::request_json(
+            Self::request_json(
                 nilprotocol::MessageType::TraceStart,
                 nilprotocol::MessageType::TraceStatus,
                 &req,
-            );
+            )
         }
         #[cfg(not(unix))]
         {
@@ -63,11 +63,11 @@ impl TraceClient {
             let req = nilprotocol::TraceStopRequest {
                 out_dir: out_dir.map(|s| s.to_string()),
             };
-            return Self::request_json(
+            Self::request_json(
                 nilprotocol::MessageType::TraceStop,
                 nilprotocol::MessageType::TraceStopResult,
                 &req,
-            );
+            )
         }
         #[cfg(not(unix))]
         {
@@ -83,11 +83,11 @@ impl TraceClient {
             let req = nilprotocol::TraceMarkRequest {
                 tag: tag.to_string(),
             };
-            return Self::request_json(
+            Self::request_json(
                 nilprotocol::MessageType::TraceMark,
                 nilprotocol::MessageType::TraceMarkResult,
                 &req,
-            );
+            )
         }
         #[cfg(not(unix))]
         {
@@ -111,7 +111,7 @@ impl TraceClient {
         #[cfg(unix)]
         {
             let req = nilprotocol::Frame::new(nilprotocol::MessageType::TraceStatus, 1, Vec::new());
-            return Self::request_with_frame(req, nilprotocol::MessageType::TraceStatus);
+            Self::request_with_frame(req, nilprotocol::MessageType::TraceStatus)
         }
         #[cfg(not(unix))]
         Err("niltrace socket is unavailable on this platform".into())

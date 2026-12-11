@@ -59,11 +59,11 @@ impl MediaClient {
                 search: search.map(|s| s.to_string()),
                 media_type,
             };
-            return Self::request_json(
+            Self::request_json(
                 nilprotocol::MessageType::MediaQuery,
                 nilprotocol::MessageType::MediaQueryResult,
                 &req,
-            );
+            )
         }
         #[cfg(not(unix))]
         {
@@ -87,7 +87,7 @@ impl MediaClient {
         #[cfg(unix)]
         {
             let req = nilprotocol::Frame::new(nilprotocol::MessageType::MediaStats, 1, Vec::new());
-            return Self::request_with_frame(req, nilprotocol::MessageType::MediaStatsResult);
+            Self::request_with_frame(req, nilprotocol::MessageType::MediaStatsResult)
         }
         #[cfg(not(unix))]
         Err("mediad socket is unavailable on this platform".into())
@@ -101,11 +101,11 @@ impl MediaClient {
             let req = nilprotocol::MediaRescanRequest {
                 paths: paths.map(|ps| ps.iter().map(|s| s.to_string()).collect()),
             };
-            return Self::request_json(
+            Self::request_json(
                 nilprotocol::MessageType::MediaRescan,
                 nilprotocol::MessageType::MediaRescanResult,
                 &req,
-            );
+            )
         }
         #[cfg(not(unix))]
         {

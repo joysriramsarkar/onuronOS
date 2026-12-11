@@ -568,24 +568,21 @@ fn main() {
             );
 
             let policy = nilsd::auth::load_default_policy();
-            for stream in listener.incoming() {
-                if let Ok(mut sock) = stream {
-                    if !nilsd::auth::authorize_stream(&policy, "inputd", &sock) {
-                        continue;
-                    }
-                    let tracker = Arc::clone(&tracker_ipc);
-                    let queue = Arc::clone(&queue_ipc);
-                    thread::spawn(move || {
-                        while let Ok(frame) = Frame::read_from(&mut sock) {
-                            let resp =
-                                handle_ipc_request(&frame, &tracker, &queue, allow_injection);
-                            if let Err(e) = resp.write_to(&mut sock) {
-                                eprintln!("[inputd] IPC send error: {}", e);
-                                break;
-                            }
-                        }
-                    });
+            for mut sock in listener.incoming().flatten() {
+                if !nilsd::auth::authorize_stream(&policy, "inputd", &sock) {
+                    continue;
                 }
+                let tracker = Arc::clone(&tracker_ipc);
+                let queue = Arc::clone(&queue_ipc);
+                thread::spawn(move || {
+                    while let Ok(frame) = Frame::read_from(&mut sock) {
+                        let resp = handle_ipc_request(&frame, &tracker, &queue, allow_injection);
+                        if let Err(e) = resp.write_to(&mut sock) {
+                            eprintln!("[inputd] IPC send error: {}", e);
+                            break;
+                        }
+                    }
+                });
             }
         });
     }

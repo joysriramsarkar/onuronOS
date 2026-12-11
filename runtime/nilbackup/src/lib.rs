@@ -60,7 +60,7 @@ impl BackupClient {
         {
             let req =
                 nilprotocol::Frame::new(nilprotocol::MessageType::BackupStatus, 1, Vec::new());
-            return Self::request_with_frame(req, nilprotocol::MessageType::BackupStatusResult);
+            Self::request_with_frame(req, nilprotocol::MessageType::BackupStatusResult)
         }
         #[cfg(not(unix))]
         Err("backupd socket is unavailable on this platform".into())
@@ -82,11 +82,11 @@ impl BackupClient {
                 data_hex: to_hex(data),
                 key_hex: to_hex(key),
             };
-            return Self::request_json(
+            Self::request_json(
                 nilprotocol::MessageType::BackupCreate,
                 nilprotocol::MessageType::BackupCreateResult,
                 &req,
-            );
+            )
         }
         #[cfg(not(unix))]
         {

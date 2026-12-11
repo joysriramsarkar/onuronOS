@@ -2652,7 +2652,8 @@ mod tests {
             .and_then(|v| v.as_object())
             .expect("design-tokens.json needs a palettes object");
 
-        let fields: [(&str, fn(&T) -> u32); 21] = [
+        type FieldSpec = (&'static str, fn(&T) -> u32);
+        let fields: [FieldSpec; 21] = [
             ("bg", |t| t.bg),
             ("glow_primary", |t| t.glow_primary),
             ("glow_accent", |t| t.glow_accent),

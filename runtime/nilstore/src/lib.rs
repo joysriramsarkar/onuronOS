@@ -53,11 +53,11 @@ impl StoreClient {
             let req = nilprotocol::StorePutRequest {
                 data_hex: encode_hex(data),
             };
-            return Self::request_json(
+            Self::request_json(
                 nilprotocol::MessageType::StorePut,
                 nilprotocol::MessageType::StorePutResult,
                 &req,
-            );
+            )
         }
         #[cfg(not(unix))]
         {
@@ -83,9 +83,9 @@ impl StoreClient {
                 return Ok(None);
             }
             let hex = chunk.data_hex.unwrap_or_default();
-            return decode_hex(&hex)
+            decode_hex(&hex)
                 .map(Some)
-                .ok_or_else(|| "nilstore returned non-hex chunk data".to_string());
+                .ok_or_else(|| "nilstore returned non-hex chunk data".to_string())
         }
         #[cfg(not(unix))]
         {
@@ -112,7 +112,7 @@ impl StoreClient {
                 nilprotocol::MessageType::StoreHasResult,
                 &req,
             )?;
-            return Ok(result.present);
+            Ok(result.present)
         }
         #[cfg(not(unix))]
         {
@@ -136,7 +136,7 @@ impl StoreClient {
         #[cfg(unix)]
         {
             let req = nilprotocol::Frame::new(nilprotocol::MessageType::StoreStats, 1, Vec::new());
-            return Self::request_with_frame(req, nilprotocol::MessageType::StoreStatsResult);
+            Self::request_with_frame(req, nilprotocol::MessageType::StoreStatsResult)
         }
         #[cfg(not(unix))]
         Err("nilstore socket is unavailable on this platform".into())
