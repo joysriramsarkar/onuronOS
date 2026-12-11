@@ -839,10 +839,14 @@ where
         let policy =
             crate::permissions::AppPolicy::new(config.data_dir.clone(), config.permissions.clone())
                 .with_read_only_paths(read_paths);
+        let pivot_rootfs = (!config.rootfs.is_empty()
+            && std::path::Path::new(&config.rootfs).is_dir())
+        .then(|| std::path::PathBuf::from(&config.rootfs));
         if let Err(e) = supervisor.arm(crate::notify::Start {
             listener,
             app_pid: child.id(),
             policy,
+            rootfs: pivot_rootfs,
         }) {
             #[cfg(unix)]
             {
@@ -1040,6 +1044,9 @@ fn apply_rlimits(config: &SandboxConfig) -> std::io::Result<()> {
 /// privilege drop, and the syscall filter.
 #[cfg(target_os = "linux")]
 fn run_in_sandbox(config: &SandboxConfig, notify_fd: Option<RawFd>) -> std::io::Result<()> {
+    // Decide pivot BEFORE setup_rootfs: afterwards the host rootfs
+    // path no longer resolves inside this namespace.
+    let pivoted = !config.rootfs.is_empty() && std::path::Path::new(&config.rootfs).is_dir();
     setup_rootfs(config)?;
     let mounts = plan_sandbox_mounts(config);
     apply_mount_plan(&mounts)?;
@@ -1049,7 +1056,7 @@ fn run_in_sandbox(config: &SandboxConfig, notify_fd: Option<RawFd>) -> std::io::
             std::path::PathBuf::from(&config.data_dir),
             config.permissions.clone(),
         );
-        apply_permission_restrictions(&policy)?;
+        apply_permission_restrictions(&policy, config, pivoted)?;
     }
 
     drop_privileges(config.gid, config.uid)?;
@@ -1330,7 +1337,11 @@ fn apply_mount_plan(mounts: &[SandboxMount]) -> std::io::Result<()> {
 ///  2. Without `storage.write`, writable bind mounts for the app's data dir and
 ///     `/tmp` are created first, then the sandbox root is remounted read-only.
 #[cfg(target_os = "linux")]
-fn apply_permission_restrictions(policy: &crate::permissions::AppPolicy) -> std::io::Result<()> {
+fn apply_permission_restrictions(
+    policy: &crate::permissions::AppPolicy,
+    config: &SandboxConfig,
+    pivoted: bool,
+) -> std::io::Result<()> {
     use nix::mount::{mount, MsFlags};
 
     let plan = crate::permissions::plan_restrictions(policy);
@@ -1384,16 +1395,31 @@ fn apply_permission_restrictions(policy: &crate::permissions::AppPolicy) -> std:
         // Create the writable bind mounts first: a bind mount keeps its own
         // writable flag when the parent is later remounted read-only.
         for path in &plan.writable_paths {
-            let _ = std::fs::create_dir_all(path);
+            // In a pivot_root launch this code runs *inside* the app
+            // rootfs: the host data_dir path does not exist there —
+            // its in-rootfs spelling does. Bind that onto itself so
+            // the private data dir stays writable after the RO
+            // remount (binding the host spelling would create a
+            // useless nested tree and leave /data read-only).
+            let bind_target: std::path::PathBuf = if pivoted {
+                match path.strip_prefix(&config.rootfs) {
+                    Some(rel) => std::path::PathBuf::from("/").join(rel),
+                    None => std::path::PathBuf::from(path),
+                }
+            } else {
+                std::path::PathBuf::from(path)
+            };
+            let _ = std::fs::create_dir_all(&bind_target);
             if let Err(e) = mount(
-                Some(path.as_str()),
-                path.as_str(),
+                Some(bind_target.as_os_str()),
+                bind_target.as_os_str(),
                 None::<&str>,
                 MsFlags::MS_BIND,
                 None::<&str>,
             ) {
                 return Err(std::io::Error::other(format!(
-                    "[nilrt:sandbox] could not bind-mount writable path {path}: {e}"
+                    "[nilrt:sandbox] could not bind-mount writable path {}: {e}",
+                    bind_target.display()
                 )));
             }
         }
