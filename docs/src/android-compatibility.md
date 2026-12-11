@@ -6,11 +6,11 @@
 > namespaces). A real Android userspace now boots under `nilinit`
 > supervision (`build/android/container-android-boot-test.py`,
 > Waydroid LineageOS 20 x86_64): Android init passes first and second
-> stage, binder devices are visible and serving transactions, and
-> zygote starts; init then exits (129) ~25 s into second stage with
-> its tail ratelimited — no framework boot completion, no
-> SurfaceFlinger, no APK. The diagrams and stages below are the
-> intended architecture, not a description of working software.
+> stage and stays alive for a full 2400 s guest window — binder
+> devices visible and serving, zygote starts; surfaceflinger exits
+> (no display device passed in), framework boot does not complete,
+> no APK. The diagrams and stages below are the intended
+> architecture, not a description of working software.
 > Evidence: `docs/evidence/android/binderfs-probe.md` and
 > `docs/evidence/android/container-android-boot.md`.
 

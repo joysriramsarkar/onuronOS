@@ -84,8 +84,9 @@ def write_newc(entries):
 
 
 def merge(base_entries, overrides):
-    """Returns base entries with overrides replacing same-named paths."""
-    replaced = {name for name, _, _ in overrides}
+    """Returns base entries with overrides replacing same-named paths.
+    Entries are (name, mode, body[, uid, gid]); only name is matched."""
+    replaced = {entry[0] for entry in overrides}
     merged = [entry for entry in base_entries if entry[0] not in replaced]
     merged.extend(overrides)
     return merged

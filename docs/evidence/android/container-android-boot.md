@@ -161,21 +161,70 @@ materialising 2.4 GiB of bodies in RAM (the previous bake OOM-killed
 small hosts); diagnostic launcher gained no sysctl writes (dead —
 see above).
 
+## Fifth run (2026-12-11): ownership restored; lmkd/PSI is the next fatal
+
+Ownership preservation implemented: `extract-image.py --owners`
+walks an extracted tree and records uid/gid/mode per path from one
+batched debugfs stat session (fails loudly on count mismatch);
+the harness feeds those manifests into the cpio headers (streaming
+writer carries uid/gid; `cpio_newc.merge` matches on name only).
+Result: logd now execs and runs (sockets created, auditd/klogd up),
+and the critical-process fatal moves one service later:
+
+```
+init: critical process 'lmkd' exited 4 times before boot completed
+init: InitFatalReboot: signal 6
+```
+
+lmkd exits status 0 within ~300 ms every time. The compat kernel
+has `CONFIG_PSI` unset; modern lmkd requires PSI
+(`/proc/pressure/memory`) and exits when it cannot initialise.
+`build-binderfs-kernel.sh` now enables PSI (kernel contract grows:
+binderfs/binder devices + USER_NS + PSI). Rebuild + rerun pending
+at time of writing; servicemanager survived this run (binder
+context registration works with correct ownership in place —
+its earlier exits were in the pre-ownership runs and in the
+no-binder configuration).
+
+## Sixth run (2026-12-11): binder mode fix — init survives the full window
+
+Servicemanager's own log line (via the logcat reader):
+`Binder driver '/dev/binder' could not be opened ... Permission
+denied` as uid 1000. Binderfs device inodes are created mode 0600
+(kernel source, drivers/android/binderfs.c); root-owned services
+opened them fine, uid-1000 servicemanager did not. Fix:
+nilandroidd chmods the bound binder files to 0666 after binding
+(the same operation Waydroid host setup performs).
+
+Result: **no critical-process fatal in a full 2400 s guest window**
+(130k serial lines). Init stays alive through late-init service
+churn; binder transactions flow; zygote starts. Remaining failures
+are downstream framework/graphics: surfaceflinger exits (no
+display/GPU device in the container), some media binaries fail to
+link (`libandroidicu.so` — APEX payloads not all mounted), cameraserver
+and friends cycle. `sys.boot_completed` is not reached. This is
+Android init + core services running under nilinit supervision —
+not a booted Android system, and no APK/UI claim follows.
+
+Ownership note: with manifests restored, logd runs and its buffer
+is readable via the diagnostic launcher's logcat fork; servicemanager
+survived the ownership fix in most runs (lmkd was critical in one
+pre-PSI run; PSI kernel fixed that path — fatal rotation between
+runs pre-fix was timing-dependent).
+
 ## What remains open (next steps, in order)
 
 - Device nodes in the container: SOLVED for binder/null/etc.
   (third run above): tmpfs `/dev` without MS_NODEV, init creates
   kmsg/random/urandom itself, binder binds stay visible.
-- Why servicemanager exits 1 four times: named fatal is
-  `critical process 'servicemanager' exited 4 times` →
-  InitFatalReboot. Its own logs are lost because logd cannot exec
-  (ownership stripped in extraction). Next: preserve uid/gid in
-  the baked tree (debugfs stat manifest or fs_config), which
-  should also fix logd and other setuid services; then read
-  servicemanager's death reason (BINDER_SET_CONTEXT_MGR path).
-- Framework/graphics bring-up after that (vendor HALs already fail
-  on missing display devices; zygote exits status 1 in this
-  environment).
+- Servicemanager critical-process fatal (run 4): superseded —
+  with ownership preserved (run 5) servicemanager survives; the
+  fatal moved to lmkd (CONFIG_PSI missing in compat kernel).
+  Kernel contract now also requires PSI.
+- Framework/graphics bring-up: surfaceflinger exits (no display
+  device passed to the container), APEX payloads partially mounted
+  (media libs missing), zygote exits status 1 in this environment.
+  `sys.boot_completed` not reached in 2400 s guest time.
 - Why init exits 129 needs its logs: with a kmsg node (if decided) or a
   logd socket, the first-stage failure reason becomes visible.
 

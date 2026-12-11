@@ -11,7 +11,9 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static void probe(const char *path) {
@@ -63,6 +65,32 @@ int main(void) {
         closedir(d);
     }
     fflush(stdout);
+
+    // Diagnostic: fork a logcat reader that waits for logd's socket
+    // (apex linker only resolves after init mounts apexes, so a
+    // pre-init standalone servicemanager probe cannot exec), then
+    // streams the log buffer to the serial console. This surfaces
+    // service death reasons (e.g. servicemanager) that otherwise
+    // live only in logd's in-memory buffer.
+    {
+        pid_t rd = fork();
+        if (rd == 0) {
+            struct stat st;
+            for (int i = 0; i < 600; i++) {
+                if (stat("/dev/socket/logd", &st) == 0) {
+                    break;
+                }
+                sleep(1);
+            }
+            char *lc_argv[] = {"/system/bin/logcat", "-v", "brief", "*:V", NULL};
+            execve("/system/bin/logcat", lc_argv, environ);
+            printf("LAUNCHER logcat execve FAILED errno=%d (%s)\n", errno, strerror(errno));
+            fflush(stdout);
+            _exit(127);
+        }
+        printf("LAUNCHER logcat reader forked pid=%d\n", rd);
+        fflush(stdout);
+    }
 
     char *argv[] = {"/system/bin/init", NULL};
     extern char **environ;

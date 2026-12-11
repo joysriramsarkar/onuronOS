@@ -884,6 +884,17 @@ fn create_container_dev_nodes() {
                     None::<&str>,
                 ) {
                     eprintln!("[nilandroidd] warning: cannot bind {src} to {dst}: {e}");
+                    continue;
+                }
+                // binderfs device inodes are created 0600 (owner-only);
+                // servicemanager runs as uid 1000 and gets EACCES
+                // opening /dev/binder without this (measured). chmod
+                // the bound file (same inode as the binderfs source).
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(e) =
+                    std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o666))
+                {
+                    eprintln!("[nilandroidd] warning: cannot chmod {dst}: {e}");
                 }
             }
         }
