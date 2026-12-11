@@ -62,22 +62,48 @@ fn mediated_sandbox_enforces_permissions_when_root() {
         return;
     }
     let only = std::env::var("NILRT_MEDIATION_ONLY").ok();
-    if only.as_deref() != Some("camera") {
-        run_case("deny");
-    }
-    if only.as_deref() != Some("deny") {
-        run_case("camera");
+    match only.as_deref() {
+        Some("camera") => run_case("camera"),
+        Some("deny") => run_case("deny"),
+        Some("rootfs") => run_case("rootfs"),
+        _ => {
+            run_case("deny");
+            run_case("camera");
+            run_case("rootfs");
+        }
     }
 }
 
 fn run_case(case: &str) {
     let scratch = temp_root(case);
-    let data = scratch.join("data");
-    let outside = scratch.join("outside");
+    // The pivot_root case keeps data/outside inside the app rootfs:
+    // after pivot the host paths no longer exist, so fixtures the
+    // probe must reach EACCES on (or write through) live under the
+    // rootfs tree the sandbox pivots into.
+    let rootfs_case = case == "rootfs";
+    let rootfs = scratch.join("rootfs");
+    let data = if rootfs_case {
+        rootfs.join("data")
+    } else {
+        scratch.join("data")
+    };
+    let outside = if rootfs_case {
+        rootfs.join("outside")
+    } else {
+        scratch.join("outside")
+    };
     fs::create_dir_all(&data).unwrap();
     fs::create_dir_all(&outside).unwrap();
+    if rootfs_case {
+        fs::create_dir_all(rootfs.join("dev")).unwrap();
+    }
     for dir in [&scratch, &data, &outside] {
         chmod(dir, 0o777);
+    }
+    if rootfs_case {
+        chmod(&rootfs, 0o755);
+        // The probe binary the sandbox execs lives at /probe inside
+        // the rootfs (its in-container path).
     }
     let secret = scratch.join("secret.txt");
     fs::write(&secret, b"top secret").unwrap();
@@ -88,10 +114,20 @@ fn run_case(case: &str) {
     fs::write(&device, DEVICE_BYTES).unwrap();
     chmod(&device, 0o666);
 
-    let probe_src = PathBuf::from(env!("CARGO_BIN_EXE_nilrt-permission-probe"));
-    let probe = scratch.join("nilrt-permission-probe");
-    fs::copy(&probe_src, &probe).unwrap();
-    chmod(&probe, 0o755);
+    let probe_src = std::env::var_os("NILRT_MEDIATION_PROBE_SRC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_nilrt-permission-probe")));
+    let probe = if rootfs_case {
+        let p = rootfs.join("probe");
+        fs::copy(&probe_src, &p).unwrap();
+        chmod(&p, 0o755);
+        PathBuf::from("/probe")
+    } else {
+        let p = scratch.join("nilrt-permission-probe");
+        fs::copy(&probe_src, &p).unwrap();
+        chmod(&p, 0o755);
+        p
+    };
 
     let exe = std::env::current_exe().expect("test binary path");
     let output = Command::new(exe)
@@ -125,20 +161,41 @@ fn mediation_driver() {
         return; // normal test run: nothing to do
     };
     let scratch = PathBuf::from(std::env::var("NILRT_MEDIATION_SCRATCH").unwrap());
-    let data = scratch.join("data");
+    // Host-side data dir: inside <rootfs>/data for the pivot case
+    // (the fixture builds it there), else <scratch>/data.
+    let data = if case == "rootfs" {
+        scratch.join("rootfs").join("data")
+    } else {
+        scratch.join("data")
+    };
     let outside = scratch.join("outside");
     let secret = scratch.join("secret.txt");
     let device = PathBuf::from(std::env::var("NILRT_MEDIATION_DEVICE").unwrap());
     let probe = PathBuf::from(std::env::var("NILRT_MEDIATION_PROBE").unwrap());
 
+    let rootfs_case = case == "rootfs";
+    // In the pivot_root case the probe sees in-container paths: the
+    // data dir is bound into the rootfs at /data (its host path is
+    // <rootfs>/data, which the supervisor resolves through
+    // /proc/<pid>/root). Device/secret stay host paths — after the
+    // pivot they do not exist inside the root, so mediation must
+    // fail closed with EACCES on resolution/permission.
+    let (data_arg, outside_arg) = if rootfs_case {
+        ("/data".to_string(), "/outside".to_string())
+    } else {
+        (
+            data.to_string_lossy().into_owned(),
+            outside.to_string_lossy().into_owned(),
+        )
+    };
     let (permissions, args): (Vec<String>, Vec<String>) = match case.as_str() {
-        "deny" => (
+        "deny" | "rootfs" => (
             Vec::new(),
             vec![
                 "deny-suite".to_string(),
                 device.to_string_lossy().into_owned(),
-                data.to_string_lossy().into_owned(),
-                outside.to_string_lossy().into_owned(),
+                data_arg,
+                outside_arg,
                 secret.to_string_lossy().into_owned(),
             ],
         ),
@@ -153,11 +210,16 @@ fn mediation_driver() {
         other => panic!("unknown mediation case {other}"),
     };
 
+    let rootfs_path = if rootfs_case {
+        scratch.join("rootfs")
+    } else {
+        PathBuf::new()
+    };
     let mut config = SandboxConfig::new(
         format!("org.onuron.mediation.{case}"),
         UID,
         GID,
-        "",
+        rootfs_path.to_string_lossy().into_owned(),
         data.to_string_lossy().into_owned(),
     );
     config.permissions = permissions;
