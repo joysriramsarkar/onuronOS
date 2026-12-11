@@ -51,9 +51,22 @@ class AssembleRootfsTests(unittest.TestCase):
         self.assertEqual(manifest["modules"]["status"], "absent")
         self.assertEqual(manifest["device"], "oneplus-fajita")
 
+    def _spec_without_hashes(self):
+        # The real manifest pins sha256 for reviewed upstream files;
+        # synthetic contents cannot match. Load a temp copy of the
+        # target dir with hash lines stripped.
+        src_dir = os.path.join(HERE, "..", "targets", "oneplus-fajita")
+        dst = os.path.join(self.tmp, "targets", "oneplus-fajita")
+        shutil.copytree(src_dir, dst)
+        man = os.path.join(dst, "firmware", "manifest.toml")
+        with open(man) as fh:
+            kept = [ln for ln in fh if not ln.strip().startswith("sha256")]
+        with open(man, "w") as fh:
+            fh.writelines(kept)
+        return BF.load_spec(os.path.join(dst, "target.toml"))
+
     def test_firmware_files_injected_at_manifest_paths(self):
-        spec_path = os.path.join(HERE, "..", "targets", "oneplus-fajita", "target.toml")
-        spec = BF.load_spec(os.path.abspath(spec_path))
+        spec = self._spec_without_hashes()
         fw_dir = os.path.join(self.tmp, "fw")
         # Minimal manifest list: two real manifest paths with content.
         manifest_toml = BF._read_toml(os.path.join(spec["base_dir"], spec["firmware"]["manifest"]))
@@ -80,8 +93,7 @@ class AssembleRootfsTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(out, rel)), rel)
 
     def test_missing_firmware_file_fails_loudly(self):
-        spec_path = os.path.join(HERE, "..", "targets", "oneplus-fajita", "target.toml")
-        spec = BF.load_spec(os.path.abspath(spec_path))
+        spec = self._spec_without_hashes()
         fw_dir = os.path.join(self.tmp, "fw-empty")
         os.makedirs(fw_dir)
         with self.assertRaises(BF.BuildError):

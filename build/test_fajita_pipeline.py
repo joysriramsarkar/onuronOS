@@ -62,12 +62,26 @@ def make_inputs(root):
     for entry in manifest["files"]:
         write(os.path.join(firmware, entry["path"]), b"fake firmware for " + entry["path"].encode())
 
+    # The real manifest now pins sha256 for the reviewed upstream
+    # files; synthetic contents cannot match. Point the pipeline at
+    # a temp copy of the target dir with hash lines stripped (the
+    # presence/missing-file paths stay exercised; hash-mismatch is
+    # covered by the record-firmware tests).
+    spec_copy = os.path.join(root, "targets", "oneplus-fajita")
+    shutil.copytree(TARGET_DIR, spec_copy)
+    man_path = os.path.join(spec_copy, "firmware", "manifest.toml")
+    with open(man_path) as fh:
+        kept = [ln for ln in fh if not ln.strip().startswith("sha256")]
+    with open(man_path, "w") as fh:
+        fh.writelines(kept)
+
     return {
         "kernel_src": kernel_src,
         "kernel_image": kernel_image,
         "dtb": dtb,
         "rootfs": rootfs,
         "firmware": firmware,
+        "spec": os.path.join(spec_copy, "target.toml"),
     }
 
 
@@ -89,7 +103,7 @@ def run_build(args, env=None):
 
 def success_args(inputs, out):
     return [
-        "--spec", SPEC,
+        "--spec", inputs.get("spec", SPEC),
         "--kernel-src", inputs["kernel_src"],
         "--kernel-image", inputs["kernel_image"],
         "--dtb", inputs["dtb"],
