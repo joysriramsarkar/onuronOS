@@ -63,6 +63,11 @@ name = "fajita"
 # `androidboot.*` or `earlycon=` values here.
 cmdline = "console=ttyMSM0,115200"
 os_version = 0
+# postmarketOS appends the DTB to the kernel image for fajita instead of
+# using the header v2 dtb field (ADR-0029); default to that layout. The
+# field layout remains available via --no-append-dtb. Rung 19 (which the
+# bootloader honours) stays open until a device answers it.
+append_dtb = true
 
 [kernel]
 # The lock file is the authority for the upstream pin; this section only points
