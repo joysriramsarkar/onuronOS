@@ -1164,7 +1164,30 @@ fn setup_rootfs(config: &SandboxConfig) -> std::io::Result<()> {
                 );
             }
         }
-        pivot_root(config.rootfs.as_str(), put_old.as_str()).map_err(nix_err)?;
+        // pivot_root refuses when the *path root* is the mount-namespace
+        // root (self-parented ramfs/initramfs root: EINVAL). Retry via
+        // an anchor bind + chroot, as nilandroidd does: binding "/"
+        // onto an anchor and chrooting into it gives the path root a
+        // parent without changing the tree. Only on EINVAL, so a
+        // normal root keeps the direct path.
+        if let Err(first) = pivot_root(config.rootfs.as_str(), put_old.as_str()) {
+            if first != nix::errno::Errno::EINVAL {
+                return Err(nix_err(first));
+            }
+            let anchor = "/run/nilrt-root-anchor";
+            fs::create_dir_all(anchor)?;
+            nix::mount::mount(
+                Some("/"),
+                anchor,
+                None::<&str>,
+                nix::mount::MsFlags::MS_REC | nix::mount::MsFlags::MS_BIND,
+                None::<&str>,
+            )
+            .map_err(nix_err)?;
+            chroot(anchor).map_err(nix_err)?;
+            std::env::set_current_dir("/")?;
+            pivot_root(config.rootfs.as_str(), put_old.as_str()).map_err(nix_err)?;
+        }
         std::env::set_current_dir("/")?;
         nix::mount::umount2("/.nilrt-old-root", nix::mount::MntFlags::MNT_DETACH).map_err(|e| {
             std::io::Error::other(format!(

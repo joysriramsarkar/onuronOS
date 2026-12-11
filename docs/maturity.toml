@@ -301,8 +301,8 @@ hardware = "qemu-only"
 name = "App Permission Mediation (seccomp user-notification)"
 tier = "functional-prototype"
 tested = "automated"
-details = "Strict installed apps install a SECCOMP_RET_USER_NOTIF filter and a supervisor resolves open/creat/unlink/mkdir/rename/truncate paths (legacy and *at forms) against granted permissions; device, outside-data-dir, symlink-escape and /proc/self/root accesses return EACCES while a data-dir write succeeds. Unsupported kernel or a broken listener aborts the launch. Open allow is race-free via SECCOMP_IOCTL_NOTIF_ADDFD (the supervisor opens the already-resolved path under /proc/<pid>/root with the app's fsuid/fsgid); CONTINUE remains only for openat2/O_PATH/O_TMPFILE, /proc//sys, the non-open ops and kernels without ADDFD; mediated pivot_root apps and arm64 are untested"
-evidence = ["runtime/nilrt/src/notify.rs", "runtime/nilrt/src/permissions.rs", "docs/adr/0022-seccomp-user-notification-path-mediation.md"]
+details = "Strict installed apps install a SECCOMP_RET_USER_NOTIF filter and a supervisor resolves open/creat/unlink/mkdir/rename/truncate paths (legacy and *at forms) against granted permissions; device, outside-data-dir, symlink-escape and /proc/self/root accesses return EACCES while a data-dir write succeeds. Unsupported kernel or a broken listener aborts the launch. Open allow is race-free via SECCOMP_IOCTL_NOTIF_ADDFD (the supervisor opens the already-resolved path under /proc/<pid>/root with the app's fsuid/fsgid); CONTINUE remains only for openat2/O_PATH/O_TMPFILE, /proc//sys, the non-open ops and kernels without ADDFD; pivot_root rootfs launches proven in QEMU guest (all three mediation cases pass as guest root, P0-2.3); arm64 mediation untested"
+evidence = ["runtime/nilrt/src/notify.rs", "runtime/nilrt/src/permissions.rs", "runtime/nilrt/tests/permission_mediation.rs", "build/permission-mediation-test.py", "docs/evidence/permission-mediation-qemu.md", "docs/adr/0022-seccomp-user-notification-path-mediation.md"]
 simulated = false
 
 [[entries]]

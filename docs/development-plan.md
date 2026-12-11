@@ -202,8 +202,13 @@ Tasks:
 - [x] P0-2.2 Adversarial test: `resolved_path_is_opened_once_after_a_symlink_swap`
       proves the supervisor opens the path resolved before the swap; the root
       attack harness and `permission_mediation` still pass with ADDFD active.
-- [ ] P0-2.3 Run the permission-mediation test against a real `pivot_root`
-      rootfs app (not only the no-rootfs sandbox).
+- [x] P0-2.3 Run the permission-mediation test against a real `pivot_root`
+      rootfs app (not only the no-rootfs sandbox). Done in a QEMU guest
+      as root (`build/permission-mediation-test.py`): deny, camera and
+      rootfs cases all pass. Found and fixed a real bug en route —
+      nilrt's pivot_root had no anchor retry, so rootfs launches from
+      an initramfs-root boot failed EINVAL. Evidence:
+      `docs/evidence/permission-mediation-qemu.md`.
 - [ ] P0-2.4 Build and run the mediation test on aarch64 (QEMU), including the
       arm64 syscall table; fail closed on an unknown arch.
 - [x] P0-2.5 Add a devices-cgroup plan (or document the accepted risk) for
