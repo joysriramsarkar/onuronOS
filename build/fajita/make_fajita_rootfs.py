@@ -52,7 +52,7 @@ def _load_build_fajita():
 
 
 def assemble_rootfs(base_rootfs, out_dir, firmware_dir=None, firmware_records=None,
-                    modules_dir=None, firmware_mode="partitions"):
+                    modules_dir=None, firmware_mode="partitions", device="oneplus-fajita"):
     """Copy base -> out, overlay device dirs, place firmware/modules.
 
     `firmware_records` is the list returned by
@@ -122,7 +122,7 @@ def assemble_rootfs(base_rootfs, out_dir, firmware_dir=None, firmware_records=No
         modules_manifest = {"status": "present", "path": "lib/modules/fajita-kernel", "files": count}
 
     return {
-        "device": "oneplus-fajita",
+        "device": device,
         "base_rootfs": os.path.abspath(base_rootfs),
         "overlays": overlays,
         "firmware": firmware_manifest,
@@ -156,6 +156,7 @@ def main(argv=None):
             firmware_records=records,
             modules_dir=os.path.abspath(args.modules_dir) if args.modules_dir else None,
             firmware_mode=args.firmware_mode,
+            device=spec["device"].get("codename", "oneplus-fajita"),
         )
     except (bf.BuildError, FileExistsError, ValueError) as exc:
         print(f"FAIL: {exc}")

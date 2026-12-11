@@ -189,7 +189,7 @@ the two panel variants and the appended-DTB layout.
 | B7 | Panel variant of the physical unit identified and recorded | [ ] | needs the unit; wiki method in `targets/poco-f1/FLASHING.md` |
 | B8 | GPT partition sizes read from the device | [ ] | `build/collect-device-info.py` (output always unreviewed until a maintainer confirms) |
 | B9 | Bootloader unlock (Xiaomi Mi Unlock wait, then `fastboot flashing unlock`) | [ ] | not run; erases userdata |
-| B10 | Kernel built from the pinned tree for a chosen variant | [ ] | pipeline built-mode path exists (shared with fajita rung 9); no beryllium build recorded yet |
+| B10 | Kernel built from the pinned tree for a chosen variant | [x] | `docs/evidence/poco-f1/kernel-build.md`: Image.gz (14,448,226 B) + tianma/ebbg DTBs built from the pinned tree; tianma touch (NOVATEK_NVT_TS) and both panel drivers in config, ebbg touch driver absent; tianma boot.img + chained vbmeta assembled and verified locally (`device_boot=not_run`) |
 | B11 | Flash + serial boot to `nilinit` (`console=ttyMSM0,115200`) | [ ] | not run |
 | B12 | Panel lights (correct variant), touch events to `inputd` | [ ] | not run; EBBG touch additionally blocked on a driver (B4) |
 | B13 | Battery / Wi-Fi / modem / suspend | [ ] | not run |
