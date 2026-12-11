@@ -37,6 +37,10 @@ int main(void) {
     probe("/debug_ramdisk");
     probe("/second_stage_resources");
 
+    // NOTE: /dev/kmsg write ratelimiting is per-opener in the kernel
+    // (not the printk_ratelimit sysctl); the harness disables it via
+    // the printk.devkmsg=on kernel cmdline param instead.
+
     char buf[1024];
     int fd = open("/proc/cmdline", O_RDONLY);
     if (fd >= 0) {

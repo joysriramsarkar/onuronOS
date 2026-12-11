@@ -79,9 +79,10 @@ def tree_entries(src_dir, prune_top=()):
             elif stat.S_ISDIR(st.st_mode):
                 entries.append((cpio_newc.os_path(arc), stat.S_IFDIR | (st.st_mode & 0o777), b""))
             elif stat.S_ISREG(st.st_mode):
-                with open(full, "rb") as handle:
-                    body = handle.read()
-                entries.append((cpio_newc.os_path(arc), stat.S_IFREG | (st.st_mode & 0o7777), body))
+                # Lazy file source: the tree is multi-GB; materialising
+                # every body in RAM OOMs a small dev host (measured).
+                # write_entries_gz streams these from disk.
+                entries.append((cpio_newc.os_path(arc), stat.S_IFREG | (st.st_mode & 0o7777), ("__file__", full)))
             # device nodes/fifos in an image tree are not carried; the
             # container creates its own /dev entries deliberately.
     return entries
@@ -125,6 +126,53 @@ def android_entries(rootfs_dir, system_dir, vendor_dir, bootstrap_bytes, service
         for name, mode, body in tree_entries(src):
             entries.append((f"{STUB_BASE}/{prefix}/{name}", mode, body))
     return entries
+
+
+def write_entries_gz(path, entries):
+    """Stream entries [(name, mode, bytes | ("__file__", path))] as a
+    gzip-compressed newc archive without holding bodies in RAM.
+    Header layout mirrors cpio_newc.write_newc exactly."""
+    ino = 1
+
+    def header(name, mode, size):
+        name_bytes = name.encode("utf-8") + b"\0"
+        hdr = cpio_newc.MAGIC + b"".join(
+            f"{v:08x}".encode()
+            for v in (ino, mode, 0, 0, 1, 0, size, 0, 0, 0, 0, len(name_bytes), 0)
+        )
+        pad = b"\0" * (cpio_newc._align4(len(hdr) + len(name_bytes)) - (len(hdr) + len(name_bytes)))
+        return hdr + name_bytes + pad
+
+    def pad4(out, size):
+        n = cpio_newc._align4(size) - size
+        if n:
+            out.write(b"\0" * n)
+
+    with open(path, "wb") as raw:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=6) as out:
+            for name, mode, body in entries:
+                if isinstance(body, tuple):  # ("__file__", path)
+                    size = os.path.getsize(body[1])
+                    out.write(header(name, mode, size))
+                    with open(body[1], "rb") as handle:
+                        while True:
+                            chunk = handle.read(1 << 20)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                else:
+                    out.write(header(name, mode, len(body)))
+                    out.write(body)
+                    size = len(body)
+                pad4(out, size)
+                ino += 1
+            # trailer
+            tname = b"TRAILER!!!\0"
+            thdr = cpio_newc.MAGIC + b"".join(
+                f"{v:08x}".encode() for v in (0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, len(tname), 0)
+            )
+            out.write(thdr + tname)
+            pad4(out, len(thdr) + len(tname))
 
 
 def services_with_android(repo_services_text):
@@ -230,8 +278,7 @@ def main(argv=None):
             ),
         )
         boot_initrd = os.path.join(workdir, "android-initramfs.cpio.gz")
-        with gzip.open(boot_initrd, "wb", compresslevel=6) as handle:
-            handle.write(cpio_newc.write_newc(merged))
+        write_entries_gz(boot_initrd, merged)
         print(f"==> initramfs: {os.path.getsize(boot_initrd) / 1e6:.0f} MB")
 
         cmd = [
@@ -249,7 +296,10 @@ def main(argv=None):
             # aborts the layout copy. Bring-up attempt only; Android init
             # loads its own policy inside the container. Product images
             # must not use selinux=0.
-            "console=ttyS0 panic=-1 onuron.readiness_ms=45000 onuron.selinux=off selinux=0 androidboot.hardware=waydroid_x86_64",
+            # printk.devkmsg=on: /dev/kmsg writes are otherwise
+            # per-opener ratelimited (5s/10) regardless of the
+            # printk_ratelimit sysctl, hiding init's trailing logs.
+            "console=ttyS0 panic=-1 onuron.readiness_ms=45000 onuron.selinux=off selinux=0 printk.devkmsg=on androidboot.hardware=waydroid_x86_64",
             "-nographic",
             "-no-reboot",
             "-cpu",
