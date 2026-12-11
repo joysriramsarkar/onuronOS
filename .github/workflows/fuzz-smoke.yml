@@ -1,0 +1,54 @@
+name: Fuzz Smoke (bounded)
+
+# Bounded libFuzzer smokes for the fuzz/ workspace targets. These are
+# crash-regression smokes (fixed short runs), not a continuous fuzzing
+# service: corpus uploads and long campaigns stay a maintainer task.
+# A crash fails the job and uploads the artifact for reproduction.
+
+on:
+  schedule:
+    # Weekly, off-peak. GitHub-hosted jobs cap at 6h; keep ours short.
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+jobs:
+  fuzz-smoke:
+    name: Fuzz smoke (60s/target)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install nightly toolchain + cargo-fuzz (cached)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-fuzz
+            ~/.rustup/toolchains/nightly-*
+          key: fuzz-nightly-${{ runner.os }}-v1
+
+      - name: Setup nightly if cache missed
+        run: |
+          if ! command -v cargo-fuzz >/dev/null 2>&1; then
+            rustup toolchain install nightly --profile minimal
+            cargo +nightly install cargo-fuzz
+          fi
+
+      - name: Build check
+        run: cargo +nightly fuzz check
+
+      - name: Fuzz nilprotocol_frame (60s)
+        run: cargo +nightly fuzz run nilprotocol_frame -- -max_total_time=60
+
+      - name: Fuzz nilpkg_package (60s)
+        run: cargo +nightly fuzz run nilpkg_package -- -max_total_time=60
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: |
+            fuzz/artifacts/
+          if-no-files-found: ignore

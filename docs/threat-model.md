@@ -10,7 +10,7 @@ This living document formalizes the threat landscape, trust boundaries, fail-clo
 
 | Asset | Description | Primary Security Objective | Mitigations |
 |---|---|---|---|
-| **Root of Trust (RoT)** | Kernel, `nilinit` (PID 1), and base system images | **Integrity & Authenticity** | Cryptographic Verified Boot (AVB/dm-verity), read-only rootfs, immutable CIL SELinux policy |
+| **Root of Trust (RoT)** | Kernel, `nilinit` (PID 1), and base system images | **Integrity & Authenticity** | AVB vbmeta building exists in the device pipeline (chained, signed, verified locally); bootloader-side verification on hardware is **not yet proven** (ADR-0039 separation), read-only rootfs, immutable CIL SELinux policy |
 | **System Signing Keys** | Ed25519 OS release & OTA publisher keys | **Confidentiality & Provenance** | Pinned trust store, offline key ceremonies, hardware security modules (HSM) / protected CI |
 | **User Data & Encryption** | `/data/user/<uid>` personal files, SMS, contacts, credentials | **Confidentiality & Integrity** | Linux `fscrypt v2` (AES-256-XTS), TEE-backed master keys (not yet), explicit-lock key eviction by `nilkeyd` (`FS_IOC_REMOVE_ENCRYPTION_KEY`) |
 | **Hardware Capabilities** | Camera, microphone, cellular radio, GPS, Bluetooth | **Authorization & Least Privilege** | Capability brokering through `nilrt` permission broker, no raw evdev or V4L2 access for apps |
@@ -123,3 +123,47 @@ The repository integrates automated security validation into GitHub Actions:
 4. **Key Compromise Emergency Protocol**:
    - Compromised publisher keys are immediately added to the on-disk `<key_dir>/revoked/` list.
    - An emergency signed OTA update with incremented `rollback_index` is distributed to invalidate the compromised chain.
+
+---
+
+## 7. Addendum 2026-12-11 — typed-client daemons, Android container devices
+
+**Additional IPC daemons (typed clients landed).** `backupd`, `dnsd`,
+`mediad`, `nilsr`, `nilstore`, `niltrace`, `clipd` and `nilperf` now
+have typed clients with strict (`try_*`) and infallible accessors.
+Trust impact: none new — every socket still goes through `nilsd`
+peer-credential authorization and the embedded IPC policy, and the
+clients add no ambient authority (they are ordinary local clients).
+Per-daemon bounds that matter: `clipd` line protocol caps payloads
+at 64 KiB with TTL expiry (daemon now reads one bounded line —
+previously a single 4096-byte read silently truncated larger SETs);
+`nilstore` chunks are content-addressed with traversal-rejecting
+hash validation; `backupd` containers are AEAD-encrypted at rest.
+Frame parsing for the whole surface is fuzz-targeted
+(`fuzz/fuzz_targets/nilprotocol_frame.rs`, bounded CI smokes);
+`nilpkg` manifest parsing likewise.
+
+**Android container device exposure (bring-up, degraded mode).**
+`nilandroidd` now creates, inside the container `/dev` tmpfs:
+null/zero/full, binder/hwbinder/vbinder (bind-mounted from a
+binderfs mount, chmod 0666 — binderfs inodes are 0600), loop
+devices 0–7 + loop-control, and dm-control, because apexd needs
+loop+dm-verity to mount APEXs. Residual risks, accepted for
+bring-up and recorded rather than hidden:
+
+- The container runs in the explicit degraded no-userns mode
+  (`ONURON_ANDROID_ALLOW_NO_USERNS=1`, loud warning) in the QEMU
+  harness; product mode with user namespaces + SELinux confinement
+  is unproven on this path.
+- dm-control is a *global* kernel interface: a container process
+  could create device-mapper devices visible host-wide (name
+  collisions, resource exhaustion). Loop minors are kernel-capped.
+  Both need a product decision (device-cgroup/LSM scoping per
+  ADR-0018 revisit triggers) before this leaves bring-up.
+- `/dev/kmsg` is deliberately absent; Android init creates its own
+  node on its tmpfs `/dev` (pre-creating it aborts first stage —
+  measured). Kernel log exposure to the container is therefore
+  unchanged from stock Android behaviour.
+- No DRM/display device is passed (isolation policy forbids DRM
+  master); surfaceflinger exits in the harness for exactly this
+  reason. Any future GPU passthrough is a separate ADR decision.

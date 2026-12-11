@@ -474,6 +474,7 @@ fn spawn_container(
     let old_root_for_child = old_root.clone();
     let plan_for_child = plan.clone();
     let hostname_for_child = hostname.clone();
+    let system_dir_for_child = layout.system_dir.clone();
 
     unsafe {
         cmd.pre_exec(move || {
@@ -515,6 +516,62 @@ fn spawn_container(
             // Bind mounts resolve against the host root, so they precede pivot.
             apply_bind_mounts(&plan_for_child, &rootfs_for_child)
                 .map_err(|e| fail("bind mounts", e.clone()))?;
+            // Flattened-APEX pre-binds: on a real device first-stage
+            // init mounts the runtime APEX before second-stage
+            // early-init runs linkerconfig through the
+            // /apex/com.android.runtime path. Mirror that here:
+            // bind each flattened APEX dir from <system_dir>/apex
+            // onto <rootfs>/apex/<name> before pivot, in the
+            // namespace container init starts in; apexd-bootstrap
+            // re-binds the same targets later. (The run-7 failure
+            // of update_linker_config itself turned out to be the
+            // missing devpts/ptmx below, but the pre-bind is still
+            // what device parity does and the host probe verifies
+            // the binds are visible to container PID 1 after
+            // pivot.) The source is layout.system_dir, NOT
+            // rootfs.parent()/system: in the bring-up harness the
+            // rootfs tree's own apex/ dir is an empty mount-point
+            // dir and the payloads live under system_dir/apex
+            // (the first attempt silently bound nothing).
+            let apex_src_root = system_dir_for_child.join("apex");
+            match std::fs::read_dir(&apex_src_root) {
+                Ok(entries) => {
+                    let mut bound = 0usize;
+                    for entry in entries.flatten() {
+                        let src = entry.path();
+                        if !src.is_dir() {
+                            continue;
+                        }
+                        let dst = rootfs_for_child
+                            .join("apex")
+                            .join(entry.file_name());
+                        let _ = std::fs::create_dir_all(&dst);
+                        match nix::mount::mount(
+                            Some(src.as_os_str()),
+                            dst.as_os_str(),
+                            None::<&str>,
+                            nix::mount::MsFlags::MS_BIND,
+                            None::<&str>,
+                        ) {
+                            Ok(()) => bound += 1,
+                            Err(e) => eprintln!(
+                                "[nilandroidd] warning: apex pre-bind {} -> {} failed: {e}",
+                                src.display(),
+                                dst.display()
+                            ),
+                        }
+                    }
+                    eprintln!(
+                        "[nilandroidd] apex pre-bind: {bound} flattened APEX dirs bound from {}",
+                        apex_src_root.display()
+                    );
+                }
+                Err(e) => eprintln!(
+                    "[nilandroidd] warning: cannot list flattened APEX source {}: {e} \
+                     (container will lack /apex payloads)",
+                    apex_src_root.display()
+                ),
+            }
             enter_container_root(&rootfs_for_child, &old_root_for_child)
                 .map_err(|e| fail("pivot_root/root setup", e))?;
             // procfs is the exception: it must be mounted in the new PID
@@ -851,6 +908,59 @@ fn create_container_dev_nodes() {
     node("/dev/null", 1, 3, 0o666);
     node("/dev/zero", 1, 5, 0o666);
     node("/dev/full", 1, 7, 0o666);
+
+    // devpts + ptmx: init's update_linker_config / perform_apex_config
+    // builtins run the linkerconfig binary through a logwrapper pty,
+    // and openpty() needs /dev/ptmx. The container's first stage is a
+    // no-op, so the devpts mount a real first stage (or devtmpfs)
+    // provides never happens — measured in QEMU: "logwrapper: Cannot
+    // create parent ptty" and both builtins fail with ENOENT before
+    // exec, so no default ld.config.txt is generated and APEX libs
+    // stay unlinkable. Waydroid's LXC config mounts devpts the same
+    // way. ptmxmode=0666: the pty users are init children under
+    // assorted uids. No gid= option: inside the container user
+    // namespace gid 5 is unmapped and devpts rejects the mount
+    // with EINVAL (measured on the host probe).
+    let _ = std::fs::create_dir_all("/dev/pts");
+    match nix::mount::mount(
+        Some("devpts"),
+        "/dev/pts",
+        Some("devpts"),
+        nix::mount::MsFlags::empty(),
+        Some("mode=620,ptmxmode=0666"),
+    ) {
+        Ok(()) => {
+            let _ = std::fs::remove_file("/dev/ptmx");
+            if let Err(e) = std::os::unix::fs::symlink("/dev/pts/ptmx", "/dev/ptmx") {
+                eprintln!("[nilandroidd] warning: cannot symlink /dev/ptmx: {e}");
+            }
+        }
+        Err(e) => eprintln!("[nilandroidd] warning: cannot mount devpts on /dev/pts: {e}"),
+    }
+
+    // Loop + device-mapper control for apexd: APEX payloads mount via
+    // loop + dm-verity (measured: without loop nodes and dm-verity in
+    // the kernel, non-flattened APEXs never mount and their libs are
+    // missing). Loop backing files resolve inside the container
+    // rootfs; dm device names are apex-owned ("apex-..."). This is
+    // the standard Android container device set (Waydroid passes the
+    // same class of nodes) — loop exhaustion is bounded by the
+    // kernel's fixed minor count.
+    let _ = std::fs::create_dir_all("/dev/mapper");
+    node("/dev/loop-control", 10, 237, 0o660);
+    node("/dev/mapper/control", 10, 236, 0o660);
+    for i in 0..8 {
+        let path = format!("/dev/loop{i}");
+        let _ = std::fs::remove_file(&path);
+        if let Err(e) = mknod(
+            path.as_str(),
+            SFlag::S_IFBLK,
+            Mode::from_bits_truncate(0o660),
+            makedev(7, i),
+        ) {
+            eprintln!("[nilandroidd] warning: cannot create {path}: {e}");
+        }
+    }
 
     // Binder devices: mount binderfs, then bind-mount its device files
     // onto /dev where Android expects them. The /run/binderfs mount

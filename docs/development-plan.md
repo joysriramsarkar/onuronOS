@@ -557,7 +557,11 @@ Tasks:
       result; fix any growth it finds.
 - [x] P1-6.2 Shared-server FD leak loop (`runtime/nilsd/tests/ipc_roundtrip.rs`): 30 connect/disconnect cycles (some abrupt) against the real `serve_with_policy` loop, socket-fd count back to baseline. Per-daemon binaries share this loop; binary-level leak runs remain soak territory. Add per-daemon FD/socket leak tests (connect/disconnect loops).
 - [ ] P1-6.3 Define boot-time and memory budgets for QEMU x86_64/aarch64 and
-      fail CI when they regress.
+      fail CI when they regress. Budgets defined with measured baselines
+      in `docs/evidence/qemu-budgets.md` (boot ≤5000 ms guest clock vs
+      1074–2420 ms measured; soak growth bounds already gate CI);
+      tightening the readiness window to the budget needs CI-runner
+      variance samples first.
 - [ ] P1-6.4 Extend `nilperf` with a real client and a frame-pacing budget.
 - [ ] P1-6.5 **Hardware-presenter performance budget** (*Task ID: DSP-1,
       Priority P1, depends on P1-4.3 display rung*). ADR-0042 records the
@@ -673,10 +677,17 @@ release verifies. Effort: M.
 
 - [ ] Fuzz targets: `nilprotocol` frame parser, `nilpkg` archive extraction,
       NilLang parser/VM, `nilupd` manifest, fscrypt policy parser.
+      Partial (`fuzz/` workspace): `nilprotocol_frame` and
+      `nilpkg_package` targets added with bounded CI smokes
+      (`.github/workflows/fuzz-smoke.yml`); NilLang/nilupd/fscrypt
+      targets open.
 - [ ] Expand the attack harness: ptrace/user-ns, devices cgroup, network
       namespace bypass, `/proc` mounts.
 - [ ] Per-app UID allocation and lifecycle; SELinux domain per app.
-- [ ] Threat-model update for the new IPC daemons and the Android container.
+- [x] Threat-model update for the new IPC daemons and the Android container.
+      Addendum 2026-12-11 in `docs/threat-model.md` (typed-client daemon
+      bounds, container loop/dm/binder device risks, degraded-mode
+      caveats); RoT row corrected to the ADR-0039 verified-boot posture.
 
 Acceptance: fuzzers run in CI for a bounded time with no crashes; each new
 attack case fails before its fix. Effort: L.

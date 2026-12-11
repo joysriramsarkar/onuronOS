@@ -1,0 +1,29 @@
+[package]
+name = "onuron-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1.0"
+nilprotocol = { path = "../protocol" }
+nilpkg = { path = "../pkg/nilpkg" }
+
+[[bin]]
+name = "nilprotocol_frame"
+path = "fuzz_targets/nilprotocol_frame.rs"
+
+[[bin]]
+name = "nilpkg_package"
+path = "fuzz_targets/nilpkg_package.rs"
+
+# Fuzz workspace is deliberately separate from the main workspace
+# (cargo-fuzz convention): it is not built by `cargo build --workspace`
+# and its libfuzzer runtime never ships. Runs are bounded smokes
+# (see .github/workflows/fuzz-smoke.yml), not a corpus service.
+[workspace]
+members = ["."]

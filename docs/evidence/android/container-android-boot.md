@@ -225,6 +225,10 @@ runs pre-fix was timing-dependent).
   device passed to the container), APEX payloads partially mounted
   (media libs missing), zygote exits status 1 in this environment.
   `sys.boot_completed` not reached in 2400 s guest time.
+  Superseded in part by run 7 below: APEX payloads now link
+  (`libandroidicu.so` failures 567 → 0, `CANNOT LINK` 0) after the
+  devpts/ptmx and APEX pre-bind fixes; the remaining blocker is
+  the missing host Wayland display for Waydroid's hwcomposer.
 - Why init exits 129 needs its logs: with a kmsg node (if decided) or a
   logd socket, the first-stage failure reason becomes visible.
 
@@ -256,3 +260,64 @@ killers were MS_NODEV on that tmpfs and the 4 GiB unpack wall.)
   needs the bootstrap in its own domain or the copy done by a domain
   the policy allows — and Android's own policy inside the container
   coexists with the host kernel policy.
+
+## Seventh run (2026-12-11, devpts/ptmx + loop/dm + APEX pre-bind)
+
+Three container-contract fixes landed together, each bisected
+separately:
+
+1. **Compat kernel** (`build/android/build-binderfs-kernel.sh`):
+   `CONFIG_DM_VERITY=y` and `CONFIG_FS_VERITY=y` added (were
+   unset). Kernel probe still prints READY after the rebuild.
+   `nilandroidd` also creates `/dev/loop0..7`, `/dev/loop-control`
+   and `/dev/mapper/control` in the container `/dev` (apexd mounts
+   loop-backed APEXs through dm-verity; loop minors are
+   kernel-capped — see the threat-model addendum for the dm-control
+   residual risk).
+2. **Flattened-APEX pre-binds** in `spawn_container`: each
+   `system_dir/apex/*` dir is bind-mounted onto `rootfs/apex/*`
+   before pivot (run log: `apex pre-bind: 25 flattened APEX dirs
+   bound`). The first attempt derived the source from
+   `rootfs.parent()/system/apex` — in the harness layout that is an
+   empty mount-point dir, so it silently bound nothing. A host-side
+   `--launch-once` probe (stub init statting the paths) verifies the
+   binds are visible to container PID 1 after pivot; this probe is
+   the fast way to test launch-path changes without a 15-minute
+   guest boot.
+3. **devpts + ptmx** in `create_container_dev_nodes`: mount devpts
+   at `/dev/pts` (`mode=620,ptmxmode=0666` — no `gid=` option:
+   gid 5 is unmapped in the container user namespace and devpts
+   rejects the mount with EINVAL, measured on the host probe) and
+   symlink `/dev/ptmx`. This was the actual root cause of the
+   run-5/6 `update_linker_config` failure: init's builtin runs
+   linkerconfig through a logwrapper pty, `openpty()` needs
+   `/dev/ptmx`, and the failure surfaced as the misleading "failed
+   to execute linkerconfig: No such file or directory" preceded by
+   `logwrapper: Cannot create parent ptty`. Real devices get
+   devpts from devtmpfs/first-stage init; the container's first
+   stage is a no-op, so nilandroidd provides it (Waydroid's LXC
+   config does the same).
+
+Result (900 s guest window): `update_linker_config` succeeded
+(481 ms), `perform_apex_config` succeeded (339 ms), zero
+`CANNOT LINK EXECUTABLE` lines (was the dominant failure class),
+`libandroidicu.so not found` 567 → 0. SurfaceFlinger now starts
+and reaches "Initializing graphics H/W…".
+
+Remaining blocker, named: Waydroid's hwcomposer
+(`hwcomposer.waydroid.so`) is a **Wayland client** — it reads
+`WAYLAND_DISPLAY=wayland-0` and `XDG_RUNTIME_DIR=/run/user/1000`
+and exits 1 with `Couldn't open Wayland display` when no host
+compositor socket exists. Its `onrestart` kills surfaceflinger
+and zygote, producing a ~270-cycle restart cascade of the whole
+core set (zygote, surfaceflinger, audioserver, netd, media,
+cameraserver, wificond, hwcomposer) and `sys.boot_completed` is
+still not reached. Binary inspection: hwcomposer needs
+wl_compositor/wl_shm and degrades gracefully without
+wl_subcompositor; it also expects Waydroid's host input files
+(`/dev/input/wl_*_events`). The fix is a display bridge — the
+host-side Wayland compositor (`runtime/nilui-gpu`, ADR-0047 CPU
+wl_shm path) accepting the container's hwcomposer client — which
+is a separate slice with its own design decision, not a container
+launch bug. No display/device is passed into the container until
+that decision exists (isolation policy forbids DRM master).
