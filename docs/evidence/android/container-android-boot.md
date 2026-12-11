@@ -129,16 +129,53 @@ named). This is Android *init* running under nilinit supervision:
 no framework boot completion, no SurfaceFlinger, no APK, graphics
 absent (vendor HALs fail on missing display devices as expected).
 
+## Fourth run (2026-12-11): the 129 fatal named
+
+With `printk.devkmsg=on` on the kernel cmdline (the /dev/kmsg
+per-opener ratelimit is independent of the printk_ratelimit sysctl —
+verified in kernel source; sysctl writes had no effect), the full
+init tail is visible. Init passes first+second stage, binder
+transactions flow, zygote starts, then:
+
+```
+init: critical process 'servicemanager' exited 4 times before boot completed
+init: InitFatalReboot: signal 6
+init: Reboot ending, jumping to kernel
+```
+
+`reboot()` from a non-initial PID namespace fails, so init dies and
+the shim reports 129. Why servicemanager exits (status 1, four
+times) is not yet visible because **logd cannot exec**: the extracted
+tree loses Android file ownership (debugfs rdump as an unprivileged
+user; the harness cpio writer also zeroes uid/gid), so
+`/system/bin/logd` (0750 root:logd in the image) is `root:root 0750`
+in the guest and init's setuid-to-logd exec gets EACCES. Services
+that run as non-root users are blind until ownership is preserved:
+the fix is to restore uid/gid per file (image ext4 metadata via
+debugfs stat, or Android fs_config) in the cpio headers — the next
+bring-up step. Servicemanager's own death reason (context-object
+wait loop vs BINDER_SET_CONTEXT_MGR) becomes visible once logd runs.
+
+Also this run: harness bake streams entries to gzip instead of
+materialising 2.4 GiB of bodies in RAM (the previous bake OOM-killed
+small hosts); diagnostic launcher gained no sysctl writes (dead —
+see above).
+
 ## What remains open (next steps, in order)
 
 - Device nodes in the container: SOLVED for binder/null/etc.
   (third run above): tmpfs `/dev` without MS_NODEV, init creates
   kmsg/random/urandom itself, binder binds stay visible.
-- Why init exits 129 after zygote starts (~119 s guest): trailing
-  lines are printk-ratelimited on serial. Next: raise visibility
-  (printk_ratelimit=0 via diagnostic launcher, or logd once it
-  starts) and name the fatal; then zygote/framework bring-up
-  (graphics HAL absence will dominate).
+- Why servicemanager exits 1 four times: named fatal is
+  `critical process 'servicemanager' exited 4 times` →
+  InitFatalReboot. Its own logs are lost because logd cannot exec
+  (ownership stripped in extraction). Next: preserve uid/gid in
+  the baked tree (debugfs stat manifest or fs_config), which
+  should also fix logd and other setuid services; then read
+  servicemanager's death reason (BINDER_SET_CONTEXT_MGR path).
+- Framework/graphics bring-up after that (vendor HALs already fail
+  on missing display devices; zygote exits status 1 in this
+  environment).
 - Why init exits 129 needs its logs: with a kmsg node (if decided) or a
   logd socket, the first-stage failure reason becomes visible.
 
