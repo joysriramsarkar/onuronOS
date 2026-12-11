@@ -33,90 +33,105 @@ note = "This manifest lists only firmware.files from firmware-xiaomi-beryllium. 
 
 [[files]]
 path = "lib/firmware/tas2559_uCDSP.bin"
+sha256 = "62c8d6454dac220cd953646623d8ba329c10177a8aca2c02031948ebd0d2e05c"
 purpose = "TAS2559 speaker amplifier tuning (audio)"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/beryllium/adsp.mbn"
+sha256 = "384a0448272e36b6538cdffdba9315cb316a7bf0337734fa9345fe2020b1fa75"
 purpose = "Audio DSP firmware"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/beryllium/adspr.jsn"
+sha256 = "4781dc9312fa017b0e611c752dae2183c0f205af8300b28417a496dae511b0a5"
 purpose = "Audio DSP firmware metadata"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/beryllium/adspua.jsn"
+sha256 = "d6c6376f53e5449eb4f7b9e5a30679ebc2a9afaad28c13ff171f979e7b1af1f6"
 purpose = "Audio DSP firmware metadata"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/beryllium/a630_zap.mbn"
+sha256 = "cbbe82c129d7575020548571478bf47979f272ccb04cfc21312f672207e36fbc"
 purpose = "Adreno A630 zap shader (GPU / display bring-up)"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/beryllium/cdsp.mbn"
+sha256 = "3e8dffcb822d7816433e39c56514ef812595d4486bac42de6c7dbb45e6684481"
 purpose = "Compute DSP firmware"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/beryllium/cdspr.jsn"
+sha256 = "15e148599165b38f68e62302d63c87caa5f0b164deb81aa419bbb4ecf920bc4b"
 purpose = "Compute DSP firmware metadata"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/beryllium/ipa_fws.mbn"
+sha256 = "183d47a154035528a068c30285d14590a8bc9c4368077e2247dba541d0de98dd"
 purpose = "IPA (network accelerator) firmware"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/beryllium/mba.mbn"
+sha256 = "3c2316f9d6de26d3df107627dc2a2166e7cdd0be69b059de9fb75171f8230226"
 purpose = "Modem boot authenticator"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/beryllium/modem.mbn"
+sha256 = "91c7acf49a6b4ddac5ac17d10dfeb94866ec6dcb7589bc52ab4e7912981de4d7"
 purpose = "Modem firmware"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/beryllium/modemr.jsn"
+sha256 = "de84659faf88caafaf2be78bb8ed691cf4b54e66077d9e36d26341e4c59ee12c"
 purpose = "Modem firmware metadata"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/beryllium/modemuw.jsn"
+sha256 = "e75d94b61df3e86c5b3f7a976d93f726cb85f2b897a8ea80a0924b9bb9c1a3bf"
 purpose = "Modem firmware metadata"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/beryllium/slpi.mbn"
+sha256 = "0175456a8cc9b2848a07ea94cef745e9edf7f8df6048b9dced0879ca761a596a"
 purpose = "SLPI (sensor low-power island) firmware"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/beryllium/venus.mbn"
+sha256 = "22ac7aadb33fafc78e1d93b2c783cc8cf6159bd8d2714b8847d68f836597b2bb"
 purpose = "Venus video encode/decode firmware"
 required = true
 verified = false
 
 [[files]]
 path = "lib/firmware/qcom/sdm845/beryllium/wlanmdsp.mbn"
+sha256 = "bfb21ed860299e91467acc7e4014da5b90708253b8a14b10c2920b1326b3d5cb"
 purpose = "WLAN MAC DSP firmware"
 required = true
 verified = false

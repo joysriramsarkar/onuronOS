@@ -48,7 +48,18 @@ def make_inputs(root):
         manifest = tomllib.load(handle)
     for entry in manifest["files"]:
         write(os.path.join(firmware, entry["path"]), b"fake firmware for " + entry["path"].encode())
-    return {"kernel_image": kernel_image, "dtb": dtb, "rootfs": rootfs, "firmware": firmware}
+    # The real manifest pins sha256 for the reviewed upstream files;
+    # synthetic contents cannot match. Point the pipeline at a temp
+    # copy of the target dir with hash lines stripped.
+    spec_copy = os.path.join(root, "targets", "poco-f1")
+    shutil.copytree(TARGET_DIR, spec_copy)
+    man_path = os.path.join(spec_copy, "firmware", "manifest.toml")
+    with open(man_path) as fh:
+        kept = [ln for ln in fh if not ln.strip().startswith("sha256")]
+    with open(man_path, "w") as fh:
+        fh.writelines(kept)
+    return {"kernel_image": kernel_image, "dtb": dtb, "rootfs": rootfs,
+            "firmware": firmware, "spec": os.path.join(spec_copy, "target.toml")}
 
 
 def run_build(args):
@@ -60,7 +71,7 @@ def run_build(args):
 
 def success_args(inputs, out, variant="tianma"):
     return [
-        "--spec", SPEC,
+        "--spec", inputs.get("spec", SPEC),
         "--kernel-image", inputs["kernel_image"],
         "--dtb", inputs["dtb"],
         "--dtb-variant", variant,
@@ -187,11 +198,8 @@ class SuccessPathTests(unittest.TestCase):
             manifest_path = os.path.join(target_copy, "firmware", "manifest.toml")
             with open(manifest_path, encoding="utf-8") as handle:
                 text = handle.read()
-            text = text.replace(
-                'path = "lib/firmware/tas2559_uCDSP.bin"',
-                'path = "lib/firmware/tas2559_uCDSP.bin"\nsha256 = "' + "0" * 64 + '"',
-                1,
-            )
+            import re
+            text = re.sub(r'sha256 = "[0-9a-f]{64}"', 'sha256 = "' + "0" * 64 + '"', text, count=1)
             with open(manifest_path, "w", encoding="utf-8") as handle:
                 handle.write(text)
             out = os.path.join(tmp, "out")
