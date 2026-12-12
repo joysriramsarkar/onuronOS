@@ -8,6 +8,7 @@ use std::path::Path;
 
 mod i18n;
 mod notes;
+mod sr;
 // The binary uses a subset of the shared PIN module (the lockscreen app and
 // the simulator use the rest through the library crate).
 #[allow(dead_code)]
@@ -200,6 +201,7 @@ struct AppState {
     camera_last_status: String,
     locale: i18n::Locale,
     screen_reader: bool,
+    sr_state: sr::SrState,
     power_profile: String,
     high_refresh_rate: bool,
     brightness: u8,
@@ -335,6 +337,7 @@ impl AppState {
             camera_last_status: "Ready".into(),
             locale: i18n::Locale::Bn,
             screen_reader: false,
+            sr_state: sr::SrState::default(),
             power_profile,
             high_refresh_rate: true,
             brightness: 80,
@@ -2575,6 +2578,9 @@ fn main() {
     // Set when an explicit lock could not evict the fscrypt key; shown on the
     // lock screen so "locked" is not implied when the key is still resident.
     let mut lock_notice: Option<String> = None;
+    // Screen-reader focus tracking: announce the spoken title
+    // whenever the visible screen changes (including the first).
+    let mut prev_screen: Option<Screen> = None;
 
     loop {
         // Render current screen
@@ -2614,6 +2620,16 @@ fn main() {
         // (shell/src/simulated.rs) before reading input.
         simulated::render_badge(&mut sink, simulated::screen_key(&screen));
 
+        if prev_screen.as_ref() != Some(&screen) {
+            sr::announce_screen(
+                &mut state.sr_state,
+                state.screen_reader,
+                state.locale,
+                &screen,
+            );
+            prev_screen = Some(screen.clone());
+        }
+
         let cmd = read_line();
 
         // ── OOBE flow ─────────────────────────────────────────────────────────
@@ -2633,6 +2649,12 @@ fn main() {
                     state.pending_pin = cmd.clone();
                     screen = Screen::OobeConfirmPin;
                 } else {
+                    sr::announce_event(
+                        &mut state.sr_state,
+                        state.screen_reader,
+                        i18n::t("ev_pin_invalid", state.locale),
+                        nilprotocol::AnnouncementPriority::Assertive,
+                    );
                     sink.println(&format!(
                         "{}  PIN must be 4–8 digits. Try again.{}",
                         FG_RED, R
@@ -2650,6 +2672,12 @@ fn main() {
                             init_and_unwrap_keyd(&cmd);
                             let unlock = apply_fscrypt_on_unlock(&cmd);
                             if !unlock.message().is_empty() {
+                                sr::announce_event(
+                                    &mut state.sr_state,
+                                    state.screen_reader,
+                                    unlock.message(),
+                                    nilprotocol::AnnouncementPriority::Assertive,
+                                );
                                 sink.println(&format!("  {}", unlock.message()));
                             }
                             state.reload_user_data();
@@ -2657,6 +2685,12 @@ fn main() {
                             screen = Screen::OobeDone;
                         }
                         Err(e) => {
+                            sr::announce_event(
+                                &mut state.sr_state,
+                                state.screen_reader,
+                                i18n::t("ev_pin_invalid", state.locale),
+                                nilprotocol::AnnouncementPriority::Assertive,
+                            );
                             sink.println(&format!(
                                 "{}  Invalid PIN: {}. Try again.{}",
                                 FG_RED, e, R
@@ -2666,6 +2700,12 @@ fn main() {
                         }
                     }
                 } else {
+                    sr::announce_event(
+                        &mut state.sr_state,
+                        state.screen_reader,
+                        i18n::t("ev_pin_mismatch", state.locale),
+                        nilprotocol::AnnouncementPriority::Assertive,
+                    );
                     sink.println(&format!(
                         "{}  PINs don't match. Let's try again.{}",
                         FG_RED, R
@@ -2685,6 +2725,12 @@ fn main() {
                     unwrap_keyd_on_unlock(&cmd);
                     let unlock = apply_fscrypt_on_unlock(&cmd);
                     if !unlock.message().is_empty() {
+                        sr::announce_event(
+                            &mut state.sr_state,
+                            state.screen_reader,
+                            unlock.message(),
+                            nilprotocol::AnnouncementPriority::Assertive,
+                        );
                         sink.println(&format!("  {}", unlock.message()));
                     }
                     if matches!(unlock, FscryptUnlock::Locked(_)) {
@@ -2714,6 +2760,12 @@ fn main() {
                     unwrap_keyd_on_unlock(&cmd);
                     let unlock = apply_fscrypt_on_unlock(&cmd);
                     if !unlock.message().is_empty() {
+                        sr::announce_event(
+                            &mut state.sr_state,
+                            state.screen_reader,
+                            unlock.message(),
+                            nilprotocol::AnnouncementPriority::Assertive,
+                        );
                         sink.println(&format!("  {}", unlock.message()));
                     }
                     if matches!(unlock, FscryptUnlock::Locked(_)) {
@@ -2730,6 +2782,12 @@ fn main() {
                     }
                 }
                 pin::CheckResult::Rejected => {
+                    sr::announce_event(
+                        &mut state.sr_state,
+                        state.screen_reader,
+                        i18n::t("ev_wrong_pin", state.locale),
+                        nilprotocol::AnnouncementPriority::Assertive,
+                    );
                     lock_error = true;
                 }
             },
@@ -2808,6 +2866,14 @@ fn main() {
                             } else {
                                 None
                             };
+                            if let Some(notice) = &lock_notice {
+                                sr::announce_event(
+                                    &mut state.sr_state,
+                                    state.screen_reader,
+                                    notice,
+                                    nilprotocol::AnnouncementPriority::Assertive,
+                                );
+                            }
                             screen = Screen::Lockscreen;
                             lock_error = false;
                         }
@@ -3083,6 +3149,12 @@ fn main() {
                             i18n::Locale::from_code(cmd.trim_start_matches("lang ").trim());
                     } else if cmd == "sr on" {
                         state.screen_reader = true;
+                        sr::announce_event(
+                            &mut state.sr_state,
+                            true,
+                            i18n::t("ev_sr_on", state.locale),
+                            nilprotocol::AnnouncementPriority::Polite,
+                        );
                     } else if cmd == "sr off" {
                         state.screen_reader = false;
                     }
@@ -3707,6 +3779,7 @@ mod tests {
             camera_last_status: "Ready".into(),
             locale: i18n::Locale::Bn,
             screen_reader: false,
+            sr_state: sr::SrState::default(),
             power_profile: "balanced".into(),
             high_refresh_rate: true,
             brightness: 80,

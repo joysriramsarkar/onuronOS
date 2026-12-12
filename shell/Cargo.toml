@@ -17,6 +17,7 @@ nilbus-client = { path = "../runtime/nilbus-client" }
 nilprotocol = { path = "../protocol" }
 nilandroid-client = { path = "../runtime/nilandroid-client" }
 nilpower = { path = "../runtime/nilpower" }
+nilsr-client = { path = "../runtime/nilsr" }
 nilnet = { path = "../runtime/nilnet" }
 nilweb = { path = "../runtime/nilweb" }
 argon2 = "0.5"

@@ -11,6 +11,81 @@ use std::time::Duration;
 
 pub const SR_SOCK_PATH: &str = "/run/nilos/sr.sock";
 
+/// nilttsd socket (speech playback). Overridable for tests that run
+/// a fake TTS server on a private socket.
+pub const TTS_SOCK_PATH: &str = "/run/nilos/tts.sock";
+pub const TTS_SOCK_ENV: &str = "ONURON_TTS_SOCKET";
+
+/// Socket path of the TTS daemon, honoring the test override.
+pub fn tts_socket_path() -> String {
+    std::env::var(TTS_SOCK_ENV)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| TTS_SOCK_PATH.to_string())
+}
+
+/// Speak one announcement through nilttsd (`TtsSpeak` 0x1401 ->
+/// `TtsSpeakResult` 0x1402). Returns `true` only when nilttsd
+/// accepted the request and reported success; any failure (no
+/// daemon, timeout, refusal) is `false` — speech is never faked.
+#[cfg(unix)]
+pub fn speak_via_tts(text: &str, lang: &str, socket_path: &str) -> bool {
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = match UnixStream::connect(socket_path) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let payload = serde_json::json!({
+        "text": text,
+        "lang": lang,
+        "pitch": 1.0,
+        "speed": 1.0,
+    });
+    let req = match Frame::with_json(MessageType::TtsSpeak, 1, &payload) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    if nilprotocol::write_frame(&mut stream, &req).is_err() {
+        return false;
+    }
+    let resp = match nilprotocol::read_frame(&mut stream) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    if resp.message_type != u16::from(MessageType::TtsSpeakResult) {
+        return false;
+    }
+    match resp.parse_json::<serde_json::Value>() {
+        Ok(v) => v.get("success").and_then(|s| s.as_bool()) == Some(true),
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(unix))]
+pub fn speak_via_tts(_text: &str, _lang: &str, _socket_path: &str) -> bool {
+    false
+}
+
+/// Speak an announcement on a detached thread so IPC handlers never
+/// stall on synthesis. Playback failures are logged, not hidden;
+/// in-flight speech is not cancellable (the TTS protocol has no
+/// cancel), including for `Interrupt` announcements that clear the
+/// queue.
+pub fn speak_async(item: AnnouncementItem) {
+    std::thread::spawn(move || {
+        let sock = tts_socket_path();
+        if !speak_via_tts(&item.text, &item.lang, &sock) {
+            eprintln!(
+                "[nilsr] announcement not spoken (nilttsd unreachable or refused on {sock}): {:?}",
+                item.text
+            );
+        }
+    });
+}
+
 // Message types (protocol 0x1000 range; MessageType::Sr* in nilprotocol).
 pub const SR_ANNOUNCE: u16 = 0x1001;
 pub const SR_NEXT: u16 = 0x1002;
@@ -178,25 +253,32 @@ impl ScreenReaderService {
     }
 
     pub fn post_announcement(&self, text: &str, priority: AnnouncementPriority) {
-        let mut st = self.state.lock().unwrap();
-        if !st.enabled {
-            return;
-        }
+        let item = {
+            let mut st = self.state.lock().unwrap();
+            if !st.enabled {
+                return;
+            }
 
-        let order = st.order_counter;
-        st.order_counter += 1;
-        let lang = st.current_lang.clone();
+            let order = st.order_counter;
+            st.order_counter += 1;
+            let lang = st.current_lang.clone();
 
-        if priority == AnnouncementPriority::Interrupt {
-            st.queue.clear();
-        }
+            if priority == AnnouncementPriority::Interrupt {
+                st.queue.clear();
+            }
 
-        st.queue.push(AnnouncementItem {
-            priority,
-            order,
-            text: text.to_string(),
-            lang,
-        });
+            let item = AnnouncementItem {
+                priority,
+                order,
+                text: text.to_string(),
+                lang,
+            };
+            st.queue.push(item.clone());
+            item
+        };
+        // Playback through nilttsd, off-thread so the caller's IPC
+        // handler never waits on synthesis.
+        speak_async(item);
     }
 
     pub fn on_focus_node(&self, node: &AccessibilityNode) {
@@ -409,6 +491,54 @@ mod ipc_tests {
         let next = svc.handle_frame(&Frame::new(SR_NEXT, 8, Vec::new()));
         let item: Option<AnnouncementItem> = next.parse_json().unwrap();
         assert_eq!(item.expect("queued announcement").text, "নমস্কার");
+    }
+
+    /// Fake nilttsd: accept one connection, verify the TtsSpeak
+    /// frame (0x1401) carries our text/lang, reply success. This is
+    /// the playback path `post_announcement` feeds via
+    /// `speak_async`; here the synchronous core is driven against
+    /// the real socket so delivery is proven, not assumed.
+    #[cfg(unix)]
+    #[test]
+    fn speak_via_tts_round_trips_against_a_fake_ttsd() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("nilsr-tts-test-{}", std::process::id()));
+        let sock = dir.join("tts.sock");
+        let _ = std::fs::remove_file(&sock);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let text = "নমস্কার বিশ্ব".to_string();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let frame = nilprotocol::read_frame(&mut conn).unwrap();
+            assert_eq!(frame.message_type, u16::from(MessageType::TtsSpeak));
+            let payload: serde_json::Value = frame.parse_json().unwrap();
+            assert_eq!(payload["text"], serde_json::Value::String(text.clone()));
+            assert_eq!(payload["lang"], "bn");
+            let reply = Frame::with_json(
+                MessageType::TtsSpeakResult,
+                frame.request_id,
+                &serde_json::json!({
+                    "success": true,
+                    "phonemes": [],
+                    "sample_count": 0,
+                    "duration_ms": 0,
+                    "wav_path": null,
+                }),
+            )
+            .unwrap();
+            nilprotocol::write_frame(&mut conn, &reply).unwrap();
+        });
+        assert!(speak_via_tts("নমস্কার বিশ্ব", "bn", sock.to_str().unwrap()));
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn speak_via_tts_reports_absence_honestly() {
+        let absent = std::env::temp_dir().join("nilsr-tts-absent-no-such-socket.sock");
+        assert!(!speak_via_tts("hello", "en", absent.to_str().unwrap()));
     }
 
     #[test]
