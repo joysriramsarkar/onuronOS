@@ -66,6 +66,22 @@ class StatusConsistencyTests(unittest.TestCase):
         ):
             self.assertTrue(os.path.isfile(os.path.join(ROOT, path)), path)
 
+    def test_plan_is_a_thin_index_not_a_status_copy(self):
+        # P0-4.1: PLAN.md links to the single sources instead of
+        # restating status. It must keep those links, and must not
+        # regrow the dated session log or stale gap claims (the old
+        # page called Android compat a "placeholder" and listed the
+        # already-shipped remote payload fetch as a gap).
+        plan = read("PLAN.md")
+        for target in (
+            "docs/improvement-plan.md",
+            "docs/maturity.toml",
+            "docs/development-plan.md",
+        ):
+            self.assertIn(target, plan, f"PLAN.md lost its link to {target}")
+        self.assertNotIn("Android-compat placeholder", plan)
+        self.assertNotIn("এই সেশনে", plan)
+
     def test_no_service_claims_not_shipped(self):
         # A shipped daemon must not still carry the old prototype marker.
         offenders = []
