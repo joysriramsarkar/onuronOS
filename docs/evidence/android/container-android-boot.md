@@ -378,3 +378,87 @@ over the current root does not behave as needed on this kernel).
 Until that lands, `sys.boot_completed` is not reached. This is
 Android init + core services + display stack running under
 nilinit supervision — not a booted Android system.
+
+## Runs 23–28 (2026-12-12): clone-stack pivot kills the ART blocker; next wall is DisplayManagerService
+
+Three container changes, each measured in the guest:
+
+1. **Clone-stack pivot (E2)** replaces the named anchor retry in
+   `enter_container_root`: self-bind `/` recursively, chroot via a
+   dirfd to the current root (magic link — path walk does not cross
+   mounts stacked at the fs root), `open_tree(AT_RECURSIVE)` clone
+   of the rootfs stacked over `/` via `move_mount`, then
+   `pivot_root(".", ".onuron-old-root")`. Every ancestry mountpoint
+   is the container root itself, so kernel fd-path rendering crosses
+   only `/`. Probe-verified before landing (clean fd paths incl. a
+   cloned mount-namespace child — the zygote shape).
+2. **User-namespace id maps are parent-written and opt-in.** A
+   self-write may only map the caller's euid, leaving Android
+   service uids/gids (1000, tmpfs gid=1000) unmapped — measured as
+   `tmpfs: Bad value for 'gid'` and init exit 129 pre-banner. The
+   child now unshares and signals over a socketpair (side thread in
+   the daemon, because `cmd.spawn()` blocks until exec while the
+   child blocks in `pre_exec` — a main-thread sync deadlocks,
+   measured on the host `--launch-once` path); the daemon writes
+   wide identity maps (`0 0 65536`) to `/proc/<pid>/uid_map|gid_map`.
+   Entering a userns at all breaks first-stage init's mount
+   sequence (selinuxfs/sysfs EPERM in a user-owned mount namespace,
+   bisected with a host launch probe), so userns is now opt-in via
+   `ONURON_ANDROID_ALLOW_USERNS=1`; the default is the degraded
+   host-root mode with a loud warning (matching Waydroid's actual
+   deployment model), and `ONURON_ANDROID_ALLOW_NO_USERNS=1` keeps
+   its fail-closed meaning for kernels without userns.
+3. **`/dev/vndbinder` second bind + `/dev/block/loop` skeleton.**
+   Without the vndbinder name, vendor binder clients fall back to
+   `/dev/binder` and corrupt the system servicemanager's parcel
+   stream (measured: "Mixing copies of libbinder" spam and vold's
+   `addService` failing with `Failed to opendir`). The vbinder
+   device is now bound at both names.
+
+Results across the window (900 s guest boots, compat kernel,
+display bridge on):
+
+- ART fd-allowlist fatal: **gone** (0 occurrences; zygote forks
+  system_server; SystemServer enters repeatedly).
+- vold: `VoldNativeService::start() completed OK`, 0 exits.
+- SurfaceFlinger: **0 exits** in the final run (was 11 in run
+  26); hotplug connected, power mode set, alive at window end;
+  bootanim started in run 27. HWC `presentOrValidate` still
+  returns `NoResources (6)` and RenderEngine runs on llvmpipe
+  after "Failed to open any DRM device" for EGL. Cause of the
+  present failure found in the same log, host side: the bridge
+  compositor's KmsPresenter logs `Framebuffer size mismatch:
+  rendered buffer has 2592000 pixels, DumbBuffer expects 786432`
+  — Waydroid's hwcomposer renders 1080x2400 while the VKMS
+  connector mode (and thus the presenter's dumb buffer) is
+  1024x768, so every present is rejected. Fix belongs in the
+  presenter/output-mode contract (next task).
+- `/dev/null|zero|full` are mode **0666** in the guest (launcher
+  probes). Two defects fixed to get there: first-stage init's own
+  tmpfs nodes stay 0600 because ueventd never fires for them in
+  the container (measured fatal cascade: ActivityManager native
+  stack dumps → libdebuggerd opens `/dev/null` → F/libc exit in
+  vold/SurfaceFlinger/HALs; 39 fatals in run 27, **0 in run 28**),
+  fixed by a host-side thread chmodding through
+  `/proc/<container-pid1>/root` (the grandchild found by PPid —
+  the shim's root is the host root, targeting it chmodded the
+  host's `/dev/null` and changed nothing, run 27); and our own
+  phase-1 `mknod` modes were masked by PID 1's umask 077
+  (0666→0600), now chmodded after creation.
+
+**Current wall, named precisely:** `sys.boot_completed` is still
+not reached. SystemServer's main thread blocks at
+`DisplayManagerService.onBootPhase` (PHASE_WAIT_FOR_DEFAULT_DISPLAY,
+`DisplayManagerService.java:556`) waiting to enter
+`synchronized (mSyncRoot)`; the watchdog kills system_server
+("Blocked in handler on main thread") and zygote restarts it —
+5 cycles in the 900 s window, last timing phase
+`OnBootPhase_100_com.android.server.display.DisplayManagerService`
+with no completion. SF reports display 0 connected, so the
+default display exists on the SF side; what the SyncRoot holder
+waits on (and whether the HWC NoResources present failure above
+is upstream of it) is the next bisect; the presenter size
+mismatch is understood and fixable independently. Until then:
+Android init,
+zygote, SurfaceFlinger and SystemServer all run under nilinit
+supervision — not a booted Android system, and no Android UI.

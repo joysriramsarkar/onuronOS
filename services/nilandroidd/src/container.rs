@@ -733,6 +733,38 @@ fn spawn_container(
     // host-absolute path does not resolve any more.
     let init_in_container = container_path(&rootfs, init);
 
+    // Sync channel for the user-namespace id maps. The child
+    // unshares CLONE_NEWUSER itself but may only map its own euid;
+    // the daemon (host root, parent user namespace) writes wide
+    // identity maps into /proc/<child>/uid_map|gid_map while the
+    // child waits in pre_exec. Android services setuid to system/
+    // radio/app uids and first-stage tmpfs mounts use gid=1000 —
+    // a single-line self-map leaves those unmapped (overflow uid,
+    // EPERM mounts), measured in the guest. Protocol: child sends
+    // 'U' (unshared, maps needed) or 'D' (degraded path); parent
+    // writes maps for 'U', then always answers 'G'.
+    let mut sync_fds = [-1i32; 2];
+    if unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+            sync_fds.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return Err(format!(
+            "socketpair for uid_map sync: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let sync_child_fd = sync_fds[0];
+    // SAFETY: sync_fds[1] is a fresh owned fd from socketpair.
+    let mut sync_parent = {
+        use std::os::unix::io::FromRawFd;
+        unsafe { std::fs::File::from_raw_fd(sync_fds[1]) }
+    };
+
     let mut cmd = Command::new(&init_in_container);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::inherit())
@@ -750,6 +782,7 @@ fn spawn_container(
     let hostname_for_child = hostname.clone();
     let system_dir_for_child = layout.system_dir.clone();
     let bridge_render_for_child = bridge_render.clone();
+    let sync_child_fd_for_child = sync_child_fd;
 
     unsafe {
         cmd.pre_exec(move || {
@@ -855,6 +888,14 @@ fn spawn_container(
                 .map_err(|e| fail("virtual mounts", e))?;
             nix::unistd::sethostname(&hostname_for_child)
                 .map_err(|e| fail("sethostname", e.to_string()))?;
+            // Device nodes BEFORE entering the user namespace: the
+            // /dev tmpfs superblock is owned by the initial user
+            // namespace, so mknod from inside the container userns
+            // fails EPERM (measured: every node creation EPERM with
+            // uid_map in place). Node/binder/devpts setup does not
+            // depend on the PID namespace; only procfs does (it is
+            // remounted fresh in phase 2 below).
+            create_container_dev_nodes(&bridge_render_for_child);
 
             // ── Phase 2: scope the container, then give it PID 1 ───────────
             //
@@ -862,18 +903,93 @@ fn spawn_container(
             // root would be host root. Bring-up images that cannot provide
             // user namespaces may opt into the degraded mode explicitly, and
             // the container manager says so out loud.
-            match unshare(CloneFlags::CLONE_NEWUSER) {
+            // A procfs instance must exist BEFORE the degraded-mode
+            // diagnostics below read /proc/sys/... (the container
+            // /proc is still an empty dir at this point; the fresh
+            // PID-namespace procfs is mounted after the fork below).
+            // The id maps themselves are written by the parent via
+            // its own /proc (see spawn_container sync).
+            mount_procfs().map_err(|e| fail("mount /proc (pre-userns)", e))?;
+            // Signal helpers for the parent-side id-map sync (see
+            // spawn_container). Byte protocol: 'U' = unshared, maps
+            // needed; 'D' = degraded path; parent answers 'G'.
+            let sync_send = |byte: u8| {
+                let _ = libc::write(
+                    sync_child_fd_for_child,
+                    (&byte as *const u8) as *const libc::c_void,
+                    1,
+                );
+            };
+            let sync_wait_go = |stage: &str| -> Result<(), std::io::Error> {
+                let mut b = [0u8; 1];
+                let n = libc::read(
+                    sync_child_fd_for_child,
+                    b.as_mut_ptr() as *mut libc::c_void,
+                    1,
+                );
+                if n != 1 {
+                    return Err(fail(stage, "uid_map sync: parent closed channel".to_string()));
+                }
+                Ok(())
+            };
+            // User namespaces are opt-in (ONURON_ANDROID_ALLOW_USERNS=1):
+            // entering one breaks Android first-stage init's mount
+            // sequence (selinuxfs/sysfs mounts are EPERM in a
+            // user-owned mount namespace — measured: init dies
+            // pre-banner with the userns entered, boots fine in the
+            // degraded host-root mode, matching Waydroid's actual
+            // deployment model). Default is therefore the degraded
+            // mode with a loud warning; ONURON_ANDROID_ALLOW_NO_USERNS=1
+            // additionally confirms it for bring-up images whose
+            // kernel cannot create user namespaces at all.
+            let attempt_userns = std::env::var_os("ONURON_ANDROID_ALLOW_USERNS").is_some()
+                && std::env::var_os("ONURON_ANDROID_ALLOW_NO_USERNS").is_none();
+            let unshare_result = if attempt_userns {
+                unshare(CloneFlags::CLONE_NEWUSER)
+            } else {
+                Err(nix::Error::EPERM)
+            };
+            match unshare_result {
                 Ok(()) => {
-                    // Identity mapping keeps uid 0 usable inside but scoped.
-                    let _ = std::fs::write("/proc/self/setgroups", "deny");
-                    let _ = std::fs::write("/proc/self/uid_map", "0 0 1\n");
-                    let _ = std::fs::write("/proc/self/gid_map", "0 0 1\n");
+                    // The parent writes wide identity maps
+                    // (0..65536) into /proc/<pid>/uid_map|gid_map —
+                    // a self-write here may only map our own euid,
+                    // which leaves Android service uids/gids
+                    // (system=1000, tmpfs gid=1000, ...) unmapped.
+                    // Signal carries our pid: cmd.spawn() in the
+                    // parent is blocked until we exec, so the parent
+                    // learns the pid from here, not from Child::id.
+                    let pid_bytes = nix::unistd::getpid().as_raw().to_le_bytes();
+                    let mut pkt = [0u8; 5];
+                    pkt[0] = b'U';
+                    pkt[1..].copy_from_slice(&pid_bytes);
+                    let _ = libc::write(
+                        sync_child_fd_for_child,
+                        pkt.as_ptr() as *const libc::c_void,
+                        pkt.len(),
+                    );
+                    sync_wait_go("unshare(user)")?;
+                    if !nix::unistd::geteuid().is_root() {
+                        return Err(fail(
+                            "unshare(user)",
+                            format!(
+                                "uid_map did not take effect (euid={})",
+                                nix::unistd::geteuid()
+                            ),
+                        ));
+                    }
                 }
                 Err(e) => {
-                    if std::env::var_os("ONURON_ANDROID_ALLOW_NO_USERNS").is_some() {
+                    sync_send(b'D');
+                    sync_wait_go("unshare(user)")?;
+                    if !attempt_userns
+                        || std::env::var_os("ONURON_ANDROID_ALLOW_NO_USERNS").is_some()
+                    {
                         eprintln!(
-                            "[nilandroidd] WARNING: user namespaces unavailable ({e}); \
-                             container runs with HOST ROOT — bring-up mode only"
+                            "[nilandroidd] WARNING: user namespace not entered ({e}); \
+                             container runs with HOST ROOT — bring-up mode only \
+                             (set ONURON_ANDROID_ALLOW_USERNS=1 to attempt it; \
+                             Android first-stage mounts currently fail inside one)"
                         );
                     } else {
                         let max_ns = std::fs::read_to_string("/proc/sys/user/max_user_namespaces")
@@ -925,14 +1041,148 @@ fn spawn_container(
             // Fresh procfs, now that this process is PID 1 in the new
             // namespace and the mount namespace belongs to its user namespace.
             mount_procfs().map_err(|e| fail("mount /proc", e))?;
-            create_container_dev_nodes(&bridge_render_for_child);
             Ok(())
         });
     }
 
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("cannot start container init {}: {e}", init.display()))?;
+    // Complete the user-namespace id-map sync with the child (it is
+    // blocked in pre_exec waiting for our 'G'). Wide identity maps
+    // (0..65536) so Android service uids/gids resolve; the child
+    // verifies euid==0 afterwards and fails closed otherwise.
+    //
+    // The sync runs on a side thread spawned BEFORE cmd.spawn():
+    // spawn() itself blocks until the child execs (it waits on the
+    // pre_exec error pipe), and the child blocks in pre_exec
+    // waiting for the maps — a main-thread sync would deadlock
+    // (measured on the host launch-once path). The thread reads
+    // the child's signal packet ('U' + pid, or 'D'), writes the
+    // maps for 'U', then answers 'G' in all cases.
+    let sync_thread = std::thread::spawn(move || -> Result<(), String> {
+        use std::io::{Read, Write};
+        use std::os::unix::io::AsRawFd;
+        // Bound the sync wait: a wedged child must fail the launch,
+        // not hang the daemon (or the launch-once diagnostic).
+        unsafe {
+            let tv = libc::timeval {
+                tv_sec: 30,
+                tv_usec: 0,
+            };
+            libc::setsockopt(
+                sync_parent.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                &tv as *const libc::timeval as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as u32,
+            );
+        }
+        let mut code = [0u8; 1];
+        sync_parent
+            .read_exact(&mut code)
+            .map_err(|e| format!("uid_map sync read: {e}"))?;
+        let result = if code[0] == b'U' {
+            let mut pid_bytes = [0u8; 4];
+            sync_parent
+                .read_exact(&mut pid_bytes)
+                .map_err(|e| format!("uid_map sync pid read: {e}"))?;
+            let pid = u32::from_le_bytes(pid_bytes);
+            (|| {
+                std::fs::write(format!("/proc/{pid}/setgroups"), "deny")
+                    .map_err(|e| format!("setgroups: {e}"))?;
+                std::fs::write(format!("/proc/{pid}/uid_map"), "0 0 65536\n")
+                    .map_err(|e| format!("uid_map: {e}"))?;
+                std::fs::write(format!("/proc/{pid}/gid_map"), "0 0 65536\n")
+                    .map_err(|e| format!("gid_map: {e}"))?;
+                Ok(())
+            })()
+        } else {
+            Ok(())
+        };
+        let _ = sync_parent.write_all(b"G");
+        result
+    });
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = sync_thread.join();
+            return Err(format!(
+                "cannot start container init {}: {e}",
+                init.display()
+            ));
+        }
+    };
+    if let Err(e) = sync_thread
+        .join()
+        .unwrap_or_else(|_| Err("sync thread panicked".to_string()))
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("writing user namespace id maps: {e}"));
+    }
+
+    // Android first-stage init mounts its own tmpfs on /dev and
+    // creates /dev/null there mode 0600 root. ueventd would widen
+    // it to 0666 from ueventd.rc rules, but no uevents fire for
+    // the first-stage nodes inside the container, so it stays
+    // 0600. Every non-root Android process that opens /dev/null
+    // then gets EACCES — measured fatal: when ActivityManager
+    // collects native stacks (SIGQUIT dump), libdebuggerd in each
+    // process opens /dev/null and FATAL-exits, cascade-killing
+    // vold/SurfaceFlinger/HALs. Widen the basic character devices
+    // from the host side through /proc/<pid>/root (same mount
+    // namespace view as the container PID 1; we are host root).
+    // Bounded poll: first stage creates the nodes within seconds.
+    // The pivot/exec happens in the shim's forked child (container
+    // PID 1), NOT in the direct child — /proc/<shim>/root is the
+    // host root, so locate the grandchild by PPid and chmod
+    // through ITS /proc/<pid>/root (measured: targeting the shim
+    // chmodded the host's /dev/null and changed nothing).
+    {
+        let host_pid = child.id();
+        std::thread::spawn(move || {
+            use std::os::unix::fs::PermissionsExt;
+            let grandchild_of = |shim: u32| -> Option<u32> {
+                let entries = std::fs::read_dir("/proc").ok()?;
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let Ok(pid) = name.to_string_lossy().parse::<u32>() else {
+                        continue;
+                    };
+                    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                        continue;
+                    };
+                    // comm may contain ')' — fields after the last ')'.
+                    let Some(close) = stat.rfind(')') else {
+                        continue;
+                    };
+                    let rest: Vec<&str> = stat[close + 2..].split(' ').collect();
+                    // rest[0]=state, rest[1]=ppid
+                    if rest.get(1).and_then(|s| s.parse::<u32>().ok()) == Some(shim) {
+                        return Some(pid);
+                    }
+                }
+                None
+            };
+            for _ in 0..360 {
+                if !Path::new(&format!("/proc/{host_pid}")).exists() {
+                    return; // shim gone
+                }
+                let Some(gpid) = grandchild_of(host_pid) else {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    continue;
+                };
+                let root = format!("/proc/{gpid}/root");
+                for name in ["null", "zero", "full"] {
+                    let path = format!("{root}/dev/{name}");
+                    if Path::new(&path).exists() {
+                        let _ =
+                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666));
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        });
+    }
 
     // Apply cgroup v2 resource limits to the real container PID.
     attach_container_cgroup(&child.id());
@@ -973,42 +1223,120 @@ fn enter_container_root(rootfs: &Path, old_root: &Path) -> Result<(), String> {
         // root, because it must move the old root under put_old. An initramfs
         // boot has exactly that shape (the kernel's rootfs mount is
         // self-parented: mnt_has_parent(root_mnt) is false), so the syscall
-        // returns EINVAL. Bind the current root onto an anchor and chroot
-        // into it: the path root gains a parent without changing the tree.
-        // Only done when the direct call failed, so a normal root keeps the
-        // simpler path (and can still create a user namespace afterwards).
+        // returns EINVAL. Only done when the direct call failed, so a
+        // normal root keeps the simpler path (and can still create a user
+        // namespace afterwards).
         //
-        // Known wart: the anchor bind remains the new root's parent mount,
-        // so path rendering for pre-pivot mounts can leak the anchor
-        // mountpoint ("/run/onuron-root-anchor/...") — Android ART's fd
-        // allowlist fatally rejects the anchored trace_marker spelling
-        // (measured: zygote abort in forkSystemServer). The chroot+detach
-        // alternative was tried and rejected: detaching the parent mount
-        // orphans the new root and subsequent mounts fail ENOENT
-        // (standalone probe verified both behaviors). Callers compensate
-        // for the anchor case by covering tracefs (see
-        // create_container_dev_nodes).
-        let anchor = Path::new("/run/onuron-root-anchor");
-        std::fs::create_dir_all(anchor).map_err(|e| format!("mkdir {}: {e}", anchor.display()))?;
+        // Fallback: clone-stack pivot. Self-bind "/" (its mountpoint in
+        // the ramfs root is "/" itself), chroot into that bind via a
+        // dirfd to its root (path walks do not cross the root mountpoint
+        // for absolute paths, so "/proc/self/fd/N" magic links are used
+        // to name mounts), stack an open_tree clone of the rootfs over
+        // "/" (mountpoint "/" again), then pivot_root(".", ".onuron-old-root")
+        // from inside the clone. Every mountpoint on the final ancestry
+        // chain is therefore "/" — kernel path rendering contributes no
+        // name at any crossing. The previous anchor pivot (bind "/"
+        // onto /run/onuron-root-anchor) left that named mountpoint in
+        // the ancestry, and Android ART's fd allowlist fatally rejects
+        // the leaked spelling in zygote (measured; zygote unshares a
+        // mount namespace during its own setup, so its fs-root mount
+        // differs from its files' mount-tree root and rendering walks
+        // into the anchor ancestry). A standalone guest probe
+        // (anchorprobe) verifies this sequence pivots cleanly and fd
+        // paths render clean in the main process and in a cloned
+        // namespace child. Chroot+detach-parent was also tried and
+        // rejected: subsequent mounts fail ENOENT on the orphaned root.
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let direct = format!("{:?}", first.err());
+        let stage = |what: &str, e: nix::Error| format!("{what}: {e} (direct pivot: {direct})");
+        // 1. Self-bind "/" (recursively, so the rootfs subtree's
+        //    plan binds and APEX pre-binds come along) so the fs
+        //    root gains a parent mount.
         nix::mount::mount(
             Some("/"),
-            anchor,
+            "/",
             None::<&str>,
             nix::mount::MsFlags::MS_REC | nix::mount::MsFlags::MS_BIND,
             None::<&str>,
         )
-        .map_err(|e| format!("bind root anchor: {e}"))?;
-        chroot(anchor).map_err(|e| format!("chroot anchor: {e}"))?;
-        chdir("/").map_err(|e| format!("chdir / after anchor: {e}"))?;
-        if let Err(e) = pivot_root(rootfs, old_root) {
+        .map_err(|e| stage("self-bind root", e))?;
+        // 2. dirfd inside the self-bind tree at the rootfs, then ".."
+        //    to its root: (self-bind mount, ramfs-root dentry).
+        let stage_fd = std::fs::File::open(rootfs).map_err(|e| format!("open rootfs: {e}"))?;
+        // Excess ".." components are harmless (they stop at the
+        // mount root), so climb well past any plausible depth to
+        // land exactly on the self-bind root dentry.
+        let root_fd_raw = unsafe {
+            libc::openat(
+                stage_fd.as_raw_fd(),
+                c"../../../..".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if root_fd_raw < 0 {
             return Err(format!(
-                "pivot_root: {e} (direct attempt: {})",
-                first
-                    .err()
-                    .map(|value| value.to_string())
-                    .unwrap_or_default()
+                "openat rootfs/..: {} (direct pivot: {direct})",
+                std::io::Error::last_os_error()
             ));
         }
+        // SAFETY: root_fd_raw is a fresh owned fd from openat.
+        let root_fd = unsafe { std::fs::File::from_raw_fd(root_fd_raw) };
+        // 3. chroot into the self-bind root via its magic link.
+        let root_link = format!("/proc/self/fd/{}", root_fd.as_raw_fd());
+        chroot(root_link.as_bytes()).map_err(|e| stage("chroot self-bind root", e))?;
+        chdir("/").map_err(|e| stage("chdir / after self-bind chroot", e))?;
+        // 4. Clone the rootfs subtree and stack it over "/".
+        let rootfs_cstr = std::ffi::CString::new(rootfs.as_os_str().as_bytes())
+            .map_err(|_| "rootfs path contains NUL".to_string())?;
+        let clone_fd_raw = unsafe {
+            libc::syscall(
+                libc::SYS_open_tree,
+                libc::AT_FDCWD,
+                rootfs_cstr.as_ptr(),
+                // AT_RECURSIVE: the rootfs carries submounts (the
+                // plan binds + APEX pre-binds); a non-recursive clone
+                // would silently drop them (measured: /system empty
+                // in the container, init exec ENOENT).
+                libc::OPEN_TREE_CLONE | (libc::AT_RECURSIVE as u32) | (libc::O_CLOEXEC as u32),
+            )
+        };
+        if clone_fd_raw < 0 {
+            return Err(format!(
+                "open_tree rootfs clone: {} (direct pivot: {direct})",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: clone_fd_raw is a fresh owned fd from open_tree.
+        let clone_fd = unsafe { std::fs::File::from_raw_fd(clone_fd_raw as i32) };
+        // SAFETY: move_mount with an empty source path and the clone fd
+        // is the documented stack-a-detached-tree operation.
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_move_mount,
+                clone_fd.as_raw_fd(),
+                // c"" not "".as_ptr(): an empty &str may point at a
+                // zero-sized allocation the kernel cannot copy a NUL
+                // from (EFAULT measured).
+                c"".as_ptr(),
+                libc::AT_FDCWD,
+                c"/".as_ptr(),
+                libc::MOVE_MOUNT_F_EMPTY_PATH,
+            )
+        };
+        if r != 0 {
+            return Err(format!(
+                "move_mount clone over /: {} (direct pivot: {direct})",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // 5. Pivot from inside the clone.
+        nix::unistd::fchdir(clone_fd.as_raw_fd()).map_err(|e| stage("fchdir clone", e))?;
+        let old_name = old_root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| ".onuron-old-root".to_string());
+        pivot_root(".", old_name.as_str()).map_err(|e| stage("clone-stack pivot_root", e))?;
     }
 
     {
@@ -1190,10 +1518,19 @@ fn create_container_dev_nodes(dri_nodes: &[(String, u64, u64)]) {
             Mode::from_bits_truncate(mode),
             makedev(major, minor),
         ) {
-            Ok(()) => {}
+            Ok(()) => {
+                // mknod's mode is masked by PID 1's umask 077
+                // (0666 -> 0600); chmod restores the requested mode.
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+            }
             Err(e) => eprintln!("[nilandroidd] warning: cannot create {path}: {e}"),
         }
     };
+    // /dev/block/loop: vold's Loop::destroyAll opendirs it at
+    // startup (non-fatal when missing, but noisy); the dir also
+    // gives ueventd-created block nodes somewhere to land.
+    let _ = std::fs::create_dir_all("/dev/block/loop");
     node("/dev/null", 1, 3, 0o666);
     node("/dev/zero", 1, 5, 0o666);
     node("/dev/full", 1, 7, 0o666);
@@ -1266,9 +1603,22 @@ fn create_container_dev_nodes(dri_nodes: &[(String, u64, u64)]) {
         None::<&str>,
     ) {
         Ok(()) => {
-            for name in ["binder", "hwbinder", "vbinder"] {
+            // (binderfs device, container path). vndbinder is the
+            // name Android's vendor binder clients open; without it
+            // they fall back to /dev/binder and their transactions
+            // corrupt the system servicemanager's parcel stream
+            // (measured: "Mixing copies of libbinder" spam and
+            // vold's addService failing). Same vbinder device,
+            // second bind at the vndbinder name — the Waydroid
+            // container device set passes both names.
+            for (name, dst_name) in [
+                ("binder", "binder"),
+                ("hwbinder", "hwbinder"),
+                ("vbinder", "vbinder"),
+                ("vbinder", "vndbinder"),
+            ] {
                 let src = format!("{binderfs_dir}/{name}");
-                let dst = format!("/dev/{name}");
+                let dst = format!("/dev/{dst_name}");
                 if !Path::new(&src).exists() {
                     eprintln!("[nilandroidd] warning: binderfs has no {name} device");
                     continue;
