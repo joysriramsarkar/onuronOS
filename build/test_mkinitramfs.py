@@ -7,6 +7,7 @@ if the manifest says so.
 """
 import contextlib
 import gzip
+import hashlib
 import importlib.util
 import io
 import json
@@ -350,6 +351,99 @@ class ShippedBinaryGateTests(unittest.TestCase):
             self.assertFalse(manifest["verified"])
             self.assertIn("nild", manifest["binary_manifest"]["required_missing"])
             self.assertIn("nilinit", manifest["binary_manifest"]["required_installed"])
+
+
+class BootManifestTests(unittest.TestCase):
+    """P1-1.1 boot manifest: RFC 8032 signing + shared content digest."""
+
+    # RFC 8032 section 7.1 TEST 1 (empty message) and TEST 2 ("r").
+    VECTORS = [
+        (
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+            "",
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+        ),
+        (
+            "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+            "r",
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69d"
+            "a085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+        ),
+    ]
+
+    def test_ed25519_signing_matches_rfc8032_vectors(self):
+        for seed_hex, pub_hex, msg, sig_hex in self.VECTORS:
+            pub, sig = mkinitramfs.ed25519_sign(bytes.fromhex(seed_hex), msg.encode())
+            self.assertEqual(pub.hex(), pub_hex)
+            self.assertEqual(sig.hex(), sig_hex)
+
+    def test_content_digest_is_deterministic_and_excludes_runtime_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "etc", "nilos"))
+            os.makedirs(os.path.join(tmp, "usr", "bin"))
+            os.makedirs(os.path.join(tmp, "proc"))
+            with open(os.path.join(tmp, "usr", "bin", "x"), "w") as fh:
+                fh.write("payload")
+            os.write(os.open(os.path.join(tmp, "proc", "cmdline"), os.O_CREAT | os.O_WRONLY), b"noise")
+            os.symlink("x", os.path.join(tmp, "usr", "bin", "link"))
+            first = mkinitramfs.boot_content_digest(tmp)
+            self.assertEqual(first, mkinitramfs.boot_content_digest(tmp))
+            # Runtime-dir noise must not change the digest.
+            os.write(os.open(os.path.join(tmp, "proc", "cmdline"), os.O_WRONLY | os.O_APPEND), b"more")
+            self.assertEqual(first, mkinitramfs.boot_content_digest(tmp))
+            # Content change must change it.
+            with open(os.path.join(tmp, "usr", "bin", "x"), "a") as fh:
+                fh.write("!")
+            self.assertNotEqual(first, mkinitramfs.boot_content_digest(tmp))
+
+    def test_content_digest_excludes_manifest_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "etc", "nilos"))
+            with open(os.path.join(tmp, "etc", "nilos", "boot-manifest.json"), "w") as fh:
+                fh.write("{}")
+            before = mkinitramfs.boot_content_digest(tmp)
+            with open(os.path.join(tmp, "etc", "nilos", "boot-manifest.json"), "w") as fh:
+                fh.write('{"tampered": true}')
+            self.assertEqual(before, mkinitramfs.boot_content_digest(tmp))
+
+    def test_cmdline_canonical_hash_strips_digest_token(self):
+        with_digest = "console=ttyS0 onuron.initramfs_sha256=abc123 init=/init  panic=-1"
+        without = "console=ttyS0 init=/init panic=-1"
+        self.assertEqual(
+            mkinitramfs.boot_cmdline_sha256(with_digest),
+            mkinitramfs.boot_cmdline_sha256(without),
+        )
+
+    def test_manifest_written_only_with_seed_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "etc", "nilos"))
+            with open(os.path.join(tmp, "file.txt"), "w") as fh:
+                fh.write("x")
+            with unittest.mock.patch.dict(os.environ, {}, clear=True):
+                self.assertIsNone(mkinitramfs.maybe_write_boot_manifest(tmp, None))
+            self.assertFalse(
+                os.path.exists(os.path.join(tmp, "etc", "nilos", "boot-manifest.json"))
+            )
+            seed = hashlib.sha256(b"test").hexdigest()
+            env = {
+                "ONURON_BOOT_SIGN_SEED_HEX": seed,
+                "ONURON_BOOT_SIGNER_ID": "TEST-ONLY-NOT-A-RELEASE-KEY",
+                "ONURON_BOOT_CMDLINE": "console=ttyS0 init=/init panic=-1 onuron.initramfs_sha256=PLACEHOLDER",
+            }
+            with unittest.mock.patch.dict(os.environ, env, clear=True):
+                manifest = mkinitramfs.maybe_write_boot_manifest(tmp, None)
+            self.assertIsNotNone(manifest)
+            self.assertEqual(manifest["signer"], "TEST-ONLY-NOT-A-RELEASE-KEY")
+            self.assertEqual(len(manifest["pubkey_hex"]), 64)
+            sig = open(os.path.join(tmp, "etc", "nilos", "boot-manifest.sig")).read().strip()
+            self.assertEqual(len(sig), 128)
+            raw = open(os.path.join(tmp, "etc", "nilos", "boot-manifest.json"), "rb").read()
+            pub, expected_sig = mkinitramfs.ed25519_sign(bytes.fromhex(seed), raw)
+            self.assertEqual(sig, expected_sig.hex())
+            self.assertEqual(pub.hex(), manifest["pubkey_hex"])
 
 
 if __name__ == "__main__":

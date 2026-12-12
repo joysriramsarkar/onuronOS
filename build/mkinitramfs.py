@@ -278,6 +278,264 @@ def provision_storage_modules(arch, rootfs_dir, out_dir):
         print(f"[WARN] Partial storage modules provisioned: {extracted}")
 
 
+# ---------------------------------------------------------------------------
+# Boot manifest (P1-1.1, ADR-0046 slice 1): tamper-evident initramfs/kernel/
+# cmdline digests, Ed25519-signed at build time and verified by nilinit when
+# the bootloader passes onuron.initramfs_sha256= on the kernel command line.
+# Signing happens here (build time only); verification is ed25519-dalek in
+# nilinit. The signer below is the compact RFC 8032 construction (stdlib
+# hashlib only), pinned by RFC 8032 test vectors in build/test_mkinitramfs.py
+# and cross-checked against dalek by the QEMU harness. No seed env var means
+# no manifest is embedded and behaviour is unchanged.
+# ---------------------------------------------------------------------------
+
+BOOT_MANIFEST_FILES = (
+    "etc/nilos/boot-manifest.json",
+    "etc/nilos/boot-manifest.sig",
+)
+# "root" is excluded because the kernel's initramfs unpack creates
+# /root in the live tree (measured: the only staging/live divergence).
+BOOT_EXCLUDED_TOPDIRS = {"proc", "sys", "dev", "run", "tmp", "data", "root"}
+
+
+def _ed25519_publickey(seed32):
+    q = 2**255 - 19
+    l = 2**252 + 27742317777372353535851937790883648493
+
+    def H(m):
+        return hashlib.sha512(m).digest()
+
+    def expmod(b, e, m):
+        return pow(b, e, m)
+
+    def inv(x):
+        return pow(x, q - 2, q)
+
+    d = -121665 * inv(121666) % q
+    I = pow(2, (q - 1) // 4, q)
+
+    def xrecover(y):
+        xx = (y * y - 1) * inv(d * y * y + 1) % q
+        x = pow(xx, (q + 3) // 8, q)
+        if (x * x - xx) % q != 0:
+            x = (x * I) % q
+        if x % 2 != 0:
+            x = q - x
+        return x
+
+    def encodeint(y):
+        bits = [(y >> i) & 1 for i in range(256)]
+        return bytes(sum(bits[i * 8 + j] << j for j in range(8)) for i in range(32))
+
+    def encodepoint(p):
+        x, y = p
+        bits = [(y >> i) & 1 for i in range(255)] + [x & 1]
+        return bytes(sum(bits[i * 8 + j] << j for j in range(8)) for i in range(32))
+
+    def bit(h, i):
+        return (h[i // 8] >> (i % 8)) & 1
+
+    def isoncurve(p):
+        x, y = p
+        return (-x * x + y * y - 1 - d * x * x * y * y) % q == 0
+
+    def edwards(p, r):
+        # Twisted-Edwards addition for -x^2 + y^2 = 1 + d x^2 y^2:
+        # y3 numerator is (y1y2 + x1x2) (a = -1); verified against
+        # RFC 8032 vectors and OpenSSL-derived public keys.
+        x1, y1 = p
+        x2, y2 = r
+        x3 = (x1 * y2 + x2 * y1) * inv(1 + d * x1 * x2 * y1 * y2) % q
+        y3 = (y1 * y2 + x1 * x2) * inv(1 - d * x1 * x2 * y1 * y2) % q
+        return (x3, y3)
+
+    def scalarmult(p, e):
+        if e == 0:
+            return (0, 1)
+        r = scalarmult(p, e // 2)
+        r = edwards(r, r)
+        if e & 1:
+            r = edwards(r, p)
+        return r
+
+    By = 4 * inv(5) % q
+    Bx = xrecover(By)
+    B = (Bx % q, By)
+    assert isoncurve(B)
+
+    h = H(seed32)
+    a = 2**254 + sum(2**i * bit(h, i) for i in range(3, 254))
+    A = scalarmult(B, a)
+    return encodepoint(A), a, h
+
+
+def ed25519_sign(seed32, message):
+    """RFC 8032 Ed25519 signing. Returns (publickey32, signature64)."""
+    q = 2**255 - 19
+    l = 2**252 + 27742317777372353535851937790883648493
+
+    def H(m):
+        return hashlib.sha512(m).digest()
+
+    def inv(x):
+        return pow(x, q - 2, q)
+
+    d = -121665 * inv(121666) % q
+
+    def xrecover(y):
+        xx = (y * y - 1) * inv(d * y * y + 1) % q
+        x = pow(xx, (q + 3) // 8, q)
+        if (x * x - xx) % q != 0:
+            x = (x * 2 ** ((q - 1) // 4) % q) % q
+        if x % 2 != 0:
+            x = q - x
+        return x
+
+    def encodeint(y):
+        bits = [(y >> i) & 1 for i in range(256)]
+        return bytes(sum(bits[i * 8 + j] << j for j in range(8)) for i in range(32))
+
+    def encodepoint(p):
+        x, y = p
+        bits = [(y >> i) & 1 for i in range(255)] + [x & 1]
+        return bytes(sum(bits[i * 8 + j] << j for j in range(8)) for i in range(32))
+
+    def bit(h, i):
+        return (h[i // 8] >> (i % 8)) & 1
+
+    def edwards(p, r):
+        # Twisted-Edwards addition for -x^2 + y^2 = 1 + d x^2 y^2:
+        # y3 numerator is (y1y2 + x1x2) (a = -1); verified against
+        # RFC 8032 vectors and OpenSSL-derived public keys.
+        x1, y1 = p
+        x2, y2 = r
+        x3 = (x1 * y2 + x2 * y1) * inv(1 + d * x1 * x2 * y1 * y2) % q
+        y3 = (y1 * y2 + x1 * x2) * inv(1 - d * x1 * x2 * y1 * y2) % q
+        return (x3, y3)
+
+    def scalarmult(p, e):
+        if e == 0:
+            return (0, 1)
+        r = scalarmult(p, e // 2)
+        r = edwards(r, r)
+        if e & 1:
+            r = edwards(r, p)
+        return r
+
+    By = 4 * inv(5) % q
+    B = (xrecover(By) % q, By)
+    pub, a, h = _ed25519_publickey(seed32)
+    r = int.from_bytes(H(h[32:64] + message), "little") % l
+    R = scalarmult(B, r)
+    S = (r + int.from_bytes(H(encodepoint(R) + pub + message), "little") * a) % l
+    sig = encodepoint(R) + encodeint(S)
+    return pub, sig
+
+
+def boot_content_digest(root_dir):
+    """Content digest over a rootfs tree, shared with nilinit (must match
+    byte-for-byte): sorted relative paths; ``D <rel>`` for dirs,
+    ``F <rel> <size> <sha256hex>`` for files, ``L <rel> <target>`` for
+    symlinks; top-level proc/sys/dev/run/tmp/data/root and the
+    boot-manifest files themselves are excluded."""
+    entries = []
+
+    def walk(rel):
+        absdir = os.path.join(root_dir, rel) if rel else root_dir
+        for name in sorted(os.listdir(absdir)):
+            child = f"{rel}/{name}" if rel else name
+            if not rel and name in BOOT_EXCLUDED_TOPDIRS:
+                continue
+            if child in BOOT_MANIFEST_FILES:
+                continue
+            path = os.path.join(root_dir, child)
+            if os.path.islink(path):
+                entries.append((child, f"L {child} {os.readlink(path)}\n"))
+            elif os.path.isdir(path):
+                entries.append((child, f"D {child}\n"))
+                walk(child)
+            elif os.path.isfile(path):
+                with open(path, "rb") as fh:
+                    data = fh.read()
+                dig = hashlib.sha256(data).hexdigest()
+                entries.append((child, f"F {child} {len(data)} {dig}\n"))
+            # sockets/fifos/devices in a staging tree are not part of the
+            # measured content (nilinit sees the same exclusions).
+
+    walk("")
+    entries.sort(key=lambda e: e[0])
+    h = hashlib.sha256()
+    for _, line in entries:
+        h.update(line.encode("utf-8"))
+    return h.hexdigest()
+
+
+def boot_cmdline_sha256(cmdline):
+    """SHA-256 of the kernel command line with any
+    onuron.initramfs_sha256= token removed and whitespace collapsed —
+    the canonical form both builder and nilinit hash."""
+    tokens = [
+        tok for tok in cmdline.split()
+        if not tok.startswith("onuron.initramfs_sha256=")
+    ]
+    canonical = " ".join(tokens)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def maybe_write_boot_manifest(rootfs_dir, kernel_path):
+    """Embed a signed boot manifest when ONURON_BOOT_SIGN_SEED_HEX is set.
+
+    Returns the manifest dict or None. The seed is a 32-byte Ed25519
+    seed as hex; it is never written into the image. Without the env
+    var this is a no-op (legacy builds boot unverified, as before).
+    """
+    seed_hex = os.environ.get("ONURON_BOOT_SIGN_SEED_HEX", "").strip()
+    if not seed_hex:
+        return None
+    try:
+        seed = bytes.fromhex(seed_hex)
+    except ValueError as exc:
+        raise RuntimeError(f"ONURON_BOOT_SIGN_SEED_HEX is not hex: {exc}") from exc
+    if len(seed) != 32:
+        raise RuntimeError("ONURON_BOOT_SIGN_SEED_HEX must be a 32-byte seed (64 hex chars)")
+    cmdline = os.environ.get(
+        "ONURON_BOOT_CMDLINE",
+        "console=ttyS0 init=/init panic=-1 onuron.readiness_ms=45000",
+    )
+    kernel_sha = ""
+    if kernel_path and os.path.isfile(kernel_path):
+        kernel_sha = compute_file_sha256(kernel_path)
+    manifest = {
+        "format": 1,
+        "signer": os.environ.get("ONURON_BOOT_SIGNER_ID", "unlabelled"),
+        "arch": os.environ.get("ONURON_BOOT_ARCH", "x86_64"),
+        "pubkey_hex": "",
+        "kernel_sha256": kernel_sha,
+        "cmdline_sha256": boot_cmdline_sha256(cmdline),
+        "content_sha256": boot_content_digest(rootfs_dir),
+    }
+    # The pubkey is inside the signed manifest (its integrity comes
+    # from the signature, and the manifest files themselves are
+    # covered indirectly: tampering with them breaks the content
+    # comparison the bootloader-anchored digest performs).
+    pub = _ed25519_publickey(seed)[0]
+    manifest["pubkey_hex"] = pub.hex()
+    manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    pub2, sig = ed25519_sign(seed, manifest_bytes)
+    assert pub2 == pub
+    etc = os.path.join(rootfs_dir, "etc", "nilos")
+    os.makedirs(etc, exist_ok=True)
+    with open(os.path.join(etc, "boot-manifest.json"), "wb") as fh:
+        fh.write(manifest_bytes)
+    with open(os.path.join(etc, "boot-manifest.sig"), "w", encoding="utf-8") as fh:
+        fh.write(sig.hex() + "\n")
+    print(
+        "[OK] Boot manifest signed (signer "
+        f"{manifest['signer']}); content_sha256={manifest['content_sha256'][:16]}…"
+    )
+    return manifest
+
+
 def compute_file_sha256(filepath):
     """Compute SHA-256 hash of a file."""
     if not os.path.exists(filepath):
@@ -787,8 +1045,9 @@ def main(argv=None):
 
     if args.check_reproducible:
         if args.rootfs is None:
-            ensure_kernel(skip_download=args.skip_kernel_download, arch=norm_arch, out_dir=out_dir)
+            kernel_path = ensure_kernel(skip_download=args.skip_kernel_download, arch=norm_arch, out_dir=out_dir)
             prepare_rootfs(arch=norm_arch, rootfs_dir=target_rootfs, allow_host_fallback=args.allow_host_binaries_for_tests)
+            maybe_write_boot_manifest(target_rootfs, kernel_path)
         if not os.path.isdir(target_rootfs):
             raise RuntimeError(f"rootfs directory not found: {target_rootfs}")
         ok, first_hash, second_hash = check_reproducible(target_rootfs)
@@ -829,6 +1088,7 @@ def main(argv=None):
     installed_bins = {
         name: record for name, record in records.items() if record.get("installed")
     }
+    maybe_write_boot_manifest(target_rootfs, kernel_path)
     create_initramfs(target_rootfs, initrd_path)
     write_manifest_and_checksums(
         out_dir,

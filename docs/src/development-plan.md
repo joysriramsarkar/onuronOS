@@ -353,16 +353,30 @@ root plus a TPM design, not a fake "measured boot" claim.
 
 Tasks:
 
-- [ ] P1-1.1 Sign the initramfs and kernel command line; `nilinit` verifies the
+- [x] P1-1.1 Sign the initramfs and kernel command line; `nilinit` verifies the
       digest passed by the bootloader before starting services, and refuses to
-      continue on mismatch (with a documented recovery path).
+      continue on mismatch (with a documented recovery path). *Done
+      2026-12-12 (ADR-0046 slice 1): `mkinitramfs.py` embeds a signed boot
+      manifest (content digest over the rootfs tree + kernel/cmdline
+      sha256, Ed25519) when `ONURON_BOOT_SIGN_SEED_HEX` is set;
+      `nilinit/src/boot_manifest.rs` verifies signature, bootloader
+      anchor, live content digest and canonical cmdline before
+      supervising, else drops to recovery. Absent digest parameter =
+      skipped (legacy harnesses unaffected). QEMU-proven tamper
+      evidence only — no hardware root claimed.*
 - [ ] P1-1.2 Add the digest to the release manifest and to `nilupd`'s slot
-      metadata so a rolled-back slot is detectable.
+      metadata so a rolled-back slot is detectable. *Progress: the boot
+      manifest (P1-1.1) now exists to bind from; slot-meta recording and
+      rollback refusal remain open.*
 - [x] P1-1.3 Measured-boot ADR written (ADR-0046: software-root slice first, TPM PCR 8/9 design, 6T ABL reality). Implementation slices P1-1.1/1.2/1.5 remain open below. Write the measured-boot ADR: TPM event log, PCR usage, attestation
       flow, and what is still unproven without hardware.
 - [ ] P1-1.4 On the OnePlus 6T, integrate with the bootloader/ABL verification
       path (or document why it cannot be unlocked) and record the trust anchor.
-- [ ] P1-1.5 Negative tests: tampered initramfs, wrong key, downgraded slot.
+- [x] P1-1.5 Negative tests: tampered initramfs, wrong key, downgraded slot.
+      *Tampered + wrong-key done 2026-12-12 in
+      `build/qemu-boot-manifest-test.py` (CI `linux-qemu` job): both
+      refused to recovery, good image boots verified. Downgraded-slot
+      case stays open with P1-1.2.*
 
 Acceptance: QEMU test that a tampered initramfs is refused and a good one boots;
 TPM path marked PLANNED until a device exists. ADR required. Effort: L.

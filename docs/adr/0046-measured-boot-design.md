@@ -1,6 +1,10 @@
-# ADR-0046 — Measured/verified boot design (design only; nothing implemented as boot trust)
+# ADR-0046 — Measured/verified boot design (slice 1 implemented as tamper evidence)
 
-- **Status:** accepted (design); implementation NOT RUN (P1-1.1/1.2/1.5 open)
+- **Status:** accepted; slice 1 (software root) implemented and QEMU-proven
+  2026-12-12 (P1-1.1/P1-1.5 tamper + wrong-key cases). P1-1.2 (slot binding)
+  and the TPM/hardware slices remain open. Nothing here is a hardware
+  root of trust: in QEMU the harness plays bootloader, so a pass proves
+  the checking code and tamper evidence only.
 - **Date:** 2026-12-10
 - **Owning layer:** bootloader → kernel → initramfs → `nilinit` → `nilupd` slot metadata.
 - **Closes:** plan P1-1.3 (design). Does not close P1-1.1, P1-1.2, P1-1.4, P1-1.5.
@@ -56,3 +60,37 @@ have a fixed contract, and so the limits are stated before code exists.
 - `build/qemu-*-test.py` extension: tampered initramfs refused (recovery),
   good image boots; wrong-key and downgrade-index cases fail closed.
 - Until then: this ADR is the only deliverable, and P1-1.1/1.2/1.5 stay open.
+
+## Implementation note (slice 1, 2026-12-12)
+
+Implemented as designed, with two concrete choices:
+
+- **Manifest**: `build/mkinitramfs.py` embeds
+  `/etc/nilos/boot-manifest.json` + `.sig` (Ed25519 over the exact
+  manifest bytes; pubkey inside the signed manifest) when
+  `ONURON_BOOT_SIGN_SEED_HEX` is set — no seed, no manifest, legacy
+  behaviour unchanged. Fields: signer id, arch, pubkey, kernel
+  sha256, canonical-cmdline sha256, and a **content digest** over the
+  rootfs tree (sorted `D`/`F`/`L` lines; top-level
+  proc/sys/dev/run/tmp/data/root and the manifest files excluded —
+  `root` because kernel unpack creates it live; measured as the only
+  staging/live divergence). The digest is a tree digest, not the
+  .cpio.gz file hash, so embedding the manifest does not invalidate
+  itself. Signing is a compact RFC 8032 implementation in the
+  builder (stdlib only, vectors pinned in tests and cross-checked
+  against OpenSSL); verification is ed25519-dalek `verify_strict` in
+  nilinit.
+- **Verification**: `nilinit/src/boot_manifest.rs` runs before
+  cgroups/services, only when the bootloader passes
+  `onuron.initramfs_sha256=<content digest>`. It checks signature,
+  bootloader-anchor equality, live content digest, and canonical
+  cmdline hash; any failure enters recovery. Absent parameter =
+  skipped (all existing harnesses unaffected).
+- **Negative tests** (`build/qemu-boot-manifest-test.py`, CI
+  `linux-qemu` job): good image boots verified; one-byte content
+  tamper and wrong-key manifest both refused to recovery. The
+  downgrade-index case stays with P1-1.2 (slot binding), still open.
+- Signing in tests uses the derived TEST-ONLY fixture seed (same
+  derivation as the release-signing tests); no real release key
+  exists yet, and the success log line says "tamper evidence", never
+  "verified boot".

@@ -1432,11 +1432,15 @@ dependencies = [
 name = "nilinit"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "libc",
  "nilprotocol",
  "nilsd",
  "nix 0.27.1",
  "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "toml",
 ]
 
