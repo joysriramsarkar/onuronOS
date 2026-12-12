@@ -35,6 +35,11 @@ int main(void) {
     probe("/vendor/etc/selinux/plat_sepolicy_vers.txt");
     probe("/dev/kmsg");
     probe("/dev/null");
+    probe("/dev/zero");
+    probe("/dev/full");
+    probe("/dev/random");
+    probe("/dev/urandom");
+    probe("/dev/ptmx");
     probe("/dev/binder");
     probe("/dev/hwbinder");
     probe("/run/binderfs/binder");
