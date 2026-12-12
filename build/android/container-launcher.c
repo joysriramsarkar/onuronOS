@@ -345,7 +345,8 @@ int main(void) {
                             close(fd);
                             if (n <= 0) continue;
                             cb[n] = 0;
-                            if (!strstr(cb, "surfaceflinger")) continue;
+                            if (!strstr(cb, "surfaceflinger") &&
+                                !strstr(cb, "composer@2.1-service")) continue;
                             int sf = atoi(e->d_name);
                             char tp[300];
                             snprintf(tp, sizeof(tp), "/proc/%d/task", sf);
@@ -364,12 +365,35 @@ int main(void) {
                                     if (nf >= 0) close(nf);
                                     if (wn > 0) wb[wn] = 0; else wb[0] = 0;
                                     if (nn > 0) nb[nn] = 0; else nb[0] = 0;
-                                    printf("SFWCHAN pid=%d tid=%s comm=%s wchan=%s\n",
-                                           sf, te->d_name, nb, wb);
+                                    printf("SFWCHAN pid=%d(%s) tid=%s comm=%s wchan=%s\n",
+                                           sf, strstr(cb, "composer@2.1-service") ? "hwc" : "sf",
+                                           te->d_name, nb, wb);
+                                    // Userspace stack via
+                                    // /proc/<tid>/stack is kernel-only;
+                                    // instead print the syscall + the
+                                    // binder thread's current syscall
+                                    // args from /proc/<tid>/syscall so a
+                                    // futex/epoll/poll wait is visible
+                                    // with its target as well.
+                                    {
+                                        char sp2[300], sb2[512];
+                                        snprintf(sp2, sizeof(sp2), "/proc/%d/task/%s/syscall",
+                                                 sf, te->d_name);
+                                        int sfd = open(sp2, O_RDONLY);
+                                        ssize_t sn = sfd >= 0 ? read(sfd, sb2, sizeof(sb2) - 1) : 0;
+                                        if (sfd >= 0) close(sfd);
+                                        if (sn > 0) {
+                                            sb2[sn] = 0;
+                                            printf("SFSYSCALL pid=%d tid=%s %s", sf, te->d_name, sb2);
+                                            if (sb2[sn-1] != '\n') printf("\n");
+                                        }
+                                    }
                                 }
                                 closedir(td);
                             }
-                            break;
+                            // No break: both SF and hwcomposer are
+                            // sampled on every round (the first match
+                            // in /proc order is not deterministic).
                         }
                     }
                     closedir(pd);
