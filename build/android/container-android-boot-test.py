@@ -201,11 +201,12 @@ def write_entries_gz(path, entries):
             pad4(out, len(thdr) + len(tname))
 
 
-def services_with_android(repo_services_text):
+def services_with_android(repo_services_text, display_bridge=False):
+    bridge = " --display-bridge" if display_bridge else ""
     entry = (
         "\n[[services]]\n"
         f'name = "{SERVICE_NAME}"\n'
-        'exec = "/usr/bin/container-bootstrap --allow-no-userns --no-copy"\n'
+        f'exec = "/usr/bin/container-bootstrap --allow-no-userns --no-copy{bridge}"\n'
         'restart = "never"\n'
     )
     return repo_services_text.rstrip() + "\n" + entry
@@ -243,6 +244,8 @@ def main(argv=None):
     parser.add_argument("--memory-mb", type=int, default=8192)
     parser.add_argument("--diagnostic-launcher", action="store_true",
                         help="bake container-launcher.c as rootfs /init (probes, then execs Android init)")
+    parser.add_argument("--display-bridge", action="store_true",
+                        help="opt-in: nilandroidd spawns the host Wayland compositor and binds its socket into the container (Waydroid hwcomposer)")
     parser.add_argument("--workdir", help="keep the boot image + serial log here")
     parser.add_argument("--keep", action="store_true")
     options = parser.parse_args(argv)
@@ -292,7 +295,7 @@ def main(argv=None):
                 return EXIT_SKIP
 
         with open(SERVICES_SRC, encoding="utf-8") as handle:
-            services_text = services_with_android(handle.read())
+            services_text = services_with_android(handle.read(), options.display_bridge)
 
         print("==> baking Android tree into initramfs (this takes a while)...")
         def load_owners(path):
@@ -353,7 +356,10 @@ def main(argv=None):
         # reports the container's final state — otherwise a container
         # that exited in seconds leaves the guest idling to timeout.
         serial = ""
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        # errors="replace": guest output can contain raw bytes (boot
+        # animation frames on the serial console crashed the harness
+        # with UnicodeDecodeError once the boot got far enough).
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
         try:
             assert proc.stdout is not None
             import time
@@ -386,7 +392,7 @@ def main(argv=None):
                 proc.kill()
 
         log_path = os.path.join(workdir, "serial.log")
-        with open(log_path, "w", encoding="utf-8") as handle:
+        with open(log_path, "w", encoding="utf-8", errors="replace") as handle:
             handle.write(serial)
 
         checks = []

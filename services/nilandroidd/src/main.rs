@@ -68,6 +68,10 @@ fn launch_once(args: &[String]) -> i32 {
             break;
         }
     }
+    // Reap the display-bridge child too: it inherits our stdout,
+    // and a `--launch-once` that exits leaving it running hangs
+    // any pipeline reading this process's output.
+    let _ = manager.stop();
     println!(
         "LAUNCH: state={} detail={}",
         manager.state().label(),

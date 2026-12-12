@@ -614,6 +614,7 @@ impl WaylandServer {
         }
         let (stream, _addr) = self.listener.accept()?;
         let id = self.client_counter.fetch_add(1, Ordering::SeqCst);
+        eprintln!("[wayland] client {id} connected");
         // A second descriptor for the same socket: the client thread reads from
         // `stream`, while `WaylandServer::ping` writes through `write`. Reads
         // and writes on one socket are independent, and the mutex only orders
@@ -655,7 +656,8 @@ impl WaylandServer {
             client.objects.insert(1, ObjectKind::Display);
             // A protocol error or a dropped connection ends the client; either
             // way the loop stops and the state is cleaned up.
-            let _ = client.run(&state, &globals, output, &running, &wake);
+            let result = client.run(&state, &globals, output, &running, &wake);
+            eprintln!("[wayland] client {id} ended: {result:?}");
             writers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1795,7 +1797,13 @@ impl Client {
                 Ok(())
             }
             (ObjectKind::ShmPool, shm_pool_req::DESTROY) => {
-                self.pools.remove(&req.object);
+                // Destroying the pool object does not destroy the
+                // storage: buffers created from it stay valid until
+                // they are destroyed (libwayland clients routinely
+                // destroy the pool right after create_buffer). Only
+                // the protocol object goes away here; the storage
+                // entry is dropped when its last buffer is destroyed
+                // (see Buffer::DESTROY) or with the client.
                 self.objects.remove(&req.object);
                 Ok(())
             }
@@ -1810,7 +1818,13 @@ impl Client {
                 ))
             }
             (ObjectKind::Buffer, buffer_req::DESTROY) => {
-                self.buffers.remove(&req.object);
+                if let Some((pool_id, _, _)) = self.buffers.remove(&req.object) {
+                    // Pool storage dies with its last buffer (the
+                    // pool object itself may already be destroyed).
+                    if !self.buffers.values().any(|(p, _, _)| *p == pool_id) {
+                        self.pools.remove(&pool_id);
+                    }
+                }
                 self.objects.remove(&req.object);
                 Ok(())
             }
@@ -2587,6 +2601,10 @@ impl Client {
         };
         // Advertise no higher than we implement, and no higher than requested.
         let effective = version.min(max_version);
+        eprintln!(
+            "[wayland] client {} bound {iface} v{effective} as {new_id}",
+            self.id
+        );
         self.objects.insert(new_id, kind.clone());
         self.bound.push((new_id, iface.to_string()));
 
@@ -3912,6 +3930,95 @@ mod tests {
             saw_release,
             "server must send wl_buffer.release after copying"
         );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn buffer_survives_pool_destroy_until_commit() {
+        // Regression: libwayland clients destroy the wl_shm_pool right
+        // after create_buffer; the buffer (and its storage) must stay
+        // valid until the buffer itself is destroyed. Dropping the
+        // pool at DESTROY made the Waydroid hwcomposer's first commit
+        // fail with "buffer refers to a pool that is gone".
+        let path = temp_socket("pooldestroy");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+        let state = server.state();
+
+        let mut client = TestClient::connect(&path);
+        let globals = drain_globals(&mut client, 2);
+        let compositor_name = globals
+            .iter()
+            .find(|g| g.interface == WL_COMPOSITOR)
+            .unwrap()
+            .name;
+        let shm_name = globals.iter().find(|g| g.interface == WL_SHM).unwrap().name;
+        send_bind(&mut client, 2, compositor_name, WL_COMPOSITOR, 4, 3);
+        send_bind(&mut client, 2, shm_name, WL_SHM, 1, 4);
+        let mut formats = Vec::new();
+        while formats.len() < 2 {
+            let (obj, op, body) = client.recv_raw();
+            if obj == 4 && op == shm_ev::FORMAT {
+                let args = wire::decode_body("u", &body, &[]).unwrap();
+                formats.push(args[0].as_u32().unwrap());
+            }
+        }
+        let mut e = wire::Encoder::begin(3, compositor_req::CREATE_SURFACE);
+        e.put_new_id(5);
+        client.send(e);
+
+        let (w, h) = (4u32, 4u32);
+        let size = w * h * 4;
+        let pool_fd = super::super::shm::create_pool_fd(size).unwrap();
+        // SAFETY: `pool_fd` is a live descriptor we own.
+        let mut file = unsafe { std::fs::File::from_raw_fd(pool_fd) };
+        let mut data = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                data.extend_from_slice(&(0xFF00_0000u32 | (y << 8) | x).to_le_bytes());
+            }
+        }
+        file.write_all(&data).unwrap();
+        file.flush().unwrap();
+
+        let mut e = wire::Encoder::begin(4, shm_req::CREATE_POOL);
+        e.put_new_id(6)
+            .put_fd(file.into_raw_fd())
+            .put_int(size as i32);
+        client.send(e);
+
+        let mut e = wire::Encoder::begin(6, shm_pool_req::CREATE_BUFFER);
+        e.put_new_id(7)
+            .put_int(0)
+            .put_int(w as i32)
+            .put_int(h as i32)
+            .put_int((w * 4) as i32)
+            .put_uint(shm_format::ARGB8888);
+        client.send(e);
+
+        // The pool object goes away BEFORE attach/commit, as real
+        // clients do.
+        let e = wire::Encoder::begin(6, shm_pool_req::DESTROY)
+            .finish()
+            .unwrap();
+        send_with_fds(&client.stream, &e.bytes, &[]).unwrap();
+
+        let mut e = wire::Encoder::begin(5, surface_req::ATTACH);
+        e.put_object(7).put_int(0).put_int(0);
+        client.send(e);
+
+        let e = wire::Encoder::begin(5, surface_req::COMMIT)
+            .finish()
+            .unwrap();
+        send_with_fds(&client.stream, &e.bytes, &[]).unwrap();
+
+        let key = SurfaceKey {
+            client: 1,
+            object: 5,
+        };
+        let frame = wait_for_frame(&state, key, std::time::Duration::from_secs(5))
+            .expect("buffer from a destroyed pool must still commit");
+        assert_eq!(frame.pixel(3, 3), 0xFF00_0303);
 
         server.shutdown();
     }

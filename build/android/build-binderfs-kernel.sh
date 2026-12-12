@@ -44,9 +44,55 @@ if [[ ! -d "$SRC_DIR" ]]; then
 fi
 
 cd "$SRC_DIR"
+
+# Local patch (compat-kernel only, not upstream): vkms in 6.6 does not
+# set DRIVER_RENDER, so it exposes only /dev/dri/card0 and GBM gralloc
+# has no render node to allocate through (measured in the guest boot).
+# Render clients get the render-only ioctl subset from the DRM core;
+# vkms's GEM implementation is already node-agnostic. Fail the build
+# if the patch point drifts instead of silently shipping card0-only.
+VKMS_DRV=drivers/gpu/drm/vkms/vkms_drv.c
+if grep -q 'DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_GEM,' "$VKMS_DRV"; then
+  sed -i 's/DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_GEM,/DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_GEM | DRIVER_RENDER,/' "$VKMS_DRV"
+  echo "==> patched $VKMS_DRV: DRIVER_RENDER added"
+elif grep -q 'DRIVER_GEM | DRIVER_RENDER' "$VKMS_DRV"; then
+  echo "==> $VKMS_DRV already patched"
+else
+  echo "[FAIL] vkms driver_features line not found in $VKMS_DRV; patch drifted" >&2
+  exit 1
+fi
+
+# Local patch 2 (compat-kernel only): allow MODE_CREATE_DUMB on render
+# clients. GBM's kms_swrast allocation path allocates dumb buffers;
+# without RENDER_ALLOW the ioctl is EACCES on render nodes (measured
+# with a raw-ioctl probe: GET_CAP works, CREATE_DUMB is denied, while
+# the same call on the primary node succeeds). Dumb buffers are plain
+# shmem allocations; the compat kernel is a bring-up/QEMU kernel.
+DRM_IOCTL_C=drivers/gpu/drm/drm_ioctl.c
+if grep -q 'DRM_IOCTL_MODE_CREATE_DUMB, drm_mode_create_dumb_ioctl, 0)' "$DRM_IOCTL_C"; then
+  sed -i 's/DRM_IOCTL_MODE_CREATE_DUMB, drm_mode_create_dumb_ioctl, 0)/DRM_IOCTL_MODE_CREATE_DUMB, drm_mode_create_dumb_ioctl, DRM_RENDER_ALLOW)/' "$DRM_IOCTL_C"
+  echo "==> patched $DRM_IOCTL_C: MODE_CREATE_DUMB render-allowed"
+elif grep -q 'DRM_IOCTL_MODE_CREATE_DUMB, drm_mode_create_dumb_ioctl, DRM_RENDER_ALLOW)' "$DRM_IOCTL_C"; then
+  echo "==> $DRM_IOCTL_C already patched"
+else
+  echo "[FAIL] MODE_CREATE_DUMB ioctl line not found in $DRM_IOCTL_C; patch drifted" >&2
+  exit 1
+fi
+
 echo "==> configuring $VERSION"
 make defconfig
-# The only Android feature required by ADR-0017 step 1.
+# Android container features (ADR-0017) plus the display-bridge
+# render node: DRM_VKMS gives the guest a software DRM device whose
+# render node GBM gralloc allocates through (mainline has no ashmem
+# for the fallback path).
+#
+# NOTE: an earlier bring-up experiment disabled FTRACE here to
+# avoid tracefs under the anchor pivot (ART fd-path leak). The
+# actual cause was init cloning a second mount namespace for
+# flattened APEXs (ro.apex.updatable sysprop default true), which
+# mismatched zygote's root mount against its files' mount tree.
+# nilandroidd now injects ro.apex.updatable=false (single
+# namespace, the flattened truth), so tracing stays enabled.
 ./scripts/config \
   --enable ANDROID_BINDER_IPC \
   --enable ANDROID_BINDERFS \
@@ -59,6 +105,7 @@ make defconfig
   --enable PSI \
   --enable DM_VERITY \
   --enable FS_VERITY \
+  --enable DRM_VKMS \
   --enable TMPFS \
   --enable USER_NS \
   --enable SERIAL_8250_CONSOLE \

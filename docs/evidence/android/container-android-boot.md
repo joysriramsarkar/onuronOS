@@ -321,3 +321,60 @@ wl_shm path) accepting the container's hwcomposer client — which
 is a separate slice with its own design decision, not a container
 launch bug. No display/device is passed into the container until
 that decision exists (isolation policy forbids DRM master).
+
+## Eighth/ninth runs (2026-12-11, display bridge): SF stable, ART fd-path blocker
+
+The display bridge was implemented as an opt-in bring-up gate
+(`ONURON_ANDROID_DISPLAY_BRIDGE=1`, harness `--display-bridge`):
+nilandroidd spawns the host `wayland_compositor` (ADR-0047 CPU
+wl_shm server, offscreen/VKMS present), bind-mounts its runtime
+dir at container `/run/user/1000`, recreates the host DRM card0 +
+renderD128 nodes by number (0666, dir 0755), and injects
+`ro.hardware.gralloc=minigbm_gbm_mesa` + `ro.apex.updatable=false`
+via `/default.prop` and `/vendor/default.prop`. The compat kernel
+gained `CONFIG_DRM_VKMS=y` plus two local patches in
+`build/binderfs-kernel.sh` (vkms `DRIVER_RENDER`; `MODE_CREATE_DUMB`
+render-allowed — GBM's kms_swrast path allocates dumb buffers,
+denied on render nodes stock).
+
+Two real `nilui-gpu` bugs were found by running a real libwayland
+client (host reproduction with a C client against the compositor,
+then the guest hwcomposer):
+
+- **Wire header halves swapped.** `Encoder` wrote (size, opcode) and
+  the decoder read them back the same wrong way, so our own
+  client/server agreed while every real libwayland client
+  desynced (`wl_display has no event 64`). Now spec-order
+  (opcode, size); hand-computed test vectors corrected.
+- **Pool lifetime.** `wl_shm_pool.destroy` dropped pool storage
+  immediately; buffers must outlive the pool object. Storage now
+  dies with its last buffer (regression test
+  `buffer_survives_pool_destroy_until_commit`).
+
+With those fixed: hwcomposer connects, registers IComposer, and
+SurfaceFlinger runs stably (0 exits/alloc failures across full
+900 s guest windows; bootanim starts). Minigbm allocator works
+through the VKMS render node.
+
+Remaining blocker, named precisely: zygote aborts in
+`forkSystemServer` at ART's fd allowlist
+(`Not allowlisted (4): /run/onuron-root-anchor/sys/kernel/tracing/trace_marker`,
+next fd `/apex/com.android.art/javalib/core-oj.jar`). Mechanism,
+bisected with a guest probe and mountinfo/fd dumps from inside
+the container: zygote unshares a new mount namespace during its
+own setup, so its fs-root mount is a clone that differs from the
+container root mount its files' mounts hang from; kernel path
+rendering then walks past the root mount into the anchor bind's
+ancestry and emits the `/run/onuron-root-anchor` prefix. The
+same readlink from any other container process (launcher,
+watcher) renders clean. `ro.apex.updatable=false` injection
+(single namespace for flattened APEX) was necessary but not
+sufficient — the mismatch is zygote's own unshare. Direct-pivot
+boots (real rootfs) do not have the anchor level and are
+unaffected in principle; on the initramfs anchor path the fix
+needs a root switch whose ancestry contributes no named
+mountpoint (self-bind-root pivot variants were probed; mounting
+over the current root does not behave as needed on this kernel).
+Until that lands, `sys.boot_completed` is not reached. This is
+Android init + core services + display stack running under
+nilinit supervision — not a booted Android system.
