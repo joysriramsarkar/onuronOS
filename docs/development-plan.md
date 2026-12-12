@@ -694,19 +694,28 @@ attack case fails before its fix. Effort: L.
 
 ### P2-5. Accessibility and localisation
 
-- [ ] nilsr client in the shell; announcements for focus changes, toasts,
-      lockscreen and OOBE. Partial: the simulator (`nilsim`) announces
-      handled taps through `runtime/nilsr` (`nilsr-client`) when its
-      screen-reader toggle is on, and the accessibility settings screen
-      shows the last announcement plus whether nilsr actually received
-      it ("not spoken" when no daemon answered — never fake speech).
-      The real shell (`shell/`) has no nilsr client yet, and actual
-      audio playback via nilttsd is not wired in the simulator.
-- [ ] Screen-reader coverage test (headless) for the main flows.
-      Partial: `sr_announce_tap` unit test + the selftest walkthrough
-      (reader toggled mid-pass in all 3 palettes) cover tap
-      announcements headlessly; focus/toast/lockscreen/OOBE flows open.
-- [ ] Translation completeness check for bn/en (and any additional locale).
+- [x] nilsr client in the shell; announcements for focus changes,
+      lockscreen and OOBE. The real shell (`shell/src/sr.rs`) announces
+      every screen change (spoken title via the i18n catalog) and
+      lockscreen/OOBE events (invalid/mismatched/wrong PIN, fscrypt
+      lock/unlock notices) through `nilsr-client` when its `sr on`
+      toggle is enabled; delivery is recorded honestly (never fake
+      speech), mirroring the simulator. Playback is wired end to end:
+      nilsr forwards each queued announcement to nilttsd
+      (`TtsSpeak`, bounded timeouts, off-thread) — which also gives
+      the simulator audible playback whenever a real nilsr+nilttsd
+      pair answers on the host. (The shell has no toast widget; event
+      announcements cover the transient-message sites instead.)
+- [x] Screen-reader coverage test (headless) for the main flows:
+      shell unit tests pin a localized title for every screen,
+      disabled-reader no-attempt semantics, honest delivery records,
+      and the screen-change predicate; nilsr tests drive a fake
+      nilttsd over a real socket (spoken round-trip + honest absence);
+      the simulator's `sr_announce_tap` test and selftest walkthrough
+      (reader toggled mid-pass in all 3 palettes) cover tap flows.
+- [x] Translation completeness check for bn/en: catalog test asserts
+      every row has non-empty English and Bengali and no duplicate
+      keys, and every screen title resolves in both locales.
 
 Acceptance: a headless accessibility walkthrough passes. Effort: M.
 

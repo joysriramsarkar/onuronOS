@@ -1617,6 +1617,7 @@ dependencies = [
  "nilpower",
  "nilprotocol",
  "nilsd",
+ "nilsr-client",
  "nilweb",
  "rand 0.8.8",
  "serde",

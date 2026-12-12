@@ -89,6 +89,40 @@ pub const STRING_CATALOG: &[(&str, &str, &str)] = &[
         "Math Syntax or Math Domain Error",
         "গাণিতিক সিনট্যাক্স বা ডোমেন ত্রুটি",
     ),
+    // Screen-reader screen titles (one per shell Screen variant) and
+    // lockscreen/OOBE event announcements. Keep every Screen mapped
+    // in shell/src/sr.rs; the completeness test below fails if a
+    // title key is missing or either locale is empty.
+    (
+        "screen_oobe_welcome",
+        "Welcome to OnuronOS",
+        "অনুরণ ওএস-এ স্বাগতম",
+    ),
+    ("screen_oobe_name", "Enter your name", "আপনার নাম লিখুন"),
+    ("screen_oobe_pin", "Set a PIN", "পিন সেট করুন"),
+    (
+        "screen_oobe_pin_confirm",
+        "Confirm your PIN",
+        "আপনার পিন নিশ্চিত করুন",
+    ),
+    ("screen_oobe_done", "Setup complete", "সেটআপ সম্পূর্ণ"),
+    ("app_nilpkg", "Package Manager", "প্যাকেজ ম্যানেজার"),
+    ("app_softbus", "SoftBus Devices", "সফটবাস ডিভাইস"),
+    ("app_android", "Android", "অ্যান্ড্রয়েড"),
+    ("app_browser", "Browser", "ব্রাউজার"),
+    ("screen_notifications", "Notifications", "বিজ্ঞপ্তি"),
+    (
+        "ev_pin_invalid",
+        "Invalid PIN. Enter 4 to 8 digits.",
+        "ভুল পিন। ৪ থেকে ৮টি সংখ্যা দিন।",
+    ),
+    (
+        "ev_pin_mismatch",
+        "PINs do not match. Try again.",
+        "পিন মিলছে না। আবার চেষ্টা করুন।",
+    ),
+    ("ev_wrong_pin", "Incorrect PIN.", "ভুল পিন দেওয়া হয়েছে।"),
+    ("ev_sr_on", "Screen reader on", "স্ক্রিন রিডার চালু"),
 ];
 
 /// Translates a key to the requested locale with fail-closed English fallback.
