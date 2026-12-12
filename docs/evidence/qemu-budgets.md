@@ -5,16 +5,33 @@ every number below names where it was measured. CI gates that
 already fail on regression are marked; tightening a gate without
 re-measuring on the CI runner is not done here.
 
-## Boot time (nilinit "boot completed", guest monotonic clock)
+## Boot time (nilinit self-reported "boot completed in X ms")
+
+The budget metric is nilinit's own readiness duration, printed in
+the `Onuron OS boot completed in ... ms` line — **not** the kernel
+monotonic timestamp prefix (which includes kernel decompression
+and boot under TCG and measured 16.7–17.5 s on the loaded local
+host below while the readiness duration stayed ~1.1 s).
 
 | Target | Measured | Budget | Gate today |
 |---|---|---|---|
-| QEMU x86_64 (compat kernel, 25 services) | 1073.84 ms (2026-12-11 serial; earlier kernel/config: 2419.50 ms) | ≤ 5000 ms | Enforcing-boot harness readiness window 45 s (`onuron.readiness_ms=45000`) — a timeout, not the budget; tightening candidate once runner variance is sampled |
-| QEMU aarch64 | not recorded locally (CI `aarch64-qemu` job boots smoke/persistence/recovery) | ≤ 5000 ms (same guest-clock definition) | CI job timeout only |
+| QEMU x86_64 (pinned kernel, 24 services active) | 1073.84 ms (2026-12-11 serial); local variance sample 2026-12-12: n=5, min 1017.49 / median 1145.46 / max 1162.04 ms (mean 1102.28 ms); earlier kernel/config: 2419.50 ms | ≤ 5000 ms | Enforcing-boot harness readiness window 45 s (`onuron.readiness_ms=45000`) — a timeout, not the budget; tightening candidate once **CI-runner** variance is sampled (local samples do not substitute) |
+| QEMU aarch64 | not recorded locally (CI `aarch64-qemu` job boots smoke/persistence/recovery) | ≤ 5000 ms (same definition) | CI job timeout only |
 
-Budget rationale: 2–4× headroom over the worst measured baseline
-(2419 ms on the older kernel build) absorbs TCG/host variance
-without masking a 2× regression.
+Local sample conditions (2026-12-12): shared WSL2 host (kernel
+6.6.114.1-microsoft-standard-WSL2, ~7 GiB RAM, other tenants),
+QEMU 10.0.13, `-cpu max -m 1024 -smp 2`, initramfs
+sha256 `5379554c22f87eed…`, direct QEMU runs with the smoke
+harness command line (`console=ttyS0 init=/init panic=-1
+onuron.readiness_ms=45000`), values extracted from the
+self-reported line in each serial log.
+
+Budget rationale: ~4.3× headroom over the worst local sample
+(1162 ms) — and 2× over the older 2419 ms baseline — absorbs
+TCG/host variance without masking a 2× regression. The budget
+stays 5000 ms until CI-runner samples exist; tightening on local
+numbers alone would be exactly the unmeasured claim this file
+exists to prevent.
 
 ## Memory / endurance (nilsoak, guest-measured)
 
