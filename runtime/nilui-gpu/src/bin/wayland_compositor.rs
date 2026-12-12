@@ -202,14 +202,32 @@ mod imp {
             }
         };
 
+        // Presenter first: on hardware its effective resolution is
+        // the connector mode (the dumb buffers live there), and the
+        // advertised wl_output size must match it exactly — clients
+        // render buffers at the advertised size and the presenter
+        // rejects anything else (measured: 1080x2400 Waydroid
+        // buffers against the 1024x768 VKMS mode failed every
+        // present). --width/--height stay a *preference* handed to
+        // the DRM open; offscreen they are used verbatim.
+        let mut presenter = KmsPresenter::with_resolution(args.width, args.height, 60);
+        println!(
+            "[  INFO  ] display backend: {} ({})",
+            presenter.drm_device.backend.label(),
+            presenter
+                .drm_device
+                .backend
+                .reason()
+                .unwrap_or("card opened successfully")
+        );
         println!(
             "[ wayland_compositor ] Onuron Wayland compositor {}x{}",
-            args.width, args.height
+            presenter.width, presenter.height
         );
 
         let output = OutputInfo {
-            width: args.width,
-            height: args.height,
+            width: presenter.width,
+            height: presenter.height,
             refresh_mhz: 60_000,
         };
 
@@ -230,19 +248,6 @@ mod imp {
         }
 
         let state = server.state();
-
-        // Presenter: real card if one is present, offscreen otherwise. The backend
-        // is reported so the operator knows which happened.
-        let mut presenter = KmsPresenter::with_resolution(args.width, args.height, 60);
-        println!(
-            "[  INFO  ] display backend: {} ({})",
-            presenter.drm_device.backend.label(),
-            presenter
-                .drm_device
-                .backend
-                .reason()
-                .unwrap_or("card opened successfully")
-        );
 
         // Accept clients on a background thread.
         let accept_server = Arc::clone(&server);
