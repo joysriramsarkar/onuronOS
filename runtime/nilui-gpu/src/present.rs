@@ -44,6 +44,29 @@ impl KmsPresenter {
             refresh_rate_hz,
         }));
 
+        // The dumb buffers are allocated at the connector's actual
+        // mode, whatever we requested. On hardware the requested
+        // resolution is only a preference: sizing the slots to it
+        // made every present fail with a framebuffer size mismatch
+        // whenever the panel (or the VKMS test connector, fixed at
+        // 1024x768) offered a different mode — measured in the
+        // Android display bridge, where Waydroid's hwcomposer
+        // rendered 1080x2400 buffers the presenter then rejected.
+        // Offscreen, the device mode is the requested one, so this
+        // is a no-op there.
+        let requested = (width, height);
+        let (width, height) = resolve_resolution(
+            requested,
+            (drm_device.mode.width, drm_device.mode.height),
+            drm_device.is_hardware(),
+        );
+        if (width, height) != requested {
+            eprintln!(
+                "[drm] presenter resolution {}x{} adjusted to device mode {}x{}",
+                requested.0, requested.1, width, height
+            );
+        }
+
         let slots = [
             PixelBuffer::new(width, height),
             PixelBuffer::new(width, height),
@@ -171,6 +194,22 @@ impl Default for KmsPresenter {
     }
 }
 
+/// Effective presenter resolution. On hardware the connector mode
+/// wins (the dumb buffers live there); offscreen the requested
+/// resolution is kept (the offscreen device echoes it back as its
+/// mode, so either answer agrees).
+fn resolve_resolution(
+    requested: (u32, u32),
+    device_mode: (u32, u32),
+    is_hardware: bool,
+) -> (u32, u32) {
+    if is_hardware {
+        device_mode
+    } else {
+        requested
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,6 +248,33 @@ mod tests {
         assert_eq!(stats.backend, "offscreen_fallback");
         // The composed pixels still landed in the buffer.
         assert_eq!(presenter.drm_buffers[slot].get_pixel(15, 15), 0xFF00FF00);
+    }
+
+    #[test]
+    fn hardware_resolution_follows_the_connector_mode() {
+        // VKMS offers only 1024x768; a 1080x2400 request must still
+        // size the slots to the mode the dumb buffers are allocated
+        // at, or every present fails the size check.
+        assert_eq!(
+            resolve_resolution((1080, 2400), (1024, 768), true),
+            (1024, 768)
+        );
+        assert_eq!(
+            resolve_resolution((1080, 2400), (1080, 2400), true),
+            (1080, 2400)
+        );
+    }
+
+    #[test]
+    fn offscreen_resolution_keeps_the_request() {
+        assert_eq!(
+            resolve_resolution((1080, 2400), (1080, 2400), false),
+            (1080, 2400)
+        );
+        assert_eq!(
+            resolve_resolution((100, 100), (1024, 768), false),
+            (100, 100)
+        );
     }
 
     #[test]

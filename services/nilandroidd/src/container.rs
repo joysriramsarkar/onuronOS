@@ -704,6 +704,22 @@ fn spawn_container(
         let bridge_props: &[&str] = &[
             "ro.hardware.gralloc=minigbm_gbm_mesa",
             "ro.apex.updatable=false",
+            // Mainline QEMU kernels have no CONFIG_ASHMEM (it was
+            // removed from upstream), so libcutils' default ashmem
+            // path fails and FMQ can't create its message queue:
+            // measured guest cascade
+            //   E/ashmem: Unable to open /dev/ashmem (ENOENT)
+            //   E/FMQ: mmap failed: 9
+            //   E/HwcComposer: failed to prepare a new message queue
+            //   E/HWComposer: presentOrValidate failed: NoResources (6)
+            //   -> 668 present failures and system_server blocked at
+            //      DisplayManagerService.onBootPhase.
+            // libcutils switches to mainline memfd_create when this
+            // property is true (gated on ro.vndk.version>=Q — the
+            // image provides 33). Set it in both prop files like the
+            // other bridge props; zygote already logs "Using memfd
+            // for future sealing" so the kernel supports it.
+            "sys.use_memfd=1",
         ];
         inject_props(&rootfs.join("default.prop"), bridge_props);
         inject_props(&layout.vendor_dir.join("default.prop"), bridge_props);

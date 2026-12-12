@@ -295,6 +295,153 @@ int main(void) {
         fflush(stdout);
     }
 
+    // Diagnostic: ask system_server for an ART thread dump every ~60s
+    // once it appears. The watchdog only prints the blocked main
+    // thread's annotated stack; the thread HOLDING DMS's mSyncRoot
+    // is invisible in logcat otherwise. SIGQUIT makes ART dump all
+    // Java threads (including "DisplayManager") with their held
+    // locks, which is what pins the current boot wall down.
+    {
+        pid_t dpid = fork();
+        if (dpid == 0) {
+            for (int round = 0; round < 12; round++) {
+                pid_t ss = -1;
+                DIR *pd = opendir("/proc");
+                if (pd) {
+                    struct dirent *e;
+                    while ((e = readdir(pd)) != NULL) {
+                        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+                        char cp[300], cb[256];
+                        snprintf(cp, sizeof(cp), "/proc/%s/cmdline", e->d_name);
+                        int fd = open(cp, O_RDONLY);
+                        if (fd < 0) continue;
+                        ssize_t n = read(fd, cb, sizeof(cb) - 1);
+                        close(fd);
+                        if (n > 0) {
+                            cb[n] = 0;
+                            if (strstr(cb, "system_server")) {
+                                ss = atoi(e->d_name);
+                                break;
+                            }
+                        }
+                    }
+                    closedir(pd);
+                }
+                // SurfaceFlinger thread wchans: DMS's
+                // getBootDisplayModeSupport() blocks on a future
+                // scheduled onto SF's main thread. Show what SF
+                // threads are waiting in to prove/disprove that.
+                {
+                    DIR *pd = opendir("/proc");
+                    if (pd) {
+                        struct dirent *e;
+                        while ((e = readdir(pd)) != NULL) {
+                            if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+                            char cp[300], cb[256];
+                            snprintf(cp, sizeof(cp), "/proc/%s/cmdline", e->d_name);
+                            int fd = open(cp, O_RDONLY);
+                            if (fd < 0) continue;
+                            ssize_t n = read(fd, cb, sizeof(cb) - 1);
+                            close(fd);
+                            if (n <= 0) continue;
+                            cb[n] = 0;
+                            if (!strstr(cb, "surfaceflinger")) continue;
+                            int sf = atoi(e->d_name);
+                            char tp[300];
+                            snprintf(tp, sizeof(tp), "/proc/%d/task", sf);
+                            DIR *td = opendir(tp);
+                            if (td) {
+                                struct dirent *te;
+                                while ((te = readdir(td)) != NULL) {
+                                    if (te->d_name[0] < '0' || te->d_name[0] > '9') continue;
+                                    char wp[300], wb[256], np[300], nb[256];
+                                    snprintf(wp, sizeof(wp), "/proc/%d/task/%s/wchan", sf, te->d_name);
+                                    snprintf(np, sizeof(np), "/proc/%d/task/%s/comm", sf, te->d_name);
+                                    int wf = open(wp, O_RDONLY), nf = open(np, O_RDONLY);
+                                    ssize_t wn = wf >= 0 ? read(wf, wb, sizeof(wb) - 1) : 0;
+                                    ssize_t nn = nf >= 0 ? read(nf, nb, sizeof(nb) - 1) : 0;
+                                    if (wf >= 0) close(wf);
+                                    if (nf >= 0) close(nf);
+                                    if (wn > 0) wb[wn] = 0; else wb[0] = 0;
+                                    if (nn > 0) nb[nn] = 0; else nb[0] = 0;
+                                    printf("SFWCHAN pid=%d tid=%s comm=%s wchan=%s\n",
+                                           sf, te->d_name, nb, wb);
+                                }
+                                closedir(td);
+                            }
+                            break;
+                        }
+                    }
+                    closedir(pd);
+                    fflush(stdout);
+                }
+                // NOTE: do not SIGQUIT surfaceflinger here — it is
+                // a `critical` init service, and signal 3 makes
+                // init SIGKILL it (measured: zygote + bootanim
+                // cascade restart). Its binder-side stack cannot
+                // be captured this way; only system_server's ART
+                // dump is safe to request.
+                if (ss > 0) {
+                    printf("SSDUMP sending SIGQUIT to system_server pid=%d\n", ss);
+                    fflush(stdout);
+                    kill(ss, SIGQUIT);
+                    // ART writes the Java thread dump to tombstoned's
+                    // trace_NN, not to logcat ("Traces for pid N
+                    // written to: trace_NN"). Read it back here so the
+                    // SyncRoot holder (thread "DisplayManager") is
+                    // visible in the serial log.
+                    sleep(4);
+                    static const char *trace_paths[] = {
+                        "/data/anr/trace_00", "/data/anr/traces.txt",
+                        "/data/tombstones/trace_00", "/data/misc/trace_00",
+                        "/data/tombstones/tombstone_00",
+                    };
+                    for (unsigned p = 0; p < sizeof(trace_paths) / sizeof(trace_paths[0]); p++) {
+                        int tf = open(trace_paths[p], O_RDONLY);
+                        if (tf < 0) continue;
+                        printf("SSDUMP trace file %s:\n", trace_paths[p]);
+                        char tb[4096];
+                        ssize_t tn;
+                        while ((tn = read(tf, tb, sizeof(tb) - 1)) > 0) {
+                            tb[tn] = 0;
+                            // Print only thread headers, state, held
+                            // locks and display-related frames.
+                            char *line = tb;
+                            while (line && *line) {
+                                char *eol = strchr(line, '\n');
+                                if (eol) *eol = 0;
+                                if (strstr(line, "\"") ||
+                                    strstr(line, "held by") ||
+                                    strstr(line, "waiting to lock") ||
+                                    strstr(line, "DisplayManager") ||
+                                    strstr(line, "SyncRoot") ||
+                                    strstr(line, "com.android.server.display") ||
+                                    strstr(line, "surfaceflinger") ||
+                                    strstr(line, "getBootDisplayMode") ||
+                                    strstr(line, "libbinder") ||
+                                    strstr(line, "libgui") ||
+                                    strstr(line, "bc ") ||
+                                    strstr(line, "#0") ||
+                                    strstr(line, "#1") ||
+                                    strstr(line, "#2")) {
+                                    printf("SSDUMP| %s\n", line);
+                                }
+                                line = eol ? eol + 1 : NULL;
+                            }
+                        }
+                        close(tf);
+                        fflush(stdout);
+                        break;
+                    }
+                }
+                sleep(60);
+            }
+            _exit(0);
+        }
+        printf("LAUNCHER system_server dumper forked pid=%d\n", dpid);
+        fflush(stdout);
+    }
+
     // Diagnostic: fork a logcat reader that waits for logd's socket
     // (apex linker only resolves after init mounts apexes, so a
     // pre-init standalone servicemanager probe cannot exec), then

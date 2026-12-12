@@ -446,19 +446,48 @@ display bridge on):
   phase-1 `mknod` modes were masked by PID 1's umask 077
   (0666→0600), now chmodded after creation.
 
-**Current wall, named precisely:** `sys.boot_completed` is still
-not reached. SystemServer's main thread blocks at
-`DisplayManagerService.onBootPhase` (PHASE_WAIT_FOR_DEFAULT_DISPLAY,
-`DisplayManagerService.java:556`) waiting to enter
-`synchronized (mSyncRoot)`; the watchdog kills system_server
-("Blocked in handler on main thread") and zygote restarts it —
-5 cycles in the 900 s window, last timing phase
-`OnBootPhase_100_com.android.server.display.DisplayManagerService`
-with no completion. SF reports display 0 connected, so the
-default display exists on the SF side; what the SyncRoot holder
-waits on (and whether the HWC NoResources present failure above
-is upstream of it) is the next bisect; the presenter size
-mismatch is understood and fixable independently. Until then:
-Android init,
-zygote, SurfaceFlinger and SystemServer all run under nilinit
-supervision — not a booted Android system, and no Android UI.
+### Runs 29–34 (2026-12-12): HWC present path unblocked; DMS deadlock isolated
+
+Two more measured container/display fixes:
+
+1. **Presenter resolution follows the connector mode.** `KmsPresenter` sized
+   its slots to the requested resolution, but the dumb buffers are allocated
+   at the connector's real mode; on the VKMS test connector (1024x768) a
+   1080x2400 request produced `Framebuffer size mismatch` on every present
+   (668 rejected frames). Slots now use `drm_device.mode` on hardware, and
+   `wayland_compositor` advertises that same effective size through
+   `wl_output` (so clients render buffers the presenter can actually copy).
+   Guest run 29: mismatch 0, compositor banner `1024x768`, backend
+   `drm_kms_hardware`; unit tests pin both hardware and offscreen branches.
+2. **`sys.use_memfd=1`** is injected alongside the other display-bridge
+   properties. The compat kernel has no `CONFIG_ASHMEM` (removed from
+   upstream), so libcutils' default ashmem open failed with
+   `Unable to open /dev/ashmem (ENOENT)` → `E/FMQ mmap failed: 9` →
+   `HwcComposer failed to prepare a new message queue` → 668
+   `presentOrValidate: NoResources (6)` errors. `ro.vndk.version=33`
+   permits the memfd path (zygote already logs "Using memfd for future
+   sealing"). Guest run 30: ashmem errors 0, FMQ 0, NoResources 0,
+   boot animation playing in log.
+
+**Current wall, isolated by SIGQUIT thread dumps (runs 31–33):** `sys.boot_completed`
+is still not reached. The diagnostic launcher now sends SIGQUIT to
+system_server and reads back tombstoned's `/data/anr/trace_00`. The full
+ART dump shows the exact deadlock:
+
+- main thread (`Blocked`) at `DisplayManagerService.onBootPhase:556`,
+  waiting to lock DMS `mSyncRoot`, **held by thread 17** (`android.display`);
+- thread 17 is in `LocalDisplayAdapter.<init>:94` →
+  `SurfaceControlProxy.getBootDisplayModeSupport:1431` (state `Native`),
+  i.e. a binder call into SurfaceFlinger;
+- AOSP's `SurfaceFlinger::getBootDisplayModeSupport` schedules
+  `getHwComposer().hasCapability(BOOT_DISPLAY_CONFIG)` onto SF's main-thread
+  scheduler and blocks on `future.get()`. Kernel `wchan` sampling shows
+  SF main idle in `do_epoll_wait` while several SF binder threads sit in
+  `binder_ioctl` — the HWC capability query is not returning, so DMS keeps
+  SyncRoot and watchdog kills system_server (3–5 cycles per 900 s window).
+
+`SurfaceFlinger` itself is alive, display 0 connected/hotplugged, power mode
+set, boot animation playing, 0 SurfaceFlinger exits. What in the Waydroid
+hwcomposer capability path holds the scheduled lambda is the next bisect.
+Until then: Android init, zygote, SurfaceFlinger and SystemServer all run
+under nilinit supervision — not a booted Android system, and no Android UI.
