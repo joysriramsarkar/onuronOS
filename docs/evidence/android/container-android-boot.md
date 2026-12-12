@@ -491,3 +491,32 @@ set, boot animation playing, 0 SurfaceFlinger exits. What in the Waydroid
 hwcomposer capability path holds the scheduled lambda is the next bisect.
 Until then: Android init, zygote, SurfaceFlinger and SystemServer all run
 under nilinit supervision — not a booted Android system, and no Android UI.
+
+### Runs 35–40 (2026-12-12): deadlock narrowed to SF binder threads; SIGQUIT-to-SF is unsafe
+
+Further diagnostics on the same wall (bridge on, unless noted):
+
+- **SIGQUIT to SurfaceFlinger is unsafe and was reverted.** SF is a
+  `critical` init service; signal 3 made init SIGKILL it and cascade-restart
+  zygote (measured). Only system_server's ART dump is safe to request.
+- **No-bridge control run:** without the display bridge, hwcomposer
+  restart-loops (281 exits) and system_server never starts — so the bridge
+  is not the deadlock's cause; it is what lets SF/HWC run at all.
+- **Binder-pool starvation (decisive):** `E/IPCThreadState(108): binder
+  thread pool (4 threads) starved for 47439 ms`, with repeated
+  `binder: send failed reply for transaction ..., target dead` kernel lines.
+  SF's binder threads are all occupied for tens of seconds returning no
+  replies, which is exactly why DMS's transaction never completes.
+- Kernel-state sampling (`/proc/<tid>/wchan` + `/proc/<tid>/syscall`, SF and
+  hwcomposer) shows every SF/hwcomposer binder thread parked in a normal
+  `binder_ioctl` (`nr 16, 0xc0306201`) or `futex_wait_queue` — no thread is
+  spinning or stuck in an obviously wrong syscall. The block is therefore
+  inside SF's transaction handling (or a nested call from it), not at the
+  kernel/driver boundary we own.
+
+Status at this point: the presenter/memfd fixes are landed and
+guest-verified; the DMS deadlock is **isolated but not fixed**. A fix most
+likely belongs in the Waydroid hwcomposer capability path (`BOOT_DISPLAY_CONFIG`
+never being answered) or in how its binder threads are serviced — both
+inside the extracted vendor image, outside our container code. `sys.boot_completed`
+remains unreached; no Android UI is claimed.
