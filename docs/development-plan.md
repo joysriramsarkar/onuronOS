@@ -271,13 +271,18 @@ They have drifted before.
 
 Tasks:
 
-- [ ] P0-4.1 Keep `docs/improvement-plan.md` as the only narrative status and
+- [x] P0-4.1 Keep `docs/improvement-plan.md` as the only narrative status and
       `docs/maturity.toml` as the only table; make the other pages link instead
       of repeating claims. *Progress 2026-12-10: development-plan, roadmap,
       security, architecture, README and maturity.toml were reconciled in one
-      pass (Implemented / Tested / Hardware-validated separated everywhere);
-      the drift guard below is what keeps it from silently regressing. Stays
-      open until the remaining summary pages stop restating numbers.*
+      pass (Implemented / Tested / Hardware-validated separated everywhere).
+      Closed 2026-12-12: PLAN.md is now a thin index linking to the single
+      sources (its dated session log and stale gap claims — Android compat
+      "placeholder", remote payload fetch listed as missing — are gone;
+      history lives in improvement-plan.md), and
+      `test_plan_is_a_thin_index_not_a_status_copy` guards the links and
+      the stale markers. roadmap/security/completion-checklist already
+      link instead of restating per-feature numbers.*
 - [x] P0-4.2 Add deterministic drift guards (`build/test_status_consistency.py`):
       AGPLv3 everywhere, no bare `GPLv3`, no stray `NilOS` product usage, every
       `authorize_stream` service has a policy entry, and no stale `NOT SHIPPED`
