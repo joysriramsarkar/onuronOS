@@ -67,6 +67,12 @@ jobs:
       - name: QEMU recovery-path test (flag, boot counter, factory reset, corrupt disk)
         timeout-minutes: 12
         run: python3 build/qemu-recovery-test.py
+      - name: QEMU boot-manifest verification (signed good image boots; tampered/wrong-key refused)
+        # P1-1.1/P1-1.5 (ADR-0046 slice 1): rebuilds the initramfs with a
+        # TEST-ONLY signed boot manifest and boots it three ways. Runs
+        # last because it repacks out/'s initramfs with the test signer.
+        timeout-minutes: 12
+        run: python3 build/qemu-boot-manifest-test.py
 
   aarch64-qemu:
     runs-on: ubuntu-latest

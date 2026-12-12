@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod activate;
+mod boot_manifest;
 
 mod recovery;
 mod supervisor;
@@ -1099,6 +1100,22 @@ fn main() {
     kmsg("\x1b[1;36m=========================================================\x1b[0m");
     kmsg("\x1b[1;36m       Onuron OS Initializing (PID 1 System Init)        \x1b[0m");
     kmsg("\x1b[1;36m=========================================================\x1b[0m");
+
+    // Boot-manifest verification (P1-1.1, ADR-0046 slice 1): only when
+    // the bootloader measured the initramfs and passed its content
+    // digest on the command line. Mismatch refuses supervision and
+    // drops to recovery. In QEMU the harness plays bootloader, so a
+    // pass proves tamper evidence of the checking code, not a
+    // hardware root of trust.
+    match boot_manifest::verify() {
+        Ok(Some(signer)) => log_ok(&format!(
+            "Boot manifest verified (tamper evidence, ADR-0046 software root; signer {signer})"
+        )),
+        Ok(None) => {
+            log_info("Boot manifest check skipped (no bootloader digest on kernel command line)")
+        }
+        Err(e) => enter_recovery(&format!("Boot manifest verification failed: {e}")),
+    }
 
     setup_cgroups();
     mount_data_partition();
