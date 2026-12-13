@@ -119,10 +119,10 @@ Implemented as designed, with two concrete choices:
   initramfs artifact (stdlib newc reader; mismatched or stale
   assembly fails the release check; absent field is a SKIP for
   pre-slice builds). Verifying the embedded manifest's *signature*
-  in check-release remains future work — nilinit verifies it at
-  boot (anchor: bootloader-passed digest), and a release-side proof
-  wants a verifier command rather than a second crypto stack in
-  the checker.
+  in check-release landed with it: `nilup verify-boot` (dalek
+  `verify_strict`, pubkey from inside the signed manifest) runs
+  through the checker's existing verifier plumbing — SKIP without
+  tooling, FAIL under `--require-signature`.
 - **Image-slot binding (slice 2b, 2026-12-13):** `UpdateManifest`
   carries the same optional signed `boot_content_digest`;
   `nilup sign` computes it over the image when the image is a

@@ -29,6 +29,8 @@ fn print_help() {
     println!(
         "        Verify an update directory (image + update.json, or payload.json + files/) against trusted publisher keys."
     );
+    println!("  nilup verify-boot <boot-manifest.json> <boot-manifest.sig>");
+    println!("        Verify an embedded boot manifest's Ed25519 signature (key from inside the signed manifest).");
     println!("  nilup payload-pack <source_dir> <out_dir> --key <key_file>");
     println!("             [--name <name>] [--version <ver>] [--target-slot <A|B>]");
     println!("             [--current-hash <sha256>] [--device <id>] [--rollback-index <n>]");
@@ -583,6 +585,54 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Verify a boot manifest's signature over its exact bytes, with the
+/// publisher key taken from inside the signed manifest (mirrors
+/// nilinit's boot-time check). Self-consistency only: the trust
+/// anchor at boot is the bootloader-passed content digest.
+fn verify_boot_files(manifest_path: &Path, sig_path: &Path) -> Result<(), String> {
+    let manifest_bytes = fs::read(manifest_path).map_err(|e| {
+        format!(
+            "Could not read boot manifest {}: {e}",
+            manifest_path.display()
+        )
+    })?;
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| format!("Boot manifest is not valid JSON: {e}"))?;
+    let pubkey_hex = manifest
+        .get("pubkey_hex")
+        .and_then(|v| v.as_str())
+        .ok_or("Boot manifest has no pubkey_hex field")?;
+    let pubkey_bytes = hex::decode(pubkey_hex.trim())
+        .map_err(|e| format!("Bad pubkey_hex in boot manifest: {e}"))?;
+    let pubkey_arr: [u8; 32] = pubkey_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| "Boot manifest pubkey is not 32 bytes".to_string())?;
+    let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&pubkey_arr)
+        .map_err(|e| format!("Invalid boot manifest pubkey: {e}"))?;
+    let sig_text = fs::read_to_string(sig_path)
+        .map_err(|e| format!("Could not read boot signature {}: {e}", sig_path.display()))?;
+    let sig_bytes =
+        hex::decode(sig_text.trim()).map_err(|e| format!("Boot signature is not hex: {e}"))?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| "Boot signature is not 64 bytes".to_string())?;
+    let signature = ed25519_dalek::Signature::from_bytes(&sig_arr);
+    verifying_key
+        .verify_strict(&manifest_bytes, &signature)
+        .map_err(|e| format!("Boot manifest signature verification failed: {e}"))
+}
+
+fn cmd_verify_boot(args: &[String]) -> Result<(), String> {
+    if args.len() < 2 {
+        return Err("Usage: nilup verify-boot <boot-manifest.json> <boot-manifest.sig>".into());
+    }
+    verify_boot_files(Path::new(&args[0]), Path::new(&args[1]))?;
+    println!("[nilup] Boot manifest signature verified");
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 || args[1] == "help" || args[1] == "--help" {
@@ -595,6 +645,7 @@ fn main() -> ExitCode {
         "sign" => cmd_sign(&args[2..]),
         "payload-pack" => cmd_payload_pack(&args[2..]),
         "verify" => cmd_verify(&args[2..]),
+        "verify-boot" => cmd_verify_boot(&args[2..]),
         "info" => cmd_info(&args[2..]),
         cmd => Err(format!(
             "Unknown command '{cmd}'. Run 'nilup --help' for usage."
@@ -680,6 +731,77 @@ mod tests {
         assert!(
             res.is_err(),
             "Verification must fail on tampered image payload"
+        );
+
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn test_verify_boot_accepts_valid_and_rejects_tampering() {
+        use ed25519_dalek::Signer as _;
+
+        let temp = std::env::temp_dir().join(format!(
+            "nilup-verify-boot-{:x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp).unwrap();
+        let manifest_path = temp.join("boot-manifest.json");
+        let sig_path = temp.join("boot-manifest.sig");
+
+        let (signer, verifying) = generate_keypair();
+        let manifest = serde_json::json!({
+            "format": 1,
+            "signer": "test",
+            "arch": "x86_64",
+            "pubkey_hex": hex::encode(verifying.to_bytes()),
+            "kernel_sha256": "",
+            "cmdline_sha256": "",
+            "content_sha256": "a".repeat(64),
+        });
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        fs::write(&manifest_path, &bytes).unwrap();
+        fs::write(
+            &sig_path,
+            format!("{}\n", hex::encode(signer.sign(&bytes).to_bytes())),
+        )
+        .unwrap();
+        cmd_verify_boot(&[
+            manifest_path.to_string_lossy().to_string(),
+            sig_path.to_string_lossy().to_string(),
+        ])
+        .unwrap();
+
+        // Tampered manifest bytes no longer match the signature.
+        let mut tampered = bytes.clone();
+        tampered[10] ^= 1;
+        fs::write(&manifest_path, &tampered).unwrap();
+        assert!(
+            cmd_verify_boot(&[
+                manifest_path.to_string_lossy().to_string(),
+                sig_path.to_string_lossy().to_string(),
+            ])
+            .is_err(),
+            "tampered boot manifest must fail verification"
+        );
+
+        // A signature from a different key over the pristine bytes fails too.
+        fs::write(&manifest_path, &bytes).unwrap();
+        let (other, _) = generate_keypair();
+        fs::write(
+            &sig_path,
+            format!("{}\n", hex::encode(other.sign(&bytes).to_bytes())),
+        )
+        .unwrap();
+        assert!(
+            cmd_verify_boot(&[
+                manifest_path.to_string_lossy().to_string(),
+                sig_path.to_string_lossy().to_string(),
+            ])
+            .is_err(),
+            "wrong-key boot signature must fail verification"
         );
 
         let _ = fs::remove_dir_all(temp);
