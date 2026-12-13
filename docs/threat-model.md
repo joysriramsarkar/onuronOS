@@ -143,7 +143,10 @@ Frame parsing for the whole surface is fuzz-targeted
 (`fuzz/fuzz_targets/nilprotocol_frame.rs`, bounded CI smokes);
 `nilpkg` manifest parsing likewise, as are NilLang source parsing
 and bytecode loading (`nillang_source`/`nillang_bytecode` targets:
-parse -> compile -> bounded VM run, and load -> render/dispatch).
+parse -> compile -> bounded VM run, and load -> render/dispatch)
+and `nilupd` signed-payload manifest verification
+(`nilupd_payload` target: size cap, schema/path/mode/xattr
+validation and canonicalization before any trust decision).
 
 **Android container device exposure (bring-up, degraded mode).**
 `nilandroidd` now creates, inside the container `/dev` tmpfs:

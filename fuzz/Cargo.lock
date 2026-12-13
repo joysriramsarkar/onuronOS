@@ -609,6 +609,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nilsd"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nilprotocol",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "nilui"
 version = "0.1.0"
 dependencies = [
@@ -617,6 +628,21 @@ dependencies = [
  "crc32fast",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "nilupd"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "libc",
+ "nilpkg",
+ "nilprotocol",
+ "nilsd",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "ureq",
 ]
 
 [[package]]
@@ -633,6 +659,7 @@ dependencies = [
  "nillang",
  "nilpkg",
  "nilprotocol",
+ "nilupd",
  "serde_json",
 ]
 
