@@ -14,6 +14,7 @@ nilprotocol = { path = "../protocol" }
 nilpkg = { path = "../pkg/nilpkg" }
 nillang = { path = "../runtime/nillang" }
 nilupd = { path = "../services/nilupd" }
+nilkeyd = { path = "../services/nilkeyd" }
 
 [[bin]]
 name = "nilprotocol_frame"
@@ -34,6 +35,10 @@ path = "fuzz_targets/nillang_bytecode.rs"
 [[bin]]
 name = "nilupd_payload"
 path = "fuzz_targets/nilupd_payload.rs"
+
+[[bin]]
+name = "nilkeyd_records"
+path = "fuzz_targets/nilkeyd_records.rs"
 
 # Fuzz workspace is deliberately separate from the main workspace
 # (cargo-fuzz convention): it is not built by `cargo build --workspace`

@@ -147,6 +147,9 @@ parse -> compile -> bounded VM run, and load -> render/dispatch)
 and `nilupd` signed-payload manifest verification
 (`nilupd_payload` target: size cap, schema/path/mode/xattr
 validation and canonicalization before any trust decision).
+`nilkeyd` key-record, KDF-parameter and fscrypt policy parsing
+likewise (`nilkeyd_records` target — derivation-free validation
+only, so hostile Argon2id parameters fail the bounds check fast).
 
 **Android container device exposure (bring-up, degraded mode).**
 `nilandroidd` now creates, inside the container `/dev` tmpfs:

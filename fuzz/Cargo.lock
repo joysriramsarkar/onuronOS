@@ -572,6 +572,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nilkeyd"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "libc",
+ "nilprotocol",
+ "nilsd",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "nillang"
 version = "0.1.0"
 dependencies = [
@@ -656,6 +670,7 @@ name = "onuron-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "nilkeyd",
  "nillang",
  "nilpkg",
  "nilprotocol",

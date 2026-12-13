@@ -116,7 +116,11 @@ impl Argon2idParams {
     const P_MAX: u32 = 8;
     const MAX_WORK: u64 = 1_000_000;
 
-    fn parse(field: &str) -> Option<Self> {
+    /// Parse a `m=<kib>,t=<n>,p=<n>` field with the full bounds check
+    /// (ranges plus the aggregate-work cap). Pure and derivation-free:
+    /// a hostile record fails here, before any Argon2id run. This is
+    /// the `nilkeyd_records` fuzz target's entry point.
+    pub fn parse(field: &str) -> Option<Self> {
         let mut m = None;
         let mut t = None;
         let mut p = None;
@@ -162,9 +166,12 @@ impl Argon2idParams {
     }
 }
 
-/// Which KDF (and parameters) a record was written with.
+/// Which KDF (and parameters) a record was written with. Public so
+/// the derivation-free validation surface (`validate_record`) can be
+/// fuzzed from outside the crate; naming a KDF grants no derivation
+/// capability (that still needs the PIN and the device secret).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kdf {
+pub enum Kdf {
     Pbkdf2Sha256 { iterations: u32 },
     Argon2id(Argon2idParams),
 }
@@ -541,11 +548,15 @@ fn derive_kek(
 }
 
 /// Decoded fields of a key record, including the KDF it names.
-struct ValidatedRecord {
-    salt: Vec<u8>,
-    nonce: Vec<u8>,
-    ciphertext: Vec<u8>,
-    kdf: Kdf,
+/// Produced only by `validate_record` (pure, derivation-free), which
+/// is why the fields are public: callers and the fuzz target inspect
+/// the validated shape without reaching the unwrap path.
+#[derive(Debug, Clone)]
+pub struct ValidatedRecord {
+    pub salt: Vec<u8>,
+    pub nonce: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+    pub kdf: Kdf,
 }
 
 fn parse_kdf(record: &KeyRecord) -> Result<Kdf, UnwrapError> {
@@ -577,7 +588,13 @@ fn parse_kdf(record: &KeyRecord) -> Result<Kdf, UnwrapError> {
     }
 }
 
-fn validate_record(record: &KeyRecord) -> Result<ValidatedRecord, UnwrapError> {
+/// Validate a decoded key record: format version, fingerprint, KDF
+/// name/parameters (bounds-checked), and the hex/length shape of
+/// salt, nonce and ciphertext. Pure and derivation-free by design —
+/// no PIN, no device secret, no Argon2id run — so a hostile record
+/// is rejected here fast, and so the `nilkeyd_records` fuzz target
+/// can exercise it directly.
+pub fn validate_record(record: &KeyRecord) -> Result<ValidatedRecord, UnwrapError> {
     if record.format_version != RECORD_FORMAT_VERSION {
         return Err(UnwrapError::InvalidFormat(format!(
             "unsupported version {}",
@@ -1382,6 +1399,24 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.contains(".tmp."))
             .collect()
+    }
+
+    #[test]
+    fn committed_fuzz_seeds_validate_without_derivation() {
+        // Pins the nilkeyd_records fuzz seeds: both records must pass
+        // the derivation-free validation (and the params seed must
+        // parse), so the fuzzer starts from valid-shaped inputs and
+        // a future bounds change cannot silently invalidate them.
+        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fuzz/corpus/nilkeyd_records");
+        for seed in ["seed-001", "seed-002"] {
+            let text = std::fs::read_to_string(corpus.join(seed)).expect("seed must exist in-tree");
+            let record: KeyRecord = serde_json::from_str(&text).expect("seed must parse");
+            assert!(validate_record(&record).is_ok(), "{seed} must validate");
+        }
+        let params =
+            std::fs::read_to_string(corpus.join("seed-003")).expect("params seed must exist");
+        assert!(Argon2idParams::parse(params.trim()).is_some());
     }
 
     #[test]

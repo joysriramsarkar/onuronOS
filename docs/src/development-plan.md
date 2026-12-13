@@ -700,10 +700,13 @@ release verifies. Effort: M.
       NilLang parser/VM, `nilupd` manifest, fscrypt policy parser.
       Partial (`fuzz/` workspace): `nilprotocol_frame`, `nilpkg_package`,
       `nillang_source` (parse -> compile -> bounded VM run),
-      `nillang_bytecode` (load -> render/dispatch) and `nilupd_payload`
-      (signed-manifest parse/validate/canonicalize) targets added with
+      `nillang_bytecode` (load -> render/dispatch), `nilupd_payload`
+      (signed-manifest parse/validate/canonicalize) and
+      `nilkeyd_records` (derivation-free KeyRecord/KDF-params
+      validation + fscrypt policy parsing) targets added with
       bounded CI smokes (`.github/workflows/fuzz-smoke.yml`, weekly);
-      fscrypt target open (needs a pure-parser extraction first).
+      the shell PIN-record parser (`shell/src/pin.rs`) target remains
+      open.
 - [ ] Expand the attack harness: ptrace/user-ns, devices cgroup, network
       namespace bypass, `/proc` mounts.
 - [ ] Per-app UID allocation and lifecycle; SELinux domain per app.

@@ -1,0 +1,1 @@
+{"format_version": 1, "device_secret_fingerprint": "0123456789abcdef", "kdf_salt": "00112233445566778899aabbccddeeff", "kdf_iterations": 0, "kdf": "argon2id", "kdf_params": "m=19456,t=2,p=1", "nonce": "000102030405060708090a0b", "ciphertext": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
