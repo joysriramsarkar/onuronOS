@@ -243,8 +243,8 @@ simulated = false
 name = "Native Language & Platform (nillang / nilc)"
 tier = "functional-prototype"
 tested = "automated"
-details = "Native NilLang parser, AST, portable bytecode compiler (nilc), declarative UI engine (NilVM), and end-to-end integration with nilpkg & nilrt. Native operations are gated by one capability table (`capabilities.rs`, printed by `nilc capabilities`), and a deterministic parser/VM/bytecode smoke fuzzer runs with fixed seeds; integer overflow and runaway string growth are typed errors, not panics. Coverage-guided fuzzing and Miri are not run"
-evidence = ["runtime/nillang/", "alap/src/", "runtime/nillang/tests/fuzz_smoke.rs"]
+details = "Native NilLang parser, AST, portable bytecode compiler (nilc), declarative UI engine (NilVM), and end-to-end integration with nilpkg & nilrt. Native operations are gated by one capability table (`capabilities.rs`, printed by `nilc capabilities`), and a deterministic parser/VM/bytecode smoke fuzzer runs with fixed seeds; integer overflow and runaway string growth are typed errors, not panics. Bounded coverage-guided fuzz smokes cover the source parser and bytecode loader (`fuzz/fuzz_targets/nillang_source.rs`/`nillang_bytecode.rs`, 60 s weekly CI runs; crash-regression only, no continuous campaign); Miri is not run"
+evidence = ["runtime/nillang/", "alap/src/", "runtime/nillang/tests/fuzz_smoke.rs", "fuzz/fuzz_targets/nillang_source.rs", "fuzz/fuzz_targets/nillang_bytecode.rs"]
 simulated = false
 
 [[entries]]

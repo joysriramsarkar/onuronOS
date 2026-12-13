@@ -19,6 +19,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "alap"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -80,6 +88,12 @@ checksum = "b0f73270c90b44a606fe795a9343b4dcdde2ba004e100a2657480afc6c70dfd7"
 dependencies = [
  "hybrid-array",
 ]
+
+[[package]]
+name = "byteorder"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "cc"
@@ -558,6 +572,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nillang"
+version = "0.1.0"
+dependencies = [
+ "alap",
+ "nilui",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nilpkg"
 version = "0.1.0"
 dependencies = [
@@ -585,6 +609,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nilui"
+version = "0.1.0"
+dependencies = [
+ "alap",
+ "byteorder",
+ "crc32fast",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -595,6 +630,7 @@ name = "onuron-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "nillang",
  "nilpkg",
  "nilprotocol",
  "serde_json",
