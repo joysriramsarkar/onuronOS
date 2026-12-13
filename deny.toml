@@ -1,14 +1,17 @@
 # Onuron OS dependency policy.
 #
-# `cargo deny check advisories` is a **release gate**, not a best-effort hint.
-# A known vulnerability, a yanked crate, or an *unreviewed* unmaintained crate
-# fails CI. The `ignore` list below is the complete set of unmaintained crates
-# we have reviewed and accepted; every entry names an owner and a re-review
-# date. Adding a new one is a deliberate review decision.
+# `cargo deny check` (advisories, bans, licenses, sources) is a
+# **release gate**, not a best-effort hint. A known vulnerability, a
+# yanked crate, an *unreviewed* unmaintained crate, a license outside
+# the allow list, or a non-crates.io source fails CI. The `ignore`
+# list under [advisories] is the complete set of unmaintained crates
+# we have reviewed and accepted; every entry names an owner and a
+# re-review date. Adding a new one is a deliberate review decision.
+# First-party crates declare AGPL-3.0-or-later in their manifests.
 #
 # Run locally:
 #   cargo install cargo-deny --locked
-#   cargo deny check advisories
+#   cargo deny check
 
 [advisories]
 version = 2
@@ -36,3 +39,31 @@ ignore = [
     # Updated to 1.54.1; ignored for older resolution environments.
     "RUSTSEC-2026-0386",
 ]
+
+# Licenses: permissive set actually present in the tree (verified by
+# `cargo deny check licenses`), plus AGPL-3.0-or-later for first-party
+# crates. Anything outside this list fails CI and needs a deliberate
+# review entry here, like the advisory ignores above.
+[licenses]
+allow = [
+    "0BSD",
+    "AGPL-3.0-or-later",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    # webpki-roots (rustls trust anchors via ureq): Mozilla's
+    # permissive community data license for the root store itself.
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+# Sources: crates.io only. Path dependencies (workspace members) are
+# not registry/git sources and are unaffected.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
