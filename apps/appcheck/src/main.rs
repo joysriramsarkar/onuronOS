@@ -113,5 +113,25 @@ fn main() {
         println!("APP MEDIA: denied non-unix platform");
     }
 
+    // Broker probe, sixth row (ADR-0044 amendment 5): with `--perf`,
+    // read nilperf's system aggregates through its strict client.
+    // Broker peers get CPU load/frame pacing but no launch history
+    // and cannot record events (enforced daemon-side); a granted
+    // launch prints `APP PERF: ok ...`, an ungranted one
+    // `APP PERF: denied ...`.
+    if std::env::args().any(|a| a == "--perf") {
+        #[cfg(unix)]
+        match nilperf_client::PerfClient::try_snapshot() {
+            Ok(snap) => println!(
+                "APP PERF: ok launches={} cpu_load={:.2}",
+                snap.recent_launches.len(),
+                snap.cpu_load.load_1m
+            ),
+            Err(e) => println!("APP PERF: denied {e}"),
+        }
+        #[cfg(not(unix))]
+        println!("APP PERF: denied non-unix platform");
+    }
+
     println!("APP: done");
 }

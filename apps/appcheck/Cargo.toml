@@ -11,6 +11,7 @@ nilnet = { path = "../../runtime/nilnet" }
 nilnotify = { path = "../../runtime/nilnotify" }
 nildns = { path = "../../runtime/nildns" }
 nilmedia = { path = "../../runtime/nilmedia" }
+nilperf-client = { path = "../../runtime/nilperf-client" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

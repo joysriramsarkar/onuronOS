@@ -68,16 +68,18 @@ fn ensure_dev_key(key_dir: &Path) -> Result<nilpkg::Ed25519SigningKey, String> {
     Ok(key)
 }
 
-/// Broker probe permissions (ADR-0044 + amendments): the five rows the
+/// Broker probe permissions (ADR-0044 + amendments): the six rows the
 /// boot gate proves -- battery state via powerd, network state via netd,
 /// an attributed notification post via notifyd, DNS resolution via
-/// dnsd, and media catalog reads via mediad.
+/// dnsd, media catalog reads via mediad, and perf aggregates via
+/// nilperf (no launch history for broker peers).
 const BROKER_PERMISSIONS: &[&str] = &[
     "power.read",
     "network.state",
     "notify.post",
     "dns.resolve",
     "media.read",
+    "perf.read",
 ];
 
 /// Broker probe mode (ADR-0044): `ONURON_APP_IPC_PROBE=granted|denied` (set
@@ -218,6 +220,7 @@ fn main() -> std::process::ExitCode {
                     "--notify".to_string(),
                     "--dns".to_string(),
                     "--media".to_string(),
+                    "--perf".to_string(),
                 ],
             ) {
                 return std::process::ExitCode::from(fail("launch-granted", e) as u8);
@@ -230,7 +233,7 @@ fn main() -> std::process::ExitCode {
             // Same installed app, same requests, NO grants issued. The app's
             // own lines must read `APP POWER: denied ...` / `APP NET: denied ...`
             // / `APP NOTIFY: denied ...` / `APP DNS: denied ...` /
-            // `APP MEDIA: denied ...`.
+            // `APP MEDIA: denied ...` / `APP PERF: denied ...`.
             if let Err(e) = launch(
                 &executable,
                 &[],
@@ -240,6 +243,7 @@ fn main() -> std::process::ExitCode {
                     "--notify".to_string(),
                     "--dns".to_string(),
                     "--media".to_string(),
+                    "--perf".to_string(),
                 ],
             ) {
                 return std::process::ExitCode::from(fail("launch-denied", e) as u8);

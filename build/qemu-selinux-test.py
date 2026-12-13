@@ -99,6 +99,8 @@ APP_DNS_OK = re.compile(r"APP DNS: ok\b")
 APP_DNS_DENIED = re.compile(r"APP DNS: denied\b")
 APP_MEDIA_OK = re.compile(r"APP MEDIA: ok\b")
 APP_MEDIA_DENIED = re.compile(r"APP MEDIA: denied\b")
+APP_PERF_OK = re.compile(r"APP PERF: ok\b")
+APP_PERF_DENIED = re.compile(r"APP PERF: denied\b")
 # notifyd's own banner line for the probe post. The captured app is the
 # daemon-attributed identity: the app claims "system", the grant file
 # (ADR-0044 amendment 2) must win, so the ONLY legitimate value is the
@@ -225,6 +227,10 @@ def parse_serial(text):
             result["app"]["media_ok"] = "ok"
         if APP_MEDIA_DENIED.search(line):
             result["app"]["media_denied"] = "denied"
+        if APP_PERF_OK.search(line):
+            result["app"]["perf_ok"] = "ok"
+        if APP_PERF_DENIED.search(line):
+            result["app"]["perf_denied"] = "denied"
         banner = NOTIFY_BANNER.search(line)
         if banner:
             result["app"].setdefault("notify_banners", []).append(banner.group(1))
@@ -507,6 +513,16 @@ def main(argv=None):
             failures.append(
                 "the ungranted app was not denied by the broker "
                 "(no 'APP MEDIA: denied' line)"
+            )
+        if app.get("perf_ok") != "ok":
+            failures.append(
+                "the granted app did not complete a broker request to nilperf "
+                "(no 'APP PERF: ok' line)"
+            )
+        if app.get("perf_denied") != "denied":
+            failures.append(
+                "the ungranted app was not denied by the broker "
+                "(no 'APP PERF: denied' line)"
             )
         banners = app.get("notify_banners", [])
         if banners != ["org.onuron.appcheck"]:

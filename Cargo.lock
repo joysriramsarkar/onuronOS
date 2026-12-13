@@ -77,6 +77,7 @@ dependencies = [
  "nilmedia",
  "nilnet",
  "nilnotify",
+ "nilperf-client",
  "nilpower",
 ]
 
