@@ -150,6 +150,9 @@ validation and canonicalization before any trust decision).
 `nilkeyd` key-record, KDF-parameter and fscrypt policy parsing
 likewise (`nilkeyd_records` target — derivation-free validation
 only, so hostile Argon2id parameters fail the bounds check fast).
+The shell PIN-record parser is fuzz-targeted likewise
+(`shell_pin`: v1/v2/legacy record shapes; derivation runs only
+after shape and parameter bounds pass).
 
 **Android container device exposure (bring-up, degraded mode).**
 `nilandroidd` now creates, inside the container `/dev` tmpfs:
