@@ -53,6 +53,9 @@ jobs:
       - name: Fuzz nilupd_payload (60s)
         run: cargo +nightly fuzz run nilupd_payload -- -max_total_time=60
 
+      - name: Fuzz nilkeyd_records (60s)
+        run: cargo +nightly fuzz run nilkeyd_records -- -max_total_time=60
+
       - name: Upload crash artifacts
         if: failure()
         uses: actions/upload-artifact@v4

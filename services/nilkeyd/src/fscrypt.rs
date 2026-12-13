@@ -365,6 +365,17 @@ pub fn v1_descriptor(policy: &[u8; 24]) -> Option<[u8; FS_KEY_DESCRIPTOR_SIZE]> 
     Some(descriptor)
 }
 
+/// Parse a raw `FS_IOC_GET_ENCRYPTION_POLICY_EX` union buffer the pure
+/// way: the version byte at offset 0 and the v2 master-key identifier
+/// at offset 8 (`fscrypt_policy_v2` layout). The ioctl path
+/// (`linux::get_policy`) and the `nilkeyd_records` fuzz target share
+/// this helper so the offsets have exactly one definition.
+pub fn parse_policy_v2_identifier(policy: &[u8; 24]) -> (u8, [u8; FSCRYPT_KEY_IDENTIFIER_SIZE]) {
+    let mut id = [0u8; FSCRYPT_KEY_IDENTIFIER_SIZE];
+    id.copy_from_slice(&policy[8..8 + FSCRYPT_KEY_IDENTIFIER_SIZE]);
+    (policy[0], id)
+}
+
 /// Migration stance for a directory about to receive a policy (P1-3.3):
 /// fscrypt encrypts new files only, and the kernel rejects SET_POLICY on a
 /// non-empty directory, so a populated plaintext directory needs a factory
@@ -685,11 +696,7 @@ mod linux {
     ) -> std::io::Result<Option<(u8, [u8; super::FSCRYPT_KEY_IDENTIFIER_SIZE])>> {
         match get_policy_raw(fd)? {
             None => Ok(None),
-            Some(policy) => {
-                let mut id = [0u8; super::FSCRYPT_KEY_IDENTIFIER_SIZE];
-                id.copy_from_slice(&policy[8..8 + super::FSCRYPT_KEY_IDENTIFIER_SIZE]);
-                Ok(Some((policy[0], id)))
-            }
+            Some(policy) => Ok(Some(super::parse_policy_v2_identifier(&policy))),
         }
     }
 
@@ -1147,6 +1154,29 @@ mod tests {
         let mut empty = [0u8; 24];
         empty[0] = FSCRYPT_POLICY_V1;
         assert_eq!(v1_descriptor(&empty), None);
+    }
+
+    #[test]
+    fn committed_policy_seed_parses_as_v2_with_its_identifier() {
+        // The nilkeyd_records fuzz seed: version byte 2 at offset 0,
+        // identifier 0x10..=0x1f at offset 8. Pins the shared offsets
+        // so the seed and the parser cannot drift apart silently.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fuzz/corpus/nilkeyd_records/seed-004");
+        let bytes = std::fs::read(&path).expect("policy seed must exist in-tree");
+        assert_eq!(bytes.len(), 24);
+        let mut policy = [0u8; 24];
+        policy.copy_from_slice(&bytes);
+        let (version, id) = parse_policy_v2_identifier(&policy);
+        assert_eq!(version, FSCRYPT_POLICY_V2);
+        assert_eq!(
+            id,
+            [
+                0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+                0x1e, 0x1f
+            ]
+        );
+        assert_eq!(v1_descriptor(&policy), None);
     }
 
     #[test]
