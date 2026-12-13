@@ -726,7 +726,12 @@ release verifies. Effort: M.
       wishlist surfaces now have coverage-guided smokes —
       crash-regression runs only, not continuous campaigns.
 - [ ] Expand the attack harness: ptrace/user-ns, devices cgroup, network
-      namespace bypass, `/proc` mounts.
+      namespace bypass, `/proc` mounts. *Progress 2026-12-13: `userns`
+      (fake-root containment) and `netbypass` (UDP/raw/new-netns must
+      deliver nothing) cases added; mknod + `/proc/sys` write denials
+      folded into `basics`; ptrace denial already asserted in
+      `strict`. Remaining: devices-cgroup enforcement does not exist
+      in nilrt yet (no eBPF attach), so no case can prove it.*
 - [ ] Per-app UID allocation and lifecycle; SELinux domain per app.
 - [x] Threat-model update for the new IPC daemons and the Android container.
       Addendum 2026-12-11 in `docs/threat-model.md` (typed-client daemon

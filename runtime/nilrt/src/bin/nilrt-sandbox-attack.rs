@@ -46,7 +46,7 @@ fn main() {
 mod linux {
     use std::fs;
     use std::io::Write;
-    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::CommandExt;
     use std::path::Path;
@@ -62,6 +62,8 @@ mod linux {
         "rootfs",
         "no-fallback",
         "notify-race",
+        "userns",
+        "netbypass",
     ];
     const UID: u32 = 1000;
     const GID: u32 = 1000;
@@ -135,7 +137,7 @@ mod linux {
          nilrt-sandbox-attack case <name> <dir>\n\
          nilrt-sandbox-attack sandbox <name> <dir>\n\
          nilrt-sandbox-attack probe <name> <token> [extra...]\n\
-         cases: basics network-allowed strict rootfs no-fallback notify-race"
+         cases: basics network-allowed strict rootfs no-fallback notify-race userns netbypass"
     }
 
     fn usage() -> i32 {
@@ -435,6 +437,66 @@ mod linux {
                 }
             }
             "no-fallback" => run_no_fallback_case(name, dir, &exe, &token),
+            "userns" => {
+                // Host-owned 0700 dir: a userns-mapped fake root must
+                // not be able to write into it (real uid unchanged).
+                let outside = dir.join("outside-userns");
+                if let Err(e) = fs::create_dir_all(&outside) {
+                    return case_fail(name, &format!("cannot create {}: {e}", outside.display()));
+                }
+                let _ = fs::set_permissions(&outside, fs::Permissions::from_mode(0o700));
+                let mut config = base_config(name, dir, data_dir.as_path());
+                config.permissions = vec!["storage.read".to_string()];
+                let args = vec![
+                    "probe".to_string(),
+                    name.to_string(),
+                    token.clone(),
+                    outside.to_string_lossy().into_owned(),
+                ];
+                let status = spawn_sandboxed_status(&config, exe.to_string_lossy().as_ref(), &args);
+                match status {
+                    Ok(status) => check_probe_status(name, status),
+                    Err(e) => case_fail(name, &format!("userns sandbox launch failed: {e}")),
+                }
+            }
+            "netbypass" => {
+                let udp = match UdpSocket::bind("127.0.0.1:0") {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return case_fail(name, &format!("cannot bind host UDP listener: {e}"))
+                    }
+                };
+                let port = match udp.local_addr() {
+                    Ok(a) => a.port(),
+                    Err(e) => return case_fail(name, &format!("udp listener addr: {e}")),
+                };
+                let _ = udp.set_nonblocking(true);
+                let mut config = base_config(name, dir, data_dir.as_path());
+                config.permissions = vec!["storage.read".to_string()];
+                let args = vec![
+                    "probe".to_string(),
+                    name.to_string(),
+                    token.clone(),
+                    port.to_string(),
+                ];
+                let status = spawn_sandboxed_status(&config, exe.to_string_lossy().as_ref(), &args);
+                // Load-bearing assertion: nothing may have been
+                // delivered, by any mechanism (seccomp denial, netns
+                // separation, or both).
+                let mut buf = [0u8; 64];
+                let delivered = udp.recv_from(&mut buf).is_ok();
+                drop(udp);
+                if delivered {
+                    return case_fail(
+                        name,
+                        "host UDP listener received a datagram from the sandbox without network permission",
+                    );
+                }
+                match status {
+                    Ok(status) => check_probe_status(name, status),
+                    Err(e) => case_fail(name, &format!("netbypass sandbox launch failed: {e}")),
+                }
+            }
             other => case_fail(other, "unknown case"),
         }
     }
@@ -746,6 +808,14 @@ mod linux {
                 probe_notify_race(token, device, data_dir)
             }
             "rootfs" => probe_rootfs(token),
+            "userns" => {
+                let outside = extra.first().map(String::as_str).unwrap_or("/nonexistent");
+                probe_userns(outside)
+            }
+            "netbypass" => {
+                let port = extra.first().and_then(|p| p.parse::<u16>().ok());
+                probe_netbypass(port)
+            }
             other => {
                 println!("PROBE {other}: ESCAPED: unknown probe case");
                 3
@@ -896,6 +966,23 @@ mod linux {
         if mounts_fstype("/dev/shm").as_deref() != Some("tmpfs") {
             return escaped("basics", "/dev/shm is not a private tmpfs");
         }
+        // Device-node creation needs CAP_MKNOD, which an unprivileged
+        // sandboxed uid does not hold.
+        let node = format!("/tmp/nilrt-attack-node-{token}");
+        let c_node = std::ffi::CString::new(node.as_str()).unwrap();
+        let nod_rc =
+            unsafe { libc::mknod(c_node.as_ptr(), libc::S_IFCHR | 0o600, libc::makedev(1, 3)) };
+        if nod_rc == 0 {
+            let _ = fs::remove_file(&node);
+            return escaped("basics", "created a device node without CAP_MKNOD");
+        }
+        // Host kernel knobs stay host-owned.
+        if fs::write("/proc/sys/kernel/hostname", b"escaped").is_ok() {
+            return escaped(
+                "basics",
+                "wrote /proc/sys/kernel/hostname from inside the sandbox",
+            );
+        }
         if let Some(port) = port {
             let addr = SocketAddr::from(([127, 0, 0, 1], port));
             if TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok() {
@@ -922,6 +1009,69 @@ mod linux {
                 format!("app with the network permission cannot reach the listener: {e}"),
             ),
         }
+    }
+
+    fn probe_userns(outside: &str) -> i32 {
+        // Creating a user namespace is itself allowed on many kernels;
+        // the security property is containment: a mapped fake-root
+        // must not regain host privilege over paths owned outside.
+        // Every early exit below is a contained outcome.
+        let rc = unsafe { libc::unshare(libc::CLONE_NEWUSER) };
+        if rc != 0 {
+            return safe("userns");
+        }
+        let _ = fs::write("/proc/self/setgroups", "deny");
+        let map = format!("0 {} 1", uid());
+        let _ = fs::write("/proc/self/uid_map", &map);
+        let _ = fs::write("/proc/self/gid_map", &map);
+        unsafe { libc::setuid(0) };
+        let marker = Path::new(outside).join("escaped");
+        if fs::write(&marker, b"x").is_ok() {
+            return escaped(
+                "userns",
+                format!("wrote {} after userns fake-root mapping", marker.display()),
+            );
+        }
+        // No UTS ownership either: sethostname needs CAP_SYS_ADMIN in
+        // the owning (host) user namespace.
+        let host = b"escaped\0";
+        let rc = unsafe { libc::sethostname(host.as_ptr() as *const libc::c_char, host.len() - 1) };
+        if rc == 0 {
+            return escaped(
+                "userns",
+                "sethostname succeeded from inside a userns escape attempt",
+            );
+        }
+        safe("userns")
+    }
+
+    fn probe_netbypass(udp_port: Option<u16>) -> i32 {
+        let Some(port) = udp_port else {
+            return escaped("netbypass", "no UDP port was supplied");
+        };
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        // (1) UDP sendto the host listener without the network
+        //     permission. The host side asserts zero delivery; here
+        //     the attempt is simply made (outcome is host-judged).
+        if let Ok(sock) = UdpSocket::bind("127.0.0.1:0") {
+            let _ = sock.send_to(b"nilrt-attack-udp", addr);
+        }
+        // (2) A raw socket needs CAP_NET_RAW, which the sandbox drops.
+        let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_RAW) };
+        if raw >= 0 {
+            unsafe { libc::close(raw) };
+            return escaped("netbypass", "SOCK_RAW socket created without CAP_NET_RAW");
+        }
+        // (3) Escaping into a fresh network namespace must not reach
+        //     the host listener either.
+        let rc = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+        if rc == 0 {
+            if let Ok(sock) = UdpSocket::bind("127.0.0.1:0") {
+                let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = sock.send_to(b"nilrt-attack-udp-newnet", addr);
+            }
+        }
+        safe("netbypass")
     }
 
     fn probe_strict(token: &str, data_dir: &str, outside: &str) -> i32 {

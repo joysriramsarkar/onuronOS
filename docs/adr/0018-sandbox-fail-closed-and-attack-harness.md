@@ -93,6 +93,17 @@ hatch.**
   this is correct there; a long-lived supervisor must not reuse the caller.
   Moving to a `clone(CLONE_NEW*)`-based spawn is future work.
 
+## Expansion (2026-12-13): userns + netbypass cases
+
+Two cases added to the harness: `userns` (a userns-mapped fake root
+must not write host-owned paths or own the UTS namespace; creation
+denied outright is also a pass) and `netbypass` (UDP, raw-socket and
+fresh-netns paths must deliver nothing to a host listener when the
+network permission is absent — the host asserts zero delivery,
+mechanism-independent). `basics` gained mknod and `/proc/sys` write
+denials. Devices-cgroup enforcement still does not exist in nilrt
+(no eBPF attach), so no case proves it yet — see Revisit triggers.
+
 ## Revisit triggers
 
 - A per-app user namespace or SELinux `onuron_app` domain becomes the primary

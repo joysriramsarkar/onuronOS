@@ -567,12 +567,17 @@ concluding that a process ignored its signal.
 ### Sandbox: attack it, do not just read it
 
 `runtime/nilrt/src/bin/nilrt-sandbox-attack.rs` + `build/sandbox-attack-test.py`
-(C2, ADR-0018) run six cases from *inside* a real sandbox as root: host PIDs
+(C2, ADR-0018) run eight cases from *inside* a real sandbox as root: host PIDs
 hidden, `/sys` empty, private `/tmp` and `/dev/shm`, old root unreachable at
 `/.nilrt-old-root`, uid/gid drop, seccomp filter mode, read-only root, masked
 device, network denial (plus a granted-network positive control), a non-root
 strict launch that must fail closed, and a `notify-race` case that creates the
-denied device entry only after the mount plan is applied. The harness exits 77
+denied device entry only after the mount plan is applied. Two more landed
+2026-12-13: `userns` (a mapped fake-root must not write host-owned paths or
+take UTS ownership) and `netbypass` (UDP, raw-socket and new-netns paths must
+deliver nothing to a host listener without the network permission; the host
+asserts zero delivery mechanism-independently); mknod and `/proc/sys` write
+denials are folded into `basics`. The harness exits 77
 when not root, so CI runs it under `sudo`; never treat a SKIP as a pass.
 
 It found four bugs that reading the code missed. Three were fail-open; the
