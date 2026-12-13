@@ -25,6 +25,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use super::input::{Device, InputState, KeyInput, PointerInput, TouchInput};
 use super::protocol::*;
@@ -267,8 +268,15 @@ struct Client {
     pools: HashMap<u32, Arc<ShmPool>>,
     /// Buffers: object id -> (pool id, layout, format).
     buffers: HashMap<u32, (u32, BufferLayout, u32)>,
-    /// Frame callbacks awaiting completion, keyed by callback object id.
-    callbacks: Vec<u32>,
+    /// Frame callbacks awaiting completion: (callback object id,
+    /// refresh deadline). Completed on commit (existing path) or by
+    /// the session loop's read timeout once the deadline passes —
+    /// a client that requests a frame *before* committing (the
+    /// usual vsync-throttle pattern) must not wait for its own
+    /// commit to learn it may draw.
+    callbacks: Vec<(u32, Instant)>,
+    /// Next output-refresh boundary for frame-callback deadlines.
+    next_frame_at: Instant,
     /// Objects created through `wl_registry.bind`, so we can tell the client
     /// which globals it bound.
     bound: Vec<(u32, String)>,
@@ -643,6 +651,7 @@ impl WaylandServer {
                 pools: HashMap::new(),
                 buffers: HashMap::new(),
                 callbacks: Vec::new(),
+                next_frame_at: Instant::now(),
                 bound: Vec::new(),
                 xdg_surfaces: HashMap::new(),
                 xdg_toplevels: HashMap::new(),
@@ -1313,7 +1322,46 @@ impl Drop for WaylandServer {
     }
 }
 
+/// Frame-callback timestamp: monotonic milliseconds since process
+/// start, truncated to the protocol's u32 (clients compute deltas
+/// modulo 2^32). Instant-based so wall-clock jumps cannot corrupt
+/// frame timing.
+fn monotonic_ms() -> u32 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u32
+}
+
+/// Refresh period for frame-callback deadlines (0/unset = 60 Hz).
+fn frame_period(refresh_mhz: i32) -> Duration {
+    let hz = ((refresh_mhz.max(0) + 500) / 1000).max(1) as u64;
+    Duration::from_micros(1_000_000 / hz)
+}
+
 impl Client {
+    /// Complete frame callbacks whose refresh deadline has passed,
+    /// without requiring a commit from the client. The commit path
+    /// drains all pending callbacks; this timer path covers clients
+    /// that request a frame before committing (vsync throttling).
+    fn emit_due_frame_callbacks(&mut self) -> Result<(), ProtocolError> {
+        let now = Instant::now();
+        let mut due: Vec<u32> = Vec::new();
+        let mut i = 0;
+        while i < self.callbacks.len() {
+            if self.callbacks[i].1 <= now {
+                due.push(self.callbacks[i].0);
+                self.callbacks.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        for cb in due {
+            self.emit(callback_done_event(cb, monotonic_ms()))?;
+            self.emit(delete_id_event(1, cb))?;
+            self.objects.remove(&cb);
+        }
+        Ok(())
+    }
+
     /// Build the error for a failed write.
     fn transport_err(&self, e: io::Error) -> ProtocolError {
         ProtocolError {
@@ -1389,11 +1437,32 @@ impl Client {
         let mut protocol_error: Option<ProtocolError> = None;
 
         'session: while running.load(Ordering::SeqCst) {
+            // Wake at the earliest frame-callback deadline so due
+            // callbacks complete even without further requests.
+            let timeout = self.callbacks.iter().map(|(_, d)| *d).min().map(|d| {
+                let now = Instant::now();
+                if d > now {
+                    d - now
+                } else {
+                    Duration::from_millis(1)
+                }
+            });
+            let _ = self.stream.set_read_timeout(timeout);
             let mut fds = Vec::new();
             let n = match recv_with_fds(&self.stream, &mut buf, &mut fds) {
                 Ok(0) => break, // clean disconnect
                 Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if e.kind() == io::ErrorKind::Interrupted
+                        || e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    if let Err(pe) = self.emit_due_frame_callbacks() {
+                        protocol_error = Some(pe);
+                        break 'session;
+                    }
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             pending.extend_from_slice(&buf[..n]);
@@ -1487,6 +1556,13 @@ impl Client {
                 if wake_pending {
                     wake.signal();
                 }
+            }
+
+            // Deadlines may have passed while processing the batch
+            // above; complete those callbacks before blocking again.
+            if let Err(e) = self.emit_due_frame_callbacks() {
+                protocol_error = Some(e);
+                break 'session;
             }
 
             // Descriptors without a corresponding complete message cannot be
@@ -1584,7 +1660,14 @@ impl Client {
                 self.surfaces.insert(id, SurfaceState::default());
                 // Tell the client which output it is on and what scale to use,
                 // which real clients wait for before attaching a buffer.
-                self.emit(surface_enter_event(id, self.output_object_id()))?;
+                // Only when an output is actually bound: enter(0) would
+                // name a nonexistent object, and clients that bind the
+                // output after creating surfaces get their enter then
+                // (see the wl_output bind path).
+                let output_id = self.output_object_id();
+                if output_id != 0 {
+                    self.emit(surface_enter_event(id, output_id))?;
+                }
                 Ok(())
             }
             (ObjectKind::Compositor, compositor_req::CREATE_REGION) => {
@@ -1645,7 +1728,21 @@ impl Client {
             (ObjectKind::Surface, surface_req::FRAME) => {
                 let cb = req.args[0].as_u32().unwrap();
                 self.objects.insert(cb, ObjectKind::Callback);
-                self.callbacks.push(cb);
+                // Deadline at the next output-refresh boundary after
+                // the request. The session loop completes due
+                // callbacks on its read timeout even if this client
+                // has not committed yet (vsync-throttle pattern):
+                // tying completion to commit alone deadlocks such
+                // clients (measured: Waydroid hwcomposer never
+                // commits a first frame through this server).
+                let period = frame_period(output.refresh_mhz);
+                let now = Instant::now();
+                if now >= self.next_frame_at {
+                    self.next_frame_at = now + period;
+                }
+                let deadline = self.next_frame_at;
+                self.next_frame_at += period;
+                self.callbacks.push((cb, deadline));
                 Ok(())
             }
             (ObjectKind::Surface, surface_req::SET_OPAQUE_REGION)
@@ -2655,6 +2752,14 @@ impl Client {
                     self.emit(output_scale_event(new_id, 1))?;
                 }
                 self.emit(output_done_event(new_id))?;
+                // Surfaces created before this bind have not had an
+                // enter event yet (creation only emits one when an
+                // output is already bound); deliver it now so clients
+                // gating first attach on enter are not stuck.
+                let existing: Vec<u32> = self.surfaces.keys().copied().collect();
+                for surface_id in existing {
+                    self.emit(surface_enter_event(surface_id, new_id))?;
+                }
             }
             _ => {}
         }
@@ -2966,8 +3071,8 @@ impl Client {
 
         // Complete any frame callbacks requested on this surface.
         let callbacks = std::mem::take(&mut self.callbacks);
-        for cb in callbacks {
-            self.emit(callback_done_event(cb, self.serial))?;
+        for (cb, _deadline) in callbacks {
+            self.emit(callback_done_event(cb, monotonic_ms()))?;
             self.emit(delete_id_event(1, cb))?;
             self.objects.remove(&cb);
         }
@@ -4043,6 +4148,83 @@ mod tests {
     }
 
     #[test]
+    fn frame_callback_completes_without_commit() {
+        let path = temp_socket("framecb");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+
+        let mut client = TestClient::connect(&path);
+        let (compositor, _wm_base) = bind_compositor_and_xdg(&mut client);
+        create_surface(&mut client, compositor, 5);
+
+        // Request a frame callback but never commit: a vsync-throttled
+        // client waits for this done before drawing its first frame,
+        // so completion must not depend on a commit arriving first
+        // (measured stall: Waydroid hwcomposer under this server).
+        let started = Instant::now();
+        let mut e = wire::Encoder::begin(5, surface_req::FRAME);
+        e.put_new_id(6);
+        client.send(e);
+        let (obj, op, body) = recv_until(&mut client, |o, p, _| o == 6 && p == callback_ev::DONE);
+        assert_eq!((obj, op), (6, callback_ev::DONE));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "frame callback took {:?}",
+            started.elapsed()
+        );
+        let args = wire::decode_body("u", &body, &[]).unwrap();
+        assert!(args[0].as_u32().is_some());
+        let (obj, op, _) = recv_until(&mut client, |o, p, _| o == 1 && p == display_ev::DELETE_ID);
+        assert_eq!((obj, op), (1, display_ev::DELETE_ID));
+
+        // The connection is still usable afterwards.
+        let mut e = wire::Encoder::begin(1, display_req::SYNC);
+        e.put_new_id(7);
+        client.send(e);
+        let _ = client.recv("u");
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn surface_created_before_output_bind_gets_enter_on_bind() {
+        let path = temp_socket("enterlate");
+        let server = spawn_server(path.clone(), OutputInfo::default());
+
+        let mut client = TestClient::connect(&path);
+        let globals = drain_globals(&mut client, 2);
+        let compositor = globals
+            .iter()
+            .find(|g| g.interface == WL_COMPOSITOR)
+            .expect("wl_compositor global")
+            .name;
+        let output = globals
+            .iter()
+            .find(|g| g.interface == WL_OUTPUT)
+            .expect("wl_output global")
+            .name;
+        send_bind(
+            &mut client,
+            2,
+            compositor,
+            WL_COMPOSITOR,
+            VERSION_COMPOSITOR,
+            3,
+        );
+        // Surface first, output second: no enter(0) may be emitted at
+        // creation (0 is not a bound output object).
+        create_surface(&mut client, 3, 5);
+        send_bind(&mut client, 2, output, WL_OUTPUT, VERSION_OUTPUT, 6);
+        // Output bind emits geometry/mode/scale/done on 6, then the
+        // deferred enter for the pre-existing surface 5.
+        let (obj, op, body) = recv_until(&mut client, |o, p, _| o == 5 && p == surface_ev::ENTER);
+        assert_eq!((obj, op), (5, surface_ev::ENTER));
+        let args = wire::decode_body("o", &body, &[]).unwrap();
+        assert_eq!(args[0].as_u32(), Some(6));
+
+        server.shutdown();
+    }
+
+    #[test]
     fn server_rejects_a_buffer_that_exceeds_its_pool() {
         let path = temp_socket("badbuf");
         let server = spawn_server(path.clone(), OutputInfo::default());
@@ -4311,6 +4493,7 @@ mod tests {
             pools: HashMap::new(),
             buffers: HashMap::new(),
             callbacks: Vec::new(),
+            next_frame_at: Instant::now(),
             bound: Vec::new(),
             xdg_surfaces: HashMap::new(),
             xdg_toplevels: HashMap::new(),

@@ -15,6 +15,8 @@
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::drm_uapi::*;
 use crate::ioctl::{io, ioctl, ioctl_noarg, iowr};
@@ -137,7 +139,7 @@ impl std::fmt::Debug for DumbBuffer {
 }
 
 /// A discovered display pipeline: which connector is lit and by which CRTC.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct DisplayInfo {
     pub connector_id: u32,
     pub connector_type: u32,
@@ -145,8 +147,33 @@ pub struct DisplayInfo {
     pub encoder_id: u32,
     pub mode: DrmMode,
     pub mode_name: String,
+    /// The connector's own enumerated modeinfo, kept verbatim:
+    /// SETCRTC validates timings, and a reconstruction with zeroed
+    /// clock/htotal/vtotal is rejected EINVAL (measured on VKMS).
+    pub modeinfo: drm_mode_modeinfo,
     pub preferred: bool,
 }
+
+/// Equality over the identifying fields; `modeinfo` is a C-ABI struct
+/// without `PartialEq`, so its geometry/refresh/clock participate
+/// instead of the whole value.
+impl PartialEq for DisplayInfo {
+    fn eq(&self, other: &Self) -> bool {
+        self.connector_id == other.connector_id
+            && self.connector_type == other.connector_type
+            && self.crtc_id == other.crtc_id
+            && self.encoder_id == other.encoder_id
+            && self.mode == other.mode
+            && self.mode_name == other.mode_name
+            && self.modeinfo.hdisplay == other.modeinfo.hdisplay
+            && self.modeinfo.vdisplay == other.modeinfo.vdisplay
+            && self.modeinfo.vrefresh == other.modeinfo.vrefresh
+            && self.modeinfo.clock == other.modeinfo.clock
+            && self.preferred == other.preferred
+    }
+}
+
+impl Eq for DisplayInfo {}
 
 /// Which backend a `DrmDevice` ended up on. Reported honestly so callers can
 /// tell a real panel from the offscreen fallback.
@@ -190,6 +217,10 @@ pub struct DrmDevice {
     is_hardware: bool,
     file: Option<File>,
     display: Option<DisplayInfo>,
+    /// Monotonic page-flip sequence used as `user_data`. fb_id alone
+    /// repeats every buffer cycle, letting a stale completion event
+    /// satisfy a later flip; a per-flip sequence cannot.
+    flip_seq: AtomicU64,
 }
 
 impl DrmDevice {
@@ -234,6 +265,7 @@ impl DrmDevice {
             is_hardware: true,
             file: Some(file),
             display: Some(display),
+            flip_seq: AtomicU64::new(0),
         })
     }
 
@@ -268,6 +300,7 @@ impl DrmDevice {
             is_hardware: false,
             file: None,
             display: None,
+            flip_seq: AtomicU64::new(0),
         }
     }
 
@@ -463,7 +496,10 @@ impl DrmDevice {
             x: 0,
             y: 0,
             mode_valid: 1,
-            mode: mode_to_uapi(&display.mode, &display.mode_name),
+            // The connector's own enumerated modeinfo, verbatim:
+            // rebuilding timings from width/height/refresh zeroes
+            // clock/htotal/vtotal and the kernel rejects it EINVAL.
+            mode: display.modeinfo,
             ..Default::default()
         };
         ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &mut crtc)
@@ -488,17 +524,30 @@ impl DrmDevice {
         let fd = self.fd().ok_or("device is not open")?;
         let display = self.display.as_ref().ok_or("no display discovered")?;
 
+        // Per-flip sequence as user_data: fb_id repeats every buffer
+        // cycle, so a stale completion could satisfy a later flip.
+        let seq = self.flip_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let mut flip = drm_mode_crtc_page_flip {
             crtc_id: display.crtc_id,
             fb_id,
             flags: DRM_MODE_PAGE_FLIP_EVENT,
             reserved: 0,
-            user_data: fb_id as u64,
+            user_data: seq,
         };
         ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP, &mut flip)
             .map_err(|e| format!("PAGE_FLIP crtc={} fb={fb_id}: {e}", display.crtc_id))?;
 
-        wait_for_flip_event(fd, fb_id as u64)
+        // Bound the wait: ~3 refresh periods (50–250 ms). A missing
+        // event (unprogrammed CRTC, wedged driver) must surface as an
+        // error the presenter logs and survives, not a forever-block
+        // in read() that wedges the compositor loop (measured: only
+        // 3 frames presented in a 900 s Android guest window).
+        let hz = display.mode.refresh_rate_hz.max(1) as u64;
+        let period = Duration::from_micros(1_000_000 / hz);
+        let timeout = (period * 3)
+            .max(Duration::from_millis(50))
+            .min(Duration::from_millis(250));
+        wait_for_flip_event(fd, seq, timeout)
     }
 
     /// Release a buffer's kernel resources. Called by `Drop`; public so tests
@@ -813,6 +862,7 @@ fn select_display(
                 refresh_rate_hz: chosen.vrefresh,
             },
             mode_name: chosen.name_str(),
+            modeinfo: chosen,
             preferred: chosen.type_ & DRM_MODE_TYPE_PREFERRED != 0,
         });
     }
@@ -896,30 +946,58 @@ fn choose_mode(modes: &[drm_mode_modeinfo], preferred: Option<DrmMode>) -> drm_m
     *modes.iter().max_by_key(|m| m.pixels()).unwrap_or(&modes[0])
 }
 
-fn mode_to_uapi(mode: &DrmMode, name: &str) -> drm_mode_modeinfo {
-    let mut info = drm_mode_modeinfo {
-        hdisplay: mode.width as u16,
-        vdisplay: mode.height as u16,
-        vrefresh: mode.refresh_rate_hz,
-        type_: DRM_MODE_TYPE_DRIVER,
-        ..Default::default()
-    };
-    let bytes = name.as_bytes();
-    let n = bytes.len().min(DRM_DISPLAY_MODE_LEN - 1);
-    info.name[..n].copy_from_slice(&bytes[..n]);
-    info
-}
+// NOTE: there is deliberately no modeinfo reconstruction helper.
+// SETCRTC must use the connector's own enumerated modeinfo
+// (DisplayInfo::modeinfo); synthesizing one from width/height/
+// refresh zeroes clock/htotal/vtotal and the kernel rejects it
+// EINVAL (measured on VKMS).
 
-/// Block until the kernel reports the flip for `user_data` complete.
+/// Wait until the kernel reports the flip for `user_data` complete,
+/// bounded by `timeout`.
 ///
 /// `drm_event_vblank` is 32 bytes on a 64-bit kernel; the read is sized to that
 /// and the event list is walked by `length` because one `read` can return
-/// several concatenated events.
+/// several concatenated events. Polling with a deadline replaces the
+/// old unbounded blocking read: a flip whose event never arrives
+/// (unprogrammed CRTC, wedged driver) now errors within `timeout`
+/// instead of wedging the caller (the compositor loop) forever.
 #[cfg(target_os = "linux")]
-fn wait_for_flip_event(fd: RawFd, user_data: u64) -> Result<(), String> {
+fn wait_for_flip_event(fd: RawFd, user_data: u64, timeout: Duration) -> Result<(), String> {
     const EVENT_SIZE: usize = 32;
     let mut buf = [0u8; EVENT_SIZE * 4];
+    let deadline = Instant::now() + timeout;
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "flip event timeout after {timeout:?} (user_data={user_data})"
+            ));
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let r = unsafe {
+            libc::poll(
+                &mut pfd,
+                1,
+                remaining.as_millis().min(i32::MAX as u128) as libc::c_int,
+            )
+        };
+        if r < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(format!("polling for flip event: {err}"));
+        }
+        if r == 0 {
+            continue; // deadline check at loop top reports the timeout
+        }
+        if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(format!("flip event fd error (revents={:#x})", pfd.revents));
+        }
         let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
@@ -948,7 +1026,7 @@ fn wait_for_flip_event(fd: RawFd, user_data: u64) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn wait_for_flip_event(_fd: RawFd, _user_data: u64) -> Result<(), String> {
+fn wait_for_flip_event(_fd: RawFd, _user_data: u64, _timeout: Duration) -> Result<(), String> {
     Err("page flip events require Linux".to_string())
 }
 
@@ -1124,21 +1202,6 @@ mod tests {
         // With no preferred mode, the largest is chosen.
         let no_pref = vec![small, large];
         assert_eq!(choose_mode(&no_pref, None).hdisplay, 1440);
-    }
-
-    #[test]
-    fn mode_to_uapi_carries_geometry_and_name() {
-        let mode = DrmMode {
-            width: 1080,
-            height: 2400,
-            refresh_rate_hz: 90,
-        };
-        let u = mode_to_uapi(&mode, "1080x2400");
-        assert_eq!(u.hdisplay, 1080);
-        assert_eq!(u.vdisplay, 2400);
-        assert_eq!(u.vrefresh, 90);
-        assert_eq!(u.name_str(), "1080x2400");
-        assert_eq!(u.type_, DRM_MODE_TYPE_DRIVER);
     }
 
     #[test]
