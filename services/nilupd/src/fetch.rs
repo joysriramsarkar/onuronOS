@@ -780,6 +780,7 @@ mod tests {
             directories,
             signature_hex: None,
             public_key_hex: None,
+            boot_content_digest: None,
         };
         sign_payload(&mut manifest, sk);
         (serde_json::to_vec(&manifest).unwrap(), bodies)

@@ -154,6 +154,13 @@ pub struct SlotMeta {
     /// default.
     #[serde(default = "default_payload_format_version")]
     pub payload_format_version: u32,
+    /// Boot content digest recorded at apply time (ADR-0046 slice 2).
+    /// Payload slots always record it (boot-manifest algorithm over
+    /// the committed tree); legacy slots and image slots leave it
+    /// `None`. Skipped in serialization when `None` so pre-slice
+    /// metadata keeps its exact bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_content_digest: Option<String>,
 }
 
 fn default_payload_format_version() -> u32 {
@@ -725,6 +732,7 @@ pub fn initialize_install_root(
         format: "image".into(),
         tree: String::new(),
         payload_format_version: 1,
+        boot_content_digest: None,
     };
     write_file_atomic(
         &slot_meta_path(install_root, "A"),
@@ -869,6 +877,7 @@ fn commit_prepared(
         format: "image".into(),
         tree: String::new(),
         payload_format_version: 1,
+        boot_content_digest: None,
     };
     write_file_atomic(
         &slot_meta_path(install_root, &target),

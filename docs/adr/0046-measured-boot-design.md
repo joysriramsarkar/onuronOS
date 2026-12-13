@@ -94,3 +94,22 @@ Implemented as designed, with two concrete choices:
   derivation as the release-signing tests); no real release key
   exists yet, and the success log line says "tamper evidence", never
   "verified boot".
+- **Slice 2a (2026-12-13, payload-slot binding):** `PayloadManifest`
+  carries an optional signed `boot_content_digest` (skipped in
+  canonical bytes when absent, so pre-slice signatures still
+  verify). `nilupd` computes the boot-manifest content digest over
+  the staged tree at commit (same algorithm as nilinit and the
+  python builder — three implementations, one spec, pinned by unit
+  tests on each side), refuses the commit when the signed digest
+  disagrees, and records the computed digest in slot metadata.
+  Payload rollback (`verify_slot_tree`) re-computes and refuses
+  divergence, so a slot whose recorded boot digest no longer
+  matches its tree cannot be rolled back to. `mkinitramfs` records
+  the digest in the release `manifest.json` when a boot manifest
+  is embedded. Still open: check-release cross-verification
+  against the embedded manifest, image-slot binding (record-only
+  today), and the QEMU downgraded-slot harness case (refusal is
+  unit-proven). This remains tamper evidence against tree/metadata
+  divergence, not a hardware root — slot metadata itself is
+  unsigned; binding a slot to the *running* verified digest needs
+  the TPM/hardware slice.

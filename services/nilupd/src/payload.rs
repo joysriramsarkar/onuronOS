@@ -192,6 +192,12 @@ pub struct PayloadManifest {
     /// Hex Ed25519 publisher key; must be in the local trust store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key_hex: Option<String>,
+    /// Boot content digest (ADR-0046 slice 2): the boot-manifest
+    /// content digest over this payload's tree, covered by the
+    /// signature when present. Skipped in canonical bytes when
+    /// `None` so pre-slice manifests keep their exact signed bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_content_digest: Option<String>,
 }
 
 impl PayloadManifest {
@@ -377,6 +383,13 @@ fn validate_payload_manifest(manifest: &PayloadManifest) -> Result<(), String> {
             "Unsupported payload format version {} (this updater understands 1..={PAYLOAD_FORMAT_VERSION})",
             manifest.format_version
         ));
+    }
+    if let Some(digest) = &manifest.boot_content_digest {
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "Payload boot content digest '{digest}' is not a SHA-256 hex digest"
+            ));
+        }
     }
     if !SLOTS.contains(&manifest.target_slot.as_str()) {
         return Err(format!(
@@ -564,6 +577,78 @@ fn require_declared_ancestors(
 /// the device would reject.
 pub fn validate_payload(manifest: &PayloadManifest) -> Result<(), String> {
     validate_payload_manifest(manifest)
+}
+
+/// Top-level directories the boot-manifest digest never measures
+/// (mirrors `EXCLUDED_TOPDIRS` in nilinit's `boot_manifest.rs`).
+const BOOT_DIGEST_EXCLUDED_TOPDIRS: &[&str] = &["proc", "sys", "dev", "run", "tmp", "data", "root"];
+/// Boot-manifest files inside the tree, never measured.
+const BOOT_DIGEST_MANIFEST_REL: &str = "etc/nilos/boot-manifest.json";
+const BOOT_DIGEST_SIG_REL: &str = "etc/nilos/boot-manifest.sig";
+
+/// Content digest over a payload tree with the exact boot-manifest
+/// algorithm (ADR-0046 slice 1): sorted relative paths, `D <rel>`
+/// dirs, `F <rel> <size> <sha256>` files, `L <rel> <target>`
+/// symlinks; excluded top-level dirs and the boot-manifest files
+/// themselves are skipped. Must stay byte-identical to
+/// `nilinit::boot_manifest::content_digest` and to
+/// `boot_content_digest` in `build/mkinitramfs.py` — the digest
+/// nilinit verifies at boot is the digest recorded here at apply
+/// (ADR-0046 slice 2), so the three implementations are one spec.
+pub fn boot_content_digest(tree: &Path) -> Result<String, String> {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    collect_boot_digest(tree, "", &mut entries)?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let joined: String = entries.into_iter().map(|(_, line)| line).collect();
+    Ok(compute_sha256(joined.as_bytes()))
+}
+
+fn collect_boot_digest(
+    root: &Path,
+    rel: &str,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    let dir = if rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
+    let read = std::fs::read_dir(&dir).map_err(|e| format!("read_dir {rel}: {e}"))?;
+    let mut names: Vec<String> = read
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect();
+    names.sort();
+    for name in names {
+        let child = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
+        if rel.is_empty() && BOOT_DIGEST_EXCLUDED_TOPDIRS.contains(&name.as_str()) {
+            continue;
+        }
+        if child == BOOT_DIGEST_MANIFEST_REL || child == BOOT_DIGEST_SIG_REL {
+            continue;
+        }
+        let path = root.join(&child);
+        let md = std::fs::symlink_metadata(&path).map_err(|e| format!("stat {child}: {e}"))?;
+        let ft = md.file_type();
+        if ft.is_symlink() {
+            let target = std::fs::read_link(&path)
+                .map_err(|e| format!("readlink {child}: {e}"))?
+                .to_string_lossy()
+                .into_owned();
+            out.push((child.clone(), format!("L {child} {target}\n")));
+        } else if ft.is_dir() {
+            out.push((child.clone(), format!("D {child}\n")));
+            collect_boot_digest(root, &child, out)?;
+        } else if ft.is_file() {
+            let (sha, size) = hash_file(&path).map_err(|e| format!("hash {child}: {e}"))?;
+            out.push((child.clone(), format!("F {child} {size} {sha}\n")));
+        }
+        // Other types are not measured content — same exclusion as nilinit.
+    }
+    Ok(())
 }
 
 // ── Digests ─────────────────────────────────────────────────────────────────
@@ -1506,6 +1591,20 @@ fn commit_payload(
         ));
     }
 
+    // Boot-digest binding (ADR-0046 slice 2): the committed tree must
+    // hash (boot-manifest algorithm) to the digest the signed
+    // manifest records, when it records one. The computed digest is
+    // stored in slot metadata either way, so rollback re-verifies
+    // the exact digest nilinit will check at boot.
+    let computed_boot_digest = boot_content_digest(&final_tree)?;
+    if let Some(expected) = &manifest.boot_content_digest {
+        if expected != &computed_boot_digest {
+            return Err(format!(
+                "Payload boot content digest mismatch: signed manifest records {expected}, staged tree hashes to {computed_boot_digest}"
+            ));
+        }
+    }
+
     let meta = SlotMeta {
         version: manifest.version.clone(),
         image_sha256: tree_digest.to_string(),
@@ -1514,6 +1613,7 @@ fn commit_payload(
         format: "payload".into(),
         tree: format!("{TREES_DIR}/{tree_id}"),
         payload_format_version: manifest.format_version,
+        boot_content_digest: Some(computed_boot_digest),
     };
     write_file_atomic(
         &slot_meta_path(install_root, &target),
@@ -1589,6 +1689,18 @@ pub(crate) fn verify_slot_tree(install_root: &Path, slot: &str) -> Result<SlotMe
         return Err(format!(
             "Slot {slot} payload tree does not match its recorded digest; refusing to use it"
         ));
+    }
+    // Boot-digest binding (ADR-0046 slice 2): a slot applied since the
+    // binding landed must still hash to the boot digest recorded at
+    // commit. Legacy slots without one keep the tree-digest check above.
+    if let Some(expected) = &meta.boot_content_digest {
+        let actual = boot_content_digest(&tree)
+            .map_err(|e| format!("Slot {slot} payload tree boot digest unreadable: {e}"))?;
+        if &actual != expected {
+            return Err(format!(
+                "Slot {slot} payload tree boot digest does not match its recorded digest; refusing to use it"
+            ));
+        }
     }
     Ok(meta)
 }
@@ -1795,6 +1907,7 @@ mod tests {
             directories,
             signature_hex: None,
             public_key_hex: None,
+            boot_content_digest: None,
         };
         sign_payload(&mut manifest, signer);
         write_manifest(dir, &manifest);
@@ -2070,6 +2183,115 @@ mod tests {
         );
     }
 
+    #[test]
+    fn boot_content_digest_matches_the_boot_manifest_algorithm() {
+        let dir = std::env::temp_dir().join(format!("nilupd_bootdigest_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("etc/nilos")).unwrap();
+        std::fs::create_dir_all(dir.join("proc")).unwrap();
+        std::fs::write(dir.join("etc/os-release"), b"abc").unwrap();
+        std::fs::write(dir.join("etc/nilos/boot-manifest.json"), b"{}").unwrap();
+        std::fs::write(dir.join("proc/junk"), b"ignored").unwrap();
+
+        // Sorted relpaths; excluded topdir and boot-manifest files skipped.
+        let lines = format!(
+            "D etc\nD etc/nilos\nF etc/os-release 3 {}\n",
+            compute_sha256(b"abc")
+        );
+        let digest = boot_content_digest(&dir).unwrap();
+        assert_eq!(digest, compute_sha256(lines.as_bytes()));
+        assert_eq!(boot_content_digest(&dir).unwrap(), digest);
+        std::fs::write(dir.join("etc/os-release"), b"abd").unwrap();
+        assert_ne!(boot_content_digest(&dir).unwrap(), digest);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_refuses_a_signed_boot_digest_that_disagrees_with_the_tree() {
+        let fx = fixture("bootdigest-mismatch");
+        let payload = fx.root.join("payload");
+        let mut manifest = make_payload(
+            &payload,
+            &fx.signer,
+            "B",
+            &compute_sha256(&fx.initial),
+            1,
+            SAMPLE_FILES,
+        );
+        manifest.boot_content_digest = Some("0".repeat(64));
+        sign_payload(&mut manifest, &fx.signer);
+        write_manifest(&payload, &manifest);
+
+        let err = apply(&payload, &fx.install, &fx.keys).unwrap_err();
+        assert!(
+            err.contains("boot content digest mismatch"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(active(&fx), "A");
+    }
+
+    #[test]
+    fn correct_boot_digest_is_recorded_and_rollback_reverifies_it() {
+        let fx = fixture("bootdigest-recorded");
+        let payload = fx.root.join("payload");
+        let mut manifest = make_payload(
+            &payload,
+            &fx.signer,
+            "B",
+            &compute_sha256(&fx.initial),
+            1,
+            SAMPLE_FILES,
+        );
+        // The staged tree is files/ copied to its root, so the digest
+        // over files/ pre-apply equals the digest over the tree.
+        let expected = boot_content_digest(&payload.join(PAYLOAD_FILES_DIR)).unwrap();
+        manifest.boot_content_digest = Some(expected.clone());
+        sign_payload(&mut manifest, &fx.signer);
+        write_manifest(&payload, &manifest);
+        apply_ok(&fx, &payload);
+
+        let meta = read_slot_meta(&fx.install, "B").unwrap();
+        assert_eq!(meta.boot_content_digest.as_deref(), Some(expected.as_str()));
+
+        // Roll back to A, then diverge B's recorded boot digest: the
+        // rollback must refuse even though the tree itself is intact.
+        rollback(&fx.install).unwrap();
+        assert_eq!(active(&fx), "A");
+        let mut meta = read_slot_meta(&fx.install, "B").unwrap();
+        meta.boot_content_digest = Some("f".repeat(64));
+        write_file_atomic(
+            &slot_meta_path(&fx.install, "B"),
+            &serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+        let err = rollback(&fx.install).unwrap_err();
+        assert!(
+            err.contains("boot digest does not match"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(active(&fx), "A");
+    }
+
+    #[test]
+    fn malformed_boot_content_digest_fails_validation() {
+        let fx = fixture("bootdigest-malformed");
+        let payload = fx.root.join("payload");
+        let mut manifest = make_payload(
+            &payload,
+            &fx.signer,
+            "B",
+            &compute_sha256(&fx.initial),
+            1,
+            SAMPLE_FILES,
+        );
+        manifest.boot_content_digest = Some("xyz".to_string());
+        let err = validate_payload(&manifest).unwrap_err();
+        assert!(
+            err.contains("boot content digest"),
+            "unexpected error: {err}"
+        );
+    }
+
     // ── rejection paths ────────────────────────────────────────────────────
 
     #[test]
@@ -2333,6 +2555,7 @@ mod tests {
                 directories: Vec::new(),
                 signature_hex: None,
                 public_key_hex: None,
+                boot_content_digest: None,
             };
             sign_payload(&mut manifest, &fx.signer);
             write_manifest(&payload, &manifest);
@@ -2382,6 +2605,7 @@ mod tests {
             directories: Vec::new(),
             signature_hex: None,
             public_key_hex: None,
+            boot_content_digest: None,
         };
         sign_payload(&mut manifest, &fx.signer);
         write_manifest(&payload, &manifest);
@@ -2689,6 +2913,7 @@ mod tests {
             directories: Vec::new(),
             signature_hex: None,
             public_key_hex: None,
+            boot_content_digest: None,
         };
         let base = manifest_tree_digest(&manifest).unwrap();
 
@@ -2725,6 +2950,7 @@ mod tests {
             directories: Vec::new(),
             signature_hex: None,
             public_key_hex: None,
+            boot_content_digest: None,
         };
         let base = manifest_tree_digest(&manifest).unwrap();
         manifest.files[0].mode = 0o755;
@@ -2756,6 +2982,7 @@ mod tests {
             directories,
             signature_hex: None,
             public_key_hex: None,
+            boot_content_digest: None,
         }
     }
 
