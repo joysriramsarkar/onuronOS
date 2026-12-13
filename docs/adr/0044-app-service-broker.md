@@ -148,3 +148,15 @@ silently acting as the authorization layer, contradicting the C1 design
 - Boot gate: granted launch posts while claiming "system"; the gate
   asserts notifyd's banner shows `[org.onuron.appcheck]` exactly once
   (attribution won, denied launch posted nothing), still zero AVCs.
+
+## Amendment 2026-12-12 (3) — fourth slice: `dns.resolve`, read-only
+
+- **Fourth row:** `dns.resolve` → `dnsd` at `/run/nilos/dns.sock`
+  (same three layers; SELinux target `dnsd_t`, the self-bound daemon
+  domain). Read-only like the first two rows: broker peers may
+  `DnsResolve`/`DnsStats` but `DnsInsertCache` is refused daemon-side
+  — an app must not poison the shared resolver cache other clients
+  trust. This row also lands the reusable basis-aware serve path
+  (`nilsd::ipc::serve_for`, handler receives `(frame, is_broker_peer)`)
+  so future rows no longer copy powerd/netd's hand-rolled accept
+  loops; `serve`/`serve_with_policy` delegate to it unchanged.

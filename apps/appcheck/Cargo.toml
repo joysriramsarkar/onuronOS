@@ -9,6 +9,7 @@ license = "AGPL-3.0-or-later"
 nilpower = { path = "../../runtime/nilpower" }
 nilnet = { path = "../../runtime/nilnet" }
 nilnotify = { path = "../../runtime/nilnotify" }
+nildns = { path = "../../runtime/nildns" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -83,5 +83,20 @@ fn main() {
         println!("APP NOTIFY: denied non-unix platform");
     }
 
+    // Broker probe, fourth row (ADR-0044 amendment 3): with `--dns`,
+    // resolve localhost through dnsd's strict client. Broker peers may
+    // resolve but not insert cache entries (enforced daemon-side); a
+    // granted launch prints `APP DNS: ok ...`, an ungranted one
+    // `APP DNS: denied ...`.
+    if std::env::args().any(|a| a == "--dns") {
+        #[cfg(unix)]
+        match nildns::DnsClient::try_resolve("localhost") {
+            Ok(result) => println!("APP DNS: ok found={} ip={:?}", result.found, result.ip),
+            Err(e) => println!("APP DNS: denied {e}"),
+        }
+        #[cfg(not(unix))]
+        println!("APP DNS: denied non-unix platform");
+    }
+
     println!("APP: done");
 }

@@ -95,6 +95,8 @@ APP_NET_OK = re.compile(r"APP NET: ok\b")
 APP_NET_DENIED = re.compile(r"APP NET: denied\b")
 APP_NOTIFY_OK = re.compile(r"APP NOTIFY: ok\b")
 APP_NOTIFY_DENIED = re.compile(r"APP NOTIFY: denied\b")
+APP_DNS_OK = re.compile(r"APP DNS: ok\b")
+APP_DNS_DENIED = re.compile(r"APP DNS: denied\b")
 # notifyd's own banner line for the probe post. The captured app is the
 # daemon-attributed identity: the app claims "system", the grant file
 # (ADR-0044 amendment 2) must win, so the ONLY legitimate value is the
@@ -213,6 +215,10 @@ def parse_serial(text):
             result["app"]["notify_ok"] = "ok"
         if APP_NOTIFY_DENIED.search(line):
             result["app"]["notify_denied"] = "denied"
+        if APP_DNS_OK.search(line):
+            result["app"]["dns_ok"] = "ok"
+        if APP_DNS_DENIED.search(line):
+            result["app"]["dns_denied"] = "denied"
         banner = NOTIFY_BANNER.search(line)
         if banner:
             result["app"].setdefault("notify_banners", []).append(banner.group(1))
@@ -240,11 +246,15 @@ def summarise_avcs(avcs):
     return sorted(table.items(), key=lambda kv: -kv[1])
 
 
-def run_qemu(qemu, kernel, image, timeout, post_boot=3.0, app_ipc=False):
+def run_qemu(qemu, kernel, image, timeout, post_boot=3.0, app_ipc=False, readiness_ms=None):
     cmdline = (
         "console=ttyS0 panic=1 selinux=1 audit=1 root=/dev/ram0 rootfstype=tmpfs"
         " onuron.selinux_report=1 onuron.shell_ipc_probe=1 onuron.app_probe=1"
         + (" onuron.app_ipc_probe=1" if app_ipc else "")
+        # Slow dev hosts (loaded TCG) can miss nilinit's 10 s device
+        # readiness budget; the override only widens that wait, it does
+        # not weaken any AVC/domain/app assertion. Unset in CI.
+        + (f" onuron.readiness_ms={readiness_ms}" if readiness_ms else "")
         + " onuron.activate=inputd,camerad,telephonyd,btd,nilttsd,nilupd,notifyd,nilimed,nilandroidd"
     )
     cmd = [
@@ -299,6 +309,8 @@ def main(argv=None):
     parser.add_argument("--image", default=DEFAULT_IMAGE, help="packaged initramfs")
     parser.add_argument("--qemu", help="qemu-system-x86_64 binary")
     parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--readiness-ms", type=int, default=None,
+                        help="onuron.readiness_ms override for slow dev hosts (CI default: unset)")
     parser.add_argument("--require-zero-avc", action="store_true",
                         help="fail on any AVC denial (the enforcing gate)")
     parser.add_argument("--require-domains", action="store_true",
@@ -331,6 +343,7 @@ def main(argv=None):
         # The broker probe launches the app twice; give the serial drain room.
         post_boot=15.0 if options.require_app_ipc else 3.0,
         app_ipc=options.require_app_ipc,
+        readiness_ms=options.readiness_ms,
     )
     if options.log:
         with open(options.log, "w", encoding="utf-8") as handle:
@@ -468,6 +481,16 @@ def main(argv=None):
             failures.append(
                 "the ungranted app was not denied by the broker "
                 "(no 'APP NOTIFY: denied' line)"
+            )
+        if app.get("dns_ok") != "ok":
+            failures.append(
+                "the granted app did not complete a broker request to dnsd "
+                "(no 'APP DNS: ok' line)"
+            )
+        if app.get("dns_denied") != "denied":
+            failures.append(
+                "the ungranted app was not denied by the broker "
+                "(no 'APP DNS: denied' line)"
             )
         banners = app.get("notify_banners", [])
         if banners != ["org.onuron.appcheck"]:

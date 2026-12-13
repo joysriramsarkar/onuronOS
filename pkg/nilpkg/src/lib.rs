@@ -268,12 +268,15 @@ pub const ALLOWED_PERMISSIONS: &[&str] = &[
     "wifi",
     "cellular",
     // Broker-gated service sockets (ADR-0044): read-only battery telemetry
-    // via powerd, read-only network state via netd, and notification
-    // posting via notifyd (daemon-attributed to this app). Control
-    // operations (wakelocks, wifi scans) stay unpermissioned for apps.
+    // via powerd, read-only network state via netd, notification
+    // posting via notifyd (daemon-attributed to this app), and DNS
+    // resolution via dnsd (broker peers cannot insert cache entries).
+    // Control operations (wakelocks, wifi scans, cache inserts) stay
+    // unpermissioned for apps.
     "power.read",
     "network.state",
     "notify.post",
+    "dns.resolve",
 ];
 
 pub fn check_compatibility(manifest: &Manifest) -> Result<(), String> {
