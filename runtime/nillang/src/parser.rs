@@ -42,6 +42,9 @@ pub struct Parser<'a> {
     /// `break`/`continue` are only legal when this is non-zero, and a function
     /// body starts at zero so it cannot reach into its caller's loop.
     loop_depth: usize,
+    /// Counter for parser-generated `for` desugaring names (`__for_i_0`, ...),
+    /// so nested loops never share a cursor.
+    for_counter: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -50,6 +53,7 @@ impl<'a> Parser<'a> {
             input,
             pos: 0,
             loop_depth: 0,
+            for_counter: 0,
         }
     }
 
@@ -387,7 +391,9 @@ impl<'a> Parser<'a> {
                 self.next_word();
                 let handler = self.parse_handler()?;
                 handlers.push(handler);
-            } else if word == "func" {
+            } else if word == "func" || word == "fn" {
+                // `fn` is the canonical spelling (the Go implementation);
+                // `func` remains accepted so existing packages keep parsing.
                 self.next_word();
                 let function = self.parse_func()?;
                 functions.push(function);
@@ -427,7 +433,7 @@ impl<'a> Parser<'a> {
     fn parse_func(&mut self) -> ParseResult<FuncDef> {
         let name = self
             .next_word()
-            .ok_or_else(|| self.error_here("Expected a function name after 'func'"))?
+            .ok_or_else(|| self.error_here("Expected a function name after 'fn'"))?
             .to_string();
         let mut params = Vec::new();
         if self.consume_char('(') && !self.consume_char(')') {
@@ -449,7 +455,7 @@ impl<'a> Parser<'a> {
             }
         }
         if !self.consume_char('{') {
-            return self.error(format!("Expected '{{' after func {name}()"));
+            return self.error(format!("Expected '{{' after fn {name}()"));
         }
         // A function body has its own loop context: `break`/`continue` inside
         // it can only target a loop written in the function, never the loop of
@@ -578,6 +584,10 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::NativeCall { name });
         }
 
+        if word == "for" {
+            return self.parse_for();
+        }
+
         if word == "while" {
             self.next_word();
             let cond = self.parse_expr()?;
@@ -634,7 +644,24 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_expr(&mut self) -> ParseResult<Expr> {
-        self.parse_or()
+        self.parse_ternary()
+    }
+
+    fn parse_ternary(&mut self) -> ParseResult<Expr> {
+        let cond = self.parse_or()?;
+        if self.eat_op("?") {
+            let then_expr = self.parse_expr()?;
+            if !self.eat_op(":") {
+                return self.error("Expected ':' in ternary expression");
+            }
+            let else_expr = self.parse_ternary()?;
+            return Ok(Expr::Ternary {
+                cond: Box::new(cond),
+                then_expr: Box::new(then_expr),
+                else_expr: Box::new(else_expr),
+            });
+        }
+        Ok(cond)
     }
 
     fn parse_or(&mut self) -> ParseResult<Expr> {
@@ -774,7 +801,63 @@ impl<'a> Parser<'a> {
         self.parse_primary()
     }
 
+    /// Whether the string literal at the cursor contains a `\(` interpolation
+    /// the subset runtime cannot evaluate. Scanned on the raw source because
+    /// the literal parser has already unescaped it away by then.
+    fn string_literal_has_interpolation(&mut self) -> bool {
+        self.skip_whitespace();
+        let rest = &self.input[self.pos..];
+        if !rest.starts_with('"') {
+            return false;
+        }
+        let mut escaped = false;
+        for c in rest[1..].chars() {
+            if escaped {
+                if c == '(' {
+                    return true;
+                }
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                break;
+            }
+        }
+        false
+    }
+
     fn parse_primary(&mut self) -> ParseResult<Expr> {
+        self.skip_whitespace();
+        // Constructs the subset runtime has no values for are refused by
+        // name here, rather than failing later with a generic parse error
+        // that reads like a typo in the program.
+        if self.peek_char() == Some('[') {
+            return self.error("array literals are not supported by the subset runtime yet");
+        }
+        if self.peek_char() == Some('{') {
+            return self.error("hash literals are not supported by the subset runtime yet");
+        }
+        if self.string_literal_has_interpolation() {
+            return self.error(
+                "string interpolation is not supported by the subset runtime yet",
+            );
+        }
+        let expr = self.parse_primary_inner()?;
+        self.skip_whitespace();
+        if self.peek_char() == Some('[') {
+            return self.error("indexing is not supported by the subset runtime yet");
+        }
+        if self.peek_char() == Some('.')
+            && !self.input[self.pos..].starts_with("..")
+        {
+            return self.error(
+                "member access is not supported by the subset runtime yet",
+            );
+        }
+        Ok(expr)
+    }
+
+    fn parse_primary_inner(&mut self) -> ParseResult<Expr> {
         self.skip_whitespace();
         if let Some(text) = self.parse_string_literal() {
             return Ok(Expr::Str(text));
@@ -835,6 +918,176 @@ impl<'a> Parser<'a> {
         }
 
         Ok(Expr::Var(name))
+    }
+
+    /// Parses a `for` loop by desugaring it into a `while`, the same lowering
+    /// the canonical implementation uses: a range counts a cursor up or down
+    /// by the sign of its span, and a string iterates its characters by
+    /// index. The increment runs before the body, after the per-iteration
+    /// bindings, so `continue` still advances the cursor. Arrays have no
+    /// value in this runtime yet; `__for_len` refuses them by name at run
+    /// time instead of the loop quietly doing nothing.
+    fn parse_for(&mut self) -> ParseResult<Stmt> {
+        self.next_word(); // `for`
+        let var = self
+            .next_word()
+            .ok_or_else(|| self.error_here("Expected a loop variable after 'for'"))?
+            .to_string();
+        let mut index_var: Option<String> = None;
+        if self.consume_char(',') {
+            index_var = Some(
+                self.next_word()
+                    .ok_or_else(|| {
+                        self.error_here("Expected an index variable after ',' in for")
+                    })?
+                    .to_string(),
+            );
+        }
+        if self.next_word() != Some("in") {
+            return self.error("Expected 'in' after the for loop variable");
+        }
+        let first = self.parse_expr()?;
+        let inclusive = if self.eat_op("..=") {
+            Some(true)
+        } else if self.eat_op("..") {
+            Some(false)
+        } else {
+            None
+        };
+        let range_end = match inclusive {
+            Some(_) => Some(self.parse_expr()?),
+            None => None,
+        };
+        if !self.consume_char('{') {
+            return self.error("Expected '{' after for iterable");
+        }
+
+        self.for_counter += 1;
+        let id = self.for_counter;
+        let cursor = format!("__for_i_{id}");
+        let mut setup: Vec<Stmt> = Vec::new();
+        let mut pre_body: Vec<Stmt> = Vec::new();
+        let cond: Expr;
+        let increment: Stmt;
+
+        if let Some(end) = range_end {
+            let inclusive = inclusive.unwrap_or(false);
+            let start_name = format!("__for_start_{id}");
+            let end_name = format!("__for_end_{id}");
+            let step_name = format!("__for_step_{id}");
+            setup.push(Stmt::Let {
+                name: start_name.clone(),
+                value: first,
+            });
+            setup.push(Stmt::Let {
+                name: end_name.clone(),
+                value: end,
+            });
+            setup.push(Stmt::Let {
+                name: step_name.clone(),
+                value: Expr::Ternary {
+                    cond: Box::new(Expr::Binary {
+                        op: BinOp::Ge,
+                        left: Box::new(Expr::Var(end_name.clone())),
+                        right: Box::new(Expr::Var(start_name.clone())),
+                    }),
+                    then_expr: Box::new(Expr::Int(1)),
+                    else_expr: Box::new(Expr::Int(-1)),
+                },
+            });
+            setup.push(Stmt::Let {
+                name: cursor.clone(),
+                value: Expr::Var(start_name),
+            });
+            let ascending = Expr::Binary {
+                op: if inclusive { BinOp::Le } else { BinOp::Lt },
+                left: Box::new(Expr::Var(cursor.clone())),
+                right: Box::new(Expr::Var(end_name.clone())),
+            };
+            let descending = Expr::Binary {
+                op: if inclusive { BinOp::Ge } else { BinOp::Gt },
+                left: Box::new(Expr::Var(cursor.clone())),
+                right: Box::new(Expr::Var(end_name.clone())),
+            };
+            cond = Expr::Ternary {
+                cond: Box::new(Expr::Binary {
+                    op: BinOp::Eq,
+                    left: Box::new(Expr::Var(step_name.clone())),
+                    right: Box::new(Expr::Int(1)),
+                }),
+                then_expr: Box::new(ascending),
+                else_expr: Box::new(descending),
+            };
+            if let Some(index) = &index_var {
+                pre_body.push(Stmt::Let {
+                    name: index.clone(),
+                    value: Expr::Var(cursor.clone()),
+                });
+            }
+            pre_body.push(Stmt::Let {
+                name: var.clone(),
+                value: Expr::Var(cursor.clone()),
+            });
+            increment = Stmt::Assign {
+                target: cursor.clone(),
+                value: Expr::Binary {
+                    op: BinOp::Add,
+                    left: Box::new(Expr::Var(cursor)),
+                    right: Box::new(Expr::Var(step_name)),
+                },
+            };
+        } else {
+            let coll = format!("__for_coll_{id}");
+            setup.push(Stmt::Let {
+                name: coll.clone(),
+                value: first,
+            });
+            setup.push(Stmt::Let {
+                name: cursor.clone(),
+                value: Expr::Int(0),
+            });
+            cond = Expr::Binary {
+                op: BinOp::Lt,
+                left: Box::new(Expr::Var(cursor.clone())),
+                right: Box::new(Expr::Call {
+                    name: "__for_len".to_string(),
+                    args: vec![Expr::Var(coll.clone())],
+                }),
+            };
+            if let Some(index) = &index_var {
+                pre_body.push(Stmt::Let {
+                    name: index.clone(),
+                    value: Expr::Var(cursor.clone()),
+                });
+            }
+            pre_body.push(Stmt::Let {
+                name: var.clone(),
+                value: Expr::Call {
+                    name: "__char_at".to_string(),
+                    args: vec![Expr::Var(coll), Expr::Var(cursor.clone())],
+                },
+            });
+            increment = Stmt::Assign {
+                target: cursor.clone(),
+                value: Expr::Binary {
+                    op: BinOp::Add,
+                    left: Box::new(Expr::Var(cursor)),
+                    right: Box::new(Expr::Int(1)),
+                },
+            };
+        }
+
+        self.loop_depth += 1;
+        let body = self.parse_block();
+        self.loop_depth -= 1;
+        let mut loop_body = pre_body;
+        loop_body.push(increment);
+        loop_body.extend(body?);
+        setup.push(Stmt::While {
+            cond,
+            body: loop_body,
+        });
+        Ok(Stmt::Block(setup))
     }
 
     /// Parses `@Native <name> = "<host.op>" (<arg>, ...) -> <result>`.
@@ -1099,5 +1352,58 @@ mod tests {
         let program = parse(source).expect("let is part of the grammar");
         let body = &program.apps[0].handlers[0].body;
         assert!(contains_let(body));
+    }
+
+    #[test]
+    fn fn_is_an_alias_for_func() {
+        // `fn` is the canonical spelling; existing `func` packages keep
+        // parsing. Both must reach the same FuncDef shape.
+        let canonical = "app A {\n    fn add(a, b) {\n        return a + b\n    }\n}\n";
+        let program = parse(canonical).expect("fn parses");
+        assert_eq!(program.apps[0].functions.len(), 1);
+        assert_eq!(program.apps[0].functions[0].name, "add");
+        assert_eq!(program.apps[0].functions[0].params, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn ternary_parses() {
+        let source = "app A {\n    on tick {\n        let n = 1 > 0 ? 10 : 20\n    }\n}\n";
+        assert!(parse(source).is_ok());
+    }
+
+    #[test]
+    fn for_range_and_string_parse() {
+        let range = "app A {\n    on tick {\n        for i in 0..3 {\n            total = total + i\n        }\n    }\n}\n";
+        assert!(parse(range).is_ok());
+        let inclusive = "app A {\n    on tick {\n        for i in 3..=1 {\n            total = total + i\n        }\n    }\n}\n";
+        assert!(parse(inclusive).is_ok());
+        let text = "app A {\n    on tick {\n        for c in \"ab\" {\n            out = out + c\n        }\n    }\n}\n";
+        assert!(parse(text).is_ok());
+    }
+
+    #[test]
+    fn unsupported_constructs_are_refused_by_name() {
+        let array = "app A {\n    on tick {\n        let xs = [1, 2]\n    }\n}\n";
+        let error = parse(array).expect_err("array literals must be refused");
+        assert!(error.message.contains("array literals are not supported"), "{error}");
+
+        let hash = "app A {\n    on tick {\n        let h = {\"a\": 1}\n    }\n}\n";
+        let error = parse(hash).expect_err("hash literals must be refused");
+        assert!(error.message.contains("hash literals are not supported"), "{error}");
+
+        let member = "app A {\n    on tick {\n        let y = x.field\n    }\n}\n";
+        let error = parse(member).expect_err("member access must be refused");
+        assert!(error.message.contains("member access is not supported"), "{error}");
+
+        let indexed = "app A {\n    on tick {\n        let y = xs[0]\n    }\n}\n";
+        let error = parse(indexed).expect_err("indexing must be refused");
+        assert!(error.message.contains("indexing is not supported"), "{error}");
+
+        let interp = "app A {\n    on tick {\n        let s = \"v=\\(x)\"\n    }\n}\n";
+        let error = parse(interp).expect_err("interpolation must be refused");
+        assert!(
+            error.message.contains("string interpolation is not supported"),
+            "{error}"
+        );
     }
 }

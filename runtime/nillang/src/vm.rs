@@ -546,6 +546,7 @@ impl NilVM {
                 self.exec_block(branch)
             }
             Stmt::While { cond, body } => self.exec_while(cond, body),
+            Stmt::Block(stmts) => self.exec_block(stmts),
             Stmt::Break => Ok(Flow::Break),
             Stmt::Continue => Ok(Flow::Continue),
             Stmt::Return(expr) => Ok(Flow::Return(self.eval(expr)?)),
@@ -642,6 +643,17 @@ impl NilVM {
             }
             Expr::Binary { op, left, right } => self.eval_binary(*op, left, right),
             Expr::Call { name, args } => self.eval_call(name, args),
+            Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                if self.eval(cond)?.truthy() {
+                    self.eval(then_expr)
+                } else {
+                    self.eval(else_expr)
+                }
+            }
         }
     }
 
@@ -764,6 +776,34 @@ impl NilVM {
             "lower" => {
                 want(1)?;
                 bounded_string(values[0].display().to_lowercase())
+            }
+            // Parser-generated for the `for ... in` desugaring. Both refuse
+            // non-strings by name: arrays have no value in this runtime yet,
+            // and a loop over one must say so instead of iterating nothing.
+            "__for_len" => {
+                want(1)?;
+                match &values[0] {
+                    Value::Str(text) => Ok(Value::Int(text.chars().count() as i64)),
+                    other => Err(format!(
+                        "TypeError: for-in over a {} is not supported by the subset runtime yet (only strings and ranges iterate)",
+                        other.type_name()
+                    )),
+                }
+            }
+            "__char_at" => {
+                want(2)?;
+                match (&values[0], &values[1]) {
+                    (Value::Str(text), Value::Int(index)) => text
+                        .chars()
+                        .nth(*index as usize)
+                        .map(|c| Value::Str(c.to_string()))
+                        .ok_or_else(|| {
+                            "IndexError: string index out of bounds".to_string()
+                        }),
+                    _ => Err(
+                        "TypeError: string iteration needs (string, integer)".to_string(),
+                    ),
+                }
             }
             "now" => {
                 want(0)?;
@@ -1862,5 +1902,66 @@ app Scopes {
             Ok(_) => panic!("upper() must be bounded"),
         };
         assert!(err.contains("ValueTooLarge"), "{err}");
+    }
+
+    #[test]
+    fn ternary_evaluates_only_the_taken_arm() {
+        let mut vm = handler_vm_with(
+            &[("out", "unset")],
+            "    on pick {\n        out = 1 > 0 ? \"yes\" : 1 / 0\n    }\n    on pick_else {\n        out = 1 < 0 ? 1 / 0 : \"no\"\n    }\n",
+        );
+        assert!(vm.dispatch_event("pick", "tap"));
+        assert_eq!(vm.get_state("out"), Some("yes"));
+        assert!(vm.dispatch_event("pick_else", "tap"));
+        assert_eq!(vm.get_state("out"), Some("no"));
+    }
+
+    #[test]
+    fn for_range_counts_in_both_directions() {
+        let mut vm = handler_vm_with(
+            &[("total", "0")],
+            "    on up {\n        for i in 0..5 {\n            total = int(total) + i\n        }\n    }\n    on down {\n        for i in 3..0 {\n            total = int(total) + i\n        }\n    }\n    on incl {\n        for i in 0..=4 {\n            total = int(total) + i\n        }\n    }\n",
+        );
+        assert!(vm.dispatch_event("up", "tap"));
+        assert_eq!(vm.get_state("total"), Some("10"));
+        vm.update_state("total", "0");
+        assert!(vm.dispatch_event("down", "tap"));
+        assert_eq!(vm.get_state("total"), Some("6"));
+        vm.update_state("total", "0");
+        assert!(vm.dispatch_event("incl", "tap"));
+        assert_eq!(vm.get_state("total"), Some("10"));
+    }
+
+    #[test]
+    fn for_over_a_string_yields_characters() {
+        let mut vm = handler_vm_with(
+            &[("out", "")],
+            "    on chars {\n        for c in \"aBc\" {\n            out = out + c\n        }\n    }\n",
+        );
+        assert!(vm.dispatch_event("chars", "tap"));
+        assert_eq!(vm.get_state("out"), Some("aBc"));
+    }
+
+    #[test]
+    fn for_continue_still_advances_the_cursor() {
+        // The increment runs before the body for exactly this reason: a
+        // `continue` must not spin on the same element forever.
+        let mut vm = handler_vm_with(
+            &[("total", "0")],
+            "    on odds {\n        for i in 0..6 {\n            if i % 2 == 0 {\n                continue\n            }\n            total = int(total) + i\n        }\n    }\n",
+        );
+        assert!(vm.dispatch_event("odds", "tap"));
+        assert_eq!(vm.get_state("total"), Some("9"));
+    }
+
+    #[test]
+    fn for_over_a_non_string_is_refused_by_name() {
+        let mut vm = handler_vm_with(
+            &[("n", "5"), ("out", "")],
+            "    on bad {\n        for c in n {\n            out = out + c\n        }\n    }\n",
+        );
+        assert!(!vm.dispatch_event("bad", "tap"));
+        let reason = vm.last_error.clone().expect("typed error");
+        assert!(reason.contains("for-in over"), "{reason}");
     }
 }
