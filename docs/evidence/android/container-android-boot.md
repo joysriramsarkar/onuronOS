@@ -520,3 +520,55 @@ likely belongs in the Waydroid hwcomposer capability path (`BOOT_DISPLAY_CONFIG`
 never being answered) or in how its binder threads are serviced — both
 inside the extracted vendor image, outside our container code. `sys.boot_completed`
 remains unreached; no Android UI is claimed.
+
+### Runs 41–43 (2026-12-12): compositor own-layer fixes; DMS deadlock improved, not fixed
+
+Before blaming the vendor image further, three defects in our own
+compositor/presenter were fixed — each found by reading the protocol
+against what real clients (the Waydroid HWC) actually do:
+
+1. **`wl_surface.frame` callbacks completed only on commit.** A client
+   that requests a frame *before* committing (the vsync-throttling
+   pattern) deadlocks against a commit-only server. Callbacks now carry
+   a refresh deadline (`Instant`-based; event timestamps from
+   `monotonic_ms()`), and the session loop's read timeout wakes at the
+   earliest deadline to complete due callbacks
+   (`emit_due_frame_callbacks`). Regression test:
+   `frame_callback_completes_without_commit`.
+2. **`surface.enter(0)` when no output was bound.** `create_surface`
+   emitted `enter` with output id 0 if the client had not bound
+   `wl_output` yet; real clients wait for a real enter before attaching
+   a buffer. Enter is now sent only when an output is bound, and the
+   `wl_output` bind path sends deferred enters for surfaces created
+   earlier. Regression test:
+   `surface_created_before_output_bind_gets_enter_on_bind`.
+3. **The presenter never programmed the CRTC, and its flip wait was
+   unbounded.** Nothing called SETCRTC in production, so PAGE_FLIP
+   raced an unprogrammed CRTC (`EBUSY`, events that never arrive), and
+   the flip-event wait was a blocking `read` that could wedge the
+   compositor loop forever. Fixed: SETCRTC once at presenter setup
+   using the connector's own enumerated `drm_mode_modeinfo` verbatim
+   (`DisplayInfo::modeinfo`) — reconstructing timings from
+   width/height/refresh zeroes clock/htotal/vtotal and the kernel
+   rejects it `EINVAL` (measured on VKMS) — a per-flip sequence as
+   `user_data` (fb_id repeats), and a bounded poll wait for the flip
+   event (50–250 ms).
+
+Guest runs (900 s windows, `--diagnostic-launcher --display-bridge`,
+compat kernel):
+
+- **Run 41** (fix 1 only): DMS phase completes once per run (1064 ms);
+  SF binder pool starved 117 s; 3 compositor frames.
+- **Run 42** (fixes 1+2+3, synthesized modeinfo): 5 frames; starved
+  38–41 s; DMS completes once; PAGE_FLIP errors still present.
+- **Run 43** (fixes 1+2+3 with enumerated modeinfo): 5 frames on
+  `drm_kms_hardware` (1024x768), longest frame interval 22.6 s during
+  the starved period; **no SETCRTC failure line** (previously EINVAL at
+  every setup) and **0 PAGE_FLIP errors**; binder pool starved 1× for
+  41327 ms; the DMS phase completed once, taking 42661 ms; the watchdog
+  killed system_server 4×; `sys.boot_completed` still 0.
+
+The present path no longer errors, but SF's binder pool still starves
+for tens of seconds inside the vendor image's capability path. The DMS
+deadlock is **improved, not fixed**; `sys.boot_completed` remains
+unreached and no Android UI is claimed. Tracked in issue #105.

@@ -79,6 +79,18 @@ impl KmsPresenter {
             drm_device.allocate_dumb_buffer(3),
         ];
 
+        // Program the CRTC once so the panel actually scans out and
+        // vblank events exist for page flips. Nothing called
+        // set_crtc in production before, so flips raced an
+        // unprogrammed CRTC (EBUSY / never-completing events).
+        // Failure is logged, not fatal: offscreen and headless
+        // devices legitimately have no CRTC to program.
+        if drm_device.is_hardware() && drm_buffers[0].fb_id != 0 {
+            if let Err(e) = drm_device.set_crtc(drm_buffers[0].fb_id) {
+                eprintln!("[drm] SETCRTC at presenter setup failed (continuing): {e}");
+            }
+        }
+
         let target_frame_duration =
             Duration::from_nanos((1_000_000_000 / refresh_rate_hz as u64).max(1));
 
