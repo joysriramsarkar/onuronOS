@@ -1,0 +1,1 @@
+{"format":"onuron-update-payload","format_version":3,"name":"seed","version":"3.0.0","target_slot":"A","current_image_sha256":"","target_device":"","rollback_index":4,"files":[{"path":"etc/os-release","size":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","mode":420,"uid":0,"gid":0}],"directories":[{"path":"etc","mode":493,"uid":0,"gid":0}]}
