@@ -162,6 +162,14 @@ pub const SERVICE_SOCKETS: &[ServiceSocket] = &[
         service: "mediad",
         path: "/run/nilos/media.sock",
     },
+    // Perf aggregates (ADR-0044 amendment 5): CPU load + frame pacing
+    // only. The snapshot's launch history names other apps, so the
+    // daemon strips it for broker peers; recording stays privileged.
+    ServiceSocket {
+        permission: "perf.read",
+        service: "nilperf",
+        path: "/run/nilos/perf.sock",
+    },
 ];
 
 /// The broker socket a granted permission unlocks, if any.

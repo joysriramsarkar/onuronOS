@@ -153,10 +153,35 @@ impl PerfProfiler {
 }
 
 fn handle_frame(profiler: &Mutex<PerfProfiler>, frame: &Frame) -> Frame {
-    match MessageType::from(frame.message_type) {
+    handle_frame_for(profiler, frame, false)
+}
+
+/// Broker-aware dispatch (ADR-0044 amendment 5): peers admitted by an
+/// app-grant file (`perf.read`) may read system aggregates (CPU load,
+/// frame pacing) but neither record events (that would spoof another
+/// app's metrics) nor see the launch history — `recent_launches`
+/// names other apps and when they ran, which is usage telemetry an
+/// app has no business reading. The aggregates carry no app identity.
+fn handle_frame_for(profiler: &Mutex<PerfProfiler>, frame: &Frame, broker_peer: bool) -> Frame {
+    let kind = MessageType::from(frame.message_type);
+    if broker_peer
+        && matches!(
+            kind,
+            MessageType::PerfRecordLaunch | MessageType::PerfRecordFrame
+        )
+    {
+        return nilsd::ipc::error_frame(
+            frame.request_id,
+            "broker peers may not record perf events",
+        );
+    }
+    match kind {
         MessageType::Ping => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
         MessageType::PerfStatus | MessageType::ServiceStatusRequest => {
-            let snap = profiler.lock().unwrap().snapshot();
+            let mut snap = profiler.lock().unwrap().snapshot();
+            if broker_peer {
+                snap.recent_launches.clear();
+            }
             nilsd::ipc::json_frame(
                 u16::from(MessageType::PerfSnapshot),
                 frame.request_id,
@@ -227,8 +252,8 @@ fn main() {
             .unwrap_or_else(|| PERF_SOCK_PATH.to_string());
         let perf = Arc::clone(&profiler);
         std::thread::spawn(move || {
-            nilsd::ipc::serve("nilperf", &sock_path, move |frame| {
-                handle_frame(&perf, frame)
+            nilsd::ipc::serve_for("nilperf", &sock_path, move |frame, broker_peer| {
+                handle_frame_for(&perf, frame, broker_peer)
             })
         });
     }
@@ -263,6 +288,55 @@ mod tests {
         let pacing = profiler.compute_frame_pacing();
         assert_eq!(pacing.total_frames, 3);
         assert_eq!(pacing.jank_frames, 1);
+    }
+
+    #[test]
+    fn broker_peer_gets_aggregate_snapshot_without_launch_history() {
+        let profiler = Mutex::new(PerfProfiler::default());
+        // Privileged launch recording (existing behavior).
+        let req = PerfLaunchRequest {
+            app_id: "org.onuron.phone".to_string(),
+            launch_type: "cold".to_string(),
+            latency_ms: 120,
+        };
+        let resp = handle_frame_for(
+            &profiler,
+            &Frame::with_json(MessageType::PerfRecordLaunch, 1, &req).unwrap(),
+            false,
+        );
+        assert_eq!(resp.message_type, u16::from(MessageType::PerfLaunchResult));
+
+        // Broker snapshot: aggregates present, launch history stripped.
+        let resp = handle_frame_for(
+            &profiler,
+            &Frame::new(MessageType::PerfStatus, 2, Vec::new()),
+            true,
+        );
+        assert_eq!(resp.message_type, u16::from(MessageType::PerfSnapshot));
+        let snap: SystemPerfSnapshot = resp.parse_json().unwrap();
+        assert!(
+            snap.recent_launches.is_empty(),
+            "broker peers get no launch history"
+        );
+        assert!(!snap.is_simulated);
+
+        // Privileged snapshot retains the history.
+        let resp = handle_frame_for(
+            &profiler,
+            &Frame::new(MessageType::PerfStatus, 3, Vec::new()),
+            false,
+        );
+        let snap: SystemPerfSnapshot = resp.parse_json().unwrap();
+        assert_eq!(snap.recent_launches.len(), 1);
+
+        // Broker writes are refused outright.
+        let frame_req = PerfFrameRequest { frame_time_ms: 8.0 };
+        let resp = handle_frame_for(
+            &profiler,
+            &Frame::with_json(MessageType::PerfRecordFrame, 4, &frame_req).unwrap(),
+            true,
+        );
+        assert_eq!(resp.message_type, u16::from(MessageType::ErrorResponse));
     }
 
     #[test]

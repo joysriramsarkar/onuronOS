@@ -168,3 +168,16 @@ silently acting as the authorization layer, contradicting the C1 design
   daemon domain). Read-only: broker peers may `MediaQuery` /
   `MediaStats` but `MediaRescan` is refused daemon-side — a rescan
   rewrites the shared catalog index other clients trust.
+
+## Amendment 2026-12-13 (5) — sixth slice: `perf.read`, aggregates only
+
+- **Sixth row:** `perf.read` → `nilperf` at `/run/nilos/perf.sock`
+  (same three layers; SELinux target `nilperf_t`). Privacy-scoped
+  read: the snapshot's `recent_launches` names other apps and when
+  they ran (usage telemetry), so broker peers receive aggregates
+  only — CPU load and frame pacing — with the launch history
+  stripped daemon-side; `PerfRecordLaunch`/`PerfRecordFrame` are
+  refused outright (an app must not spoof metrics). This is why
+  perf is brokerable while telephony/Bluetooth state is not: the
+  sensitive field is separable, and what remains carries no app
+  identity.

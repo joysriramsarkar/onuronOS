@@ -271,14 +271,17 @@ pub const ALLOWED_PERMISSIONS: &[&str] = &[
     // via powerd, read-only network state via netd, notification
     // posting via notifyd (daemon-attributed to this app), DNS
     // resolution via dnsd (broker peers cannot insert cache entries),
-    // and media catalog reads via mediad (broker peers cannot rescan).
-    // Control operations (wakelocks, wifi scans, cache inserts, catalog
-    // rescans) stay unpermissioned for apps.
+    // media catalog reads via mediad (broker peers cannot rescan), and
+    // perf aggregates via nilperf (broker peers get no launch history
+    // and cannot record events). Control operations (wakelocks, wifi
+    // scans, cache inserts, catalog rescans, perf recording) stay
+    // unpermissioned for apps.
     "power.read",
     "network.state",
     "notify.post",
     "dns.resolve",
     "media.read",
+    "perf.read",
 ];
 
 pub fn check_compatibility(manifest: &Manifest) -> Result<(), String> {
