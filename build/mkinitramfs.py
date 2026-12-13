@@ -928,7 +928,7 @@ def prepare_rootfs(arch="x86_64", rootfs_dir=None, allow_host_fallback=False):
     return records
 
 
-def write_manifest_and_checksums(out_dir, arch, kernel_file, initrd_file, installed_bins, non_release=False):
+def write_manifest_and_checksums(out_dir, arch, kernel_file, initrd_file, installed_bins, non_release=False, boot_content_digest_value=None):
     """Write reproducible manifest.json and checksums.txt into out directory.
 
     ``installed_bins`` maps a binary name to its on-disk record; an entry with
@@ -1007,6 +1007,11 @@ def write_manifest_and_checksums(out_dir, arch, kernel_file, initrd_file, instal
             "the image was not booted and no hardware was validated by this step"
         ),
     }
+    # ADR-0046 slice 2: record the signed boot manifest's content
+    # digest in the release manifest when one was embedded, so the
+    # release artifacts bind to the exact tree nilinit verifies.
+    if boot_content_digest_value:
+        manifest["boot_content_digest"] = boot_content_digest_value
     manifest_path = os.path.join(out_dir, "manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
@@ -1088,7 +1093,7 @@ def main(argv=None):
     installed_bins = {
         name: record for name, record in records.items() if record.get("installed")
     }
-    maybe_write_boot_manifest(target_rootfs, kernel_path)
+    boot_manifest = maybe_write_boot_manifest(target_rootfs, kernel_path)
     create_initramfs(target_rootfs, initrd_path)
     write_manifest_and_checksums(
         out_dir,
@@ -1097,6 +1102,7 @@ def main(argv=None):
         initrd_path,
         installed_bins,
         non_release=args.allow_host_binaries_for_tests,
+        boot_content_digest_value=(boot_manifest or {}).get("content_sha256"),
     )
     return 0
 

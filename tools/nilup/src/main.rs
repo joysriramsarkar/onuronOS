@@ -353,6 +353,11 @@ fn cmd_payload_pack(args: &[String]) -> Result<(), String> {
         });
     }
 
+    // Boot-digest binding (ADR-0046 slice 2): sign the digest of the
+    // tree as packed, so the device verifies the staged tree against
+    // the signature itself, not only against slot metadata.
+    let boot_digest = nilupd::payload::boot_content_digest(&files_root)?;
+
     let mut manifest = PayloadManifest {
         format: PAYLOAD_FORMAT.to_string(),
         format_version: PAYLOAD_FORMAT_VERSION,
@@ -366,6 +371,7 @@ fn cmd_payload_pack(args: &[String]) -> Result<(), String> {
         directories,
         signature_hex: None,
         public_key_hex: None,
+        boot_content_digest: Some(boot_digest),
     };
     // Refuse to sign a payload that could not be applied: an inconsistent
     // xattr, a missing directory entry or an unsafe mode would be rejected on
