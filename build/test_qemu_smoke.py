@@ -114,6 +114,14 @@ class QemuSmokeTests(unittest.TestCase):
         self.assertEqual(status, "PANIC")
         self.assertIn("Root filesystem", details)
 
+    def test_extract_boot_ms_from_completion_line(self):
+        log = "[  OK  ] Onuron OS boot completed in 1145.46 ms (24 services active)\n"
+        self.assertEqual(qemu_smoke.extract_boot_ms(log), 1145.46)
+
+    def test_extract_boot_ms_absent_line_is_none(self):
+        self.assertIsNone(qemu_smoke.extract_boot_ms("still booting...\n"))
+        self.assertIsNone(qemu_smoke.extract_boot_ms(""))
+
     def test_check_boot_log_in_progress(self):
         log = """
 [    0.000000] Linux version 6.6.110-0-lts

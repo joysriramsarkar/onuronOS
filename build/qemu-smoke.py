@@ -6,6 +6,7 @@ and reach the operational supervisor state.
 """
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -150,6 +151,16 @@ def build_qemu_cmd(qemu_bin, kernel_path, initrd_path, memory_mb=1024, smp=2, ar
     return cmd
 
 
+BOOT_MS_RE = re.compile(r"boot completed in ([0-9]+(?:\.[0-9]+)?) ms")
+
+
+def extract_boot_ms(log_text):
+    """nilinit self-reported readiness duration (the P1-6.3 metric),
+    or None when the completion line has not appeared yet."""
+    m = BOOT_MS_RE.search(log_text)
+    return float(m.group(1)) if m else None
+
+
 def check_boot_log(log_text):
     """
     Evaluates console output from QEMU.
@@ -227,6 +238,13 @@ def run_smoke_test(kernel=None, initrd=None, timeout_secs=90, allow_skip=False, 
                     print("---- end console tail ----", file=sys.stderr)
                     raise RuntimeError(f"Kernel boot failure: {details}")
                 if status == "SUCCESS":
+                    # Surface the boot-time metric on stdout so CI logs
+                    # carry a greppable sample per run (P1-6.3 budgets
+                    # are tracked from these values; serial itself is
+                    # only dumped on failure).
+                    boot_ms = extract_boot_ms(log)
+                    if boot_ms is not None:
+                        print(f"[qemu-smoke] boot_ms={boot_ms:.2f} ({norm_arch})")
                     print(f"\x1b[1;32m[qemu-smoke] [ PASS ] ({norm_arch}) {details}\x1b[0m")
                     return True
 
