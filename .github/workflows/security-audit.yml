@@ -29,11 +29,11 @@ jobs:
       # Dependency policy gate (see deny.toml).
       # Always run even if cargo-audit reported findings so both audit reports
       # are visible in the same CI run.
-      - name: Check advisories & unmaintained dependencies
+      - name: Check dependency policy (advisories, bans, licenses, sources)
         if: always()
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check advisories
+          command: check
 
       # Keep the issue tracker clean: a later green audit closes the bot's own
       # stale "Security audit failed: <sha>" issues. Only bot-created audit
