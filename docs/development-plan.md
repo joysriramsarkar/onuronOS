@@ -364,19 +364,18 @@ Tasks:
       supervising, else drops to recovery. Absent digest parameter =
       skipped (legacy harnesses unaffected). QEMU-proven tamper
       evidence only — no hardware root claimed.*
-- [ ] P1-1.2 Add the digest to the release manifest and to `nilupd`'s slot
-      metadata so a rolled-back slot is detectable. *Progress
-      2026-12-13 (ADR-0046 slice 2a): signed payload manifests carry
-      an optional `boot_content_digest`; payload apply verifies the
-      staged tree against it and records the computed digest in slot
-      metadata; payload rollback re-verifies it and refuses
-      divergence. `mkinitramfs` records the digest in the release
-      `manifest.json` when a boot manifest is embedded; check-release
-      cross-verifies it against the embedded boot manifest (slice
-      2b). Image-slot binding landed the same day (signed field on
-      `UpdateManifest`, computed by `nilup sign`, verified at commit
-      and rollback). Remaining: the QEMU downgraded-slot case only
-      (refusal unit-proven for both layouts).* 
+- [x] P1-1.2 Add the digest to the release manifest and to `nilupd`'s slot
+      metadata so a rolled-back slot is detectable. *Done 2026-12-13
+      (ADR-0046 slices 2a/2b): signed payload and image manifests
+      carry an optional `boot_content_digest` (computed and signed
+      by nilup); nilupd verifies it at apply against the staged
+      tree/image, records it in slot metadata, and rollback
+      re-verifies it and refuses divergence for both layouts;
+      mkinitramfs records it in the release manifest, check-release
+      cross-verifies the embedded boot manifest, and the QEMU
+      downgrade scenario (`qemu-powercut-test.py`) proves refusal
+      in-guest. Tamper evidence only — slot metadata is unsigned;
+      hardware binding needs the TPM slice.*
 - [x] P1-1.3 Measured-boot ADR written (ADR-0046: software-root slice first, TPM PCR 8/9 design, 6T ABL reality). Implementation slices P1-1.1/1.2/1.5 remain open below. Write the measured-boot ADR: TPM event log, PCR usage, attestation
       flow, and what is still unproven without hardware.
 - [ ] P1-1.4 On the OnePlus 6T, integrate with the bootloader/ABL verification
@@ -386,7 +385,9 @@ Tasks:
       `build/qemu-boot-manifest-test.py` (CI `linux-qemu` job): both
       refused to recovery, good image boots verified. Downgraded-slot
       refusal is unit-proven since P1-1.2 slice 2a (payload rollback
-      re-verifies the recorded boot digest); its QEMU case stays open.*
+      re-verifies the recorded boot digest) and its QEMU case runs
+      in `qemu-powercut-test.py` (downgrade scenario, CI linux-qemu
+      job).*
 
 Acceptance: QEMU test that a tampered initramfs is refused and a good one boots;
 TPM path marked PLANNED until a device exists. ADR required. Effort: L.
