@@ -797,12 +797,8 @@ impl NilVM {
                         .chars()
                         .nth(*index as usize)
                         .map(|c| Value::Str(c.to_string()))
-                        .ok_or_else(|| {
-                            "IndexError: string index out of bounds".to_string()
-                        }),
-                    _ => Err(
-                        "TypeError: string iteration needs (string, integer)".to_string(),
-                    ),
+                        .ok_or_else(|| "IndexError: string index out of bounds".to_string()),
+                    _ => Err("TypeError: string iteration needs (string, integer)".to_string()),
                 }
             }
             "now" => {

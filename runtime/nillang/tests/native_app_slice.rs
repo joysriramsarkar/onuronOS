@@ -148,9 +148,7 @@ fn test_end_to_end_native_app_pipeline() {
     if let Err(err) = &launch_res {
         let text = format!("{err:?}");
         if text.contains("Operation not permitted") || text.contains("EPERM") {
-            eprintln!(
-                "skipping sandboxed launch: namespace creation not permitted here: {text}"
-            );
+            eprintln!("skipping sandboxed launch: namespace creation not permitted here: {text}");
             return;
         }
     }

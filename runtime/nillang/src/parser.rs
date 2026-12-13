@@ -838,21 +838,15 @@ impl<'a> Parser<'a> {
             return self.error("hash literals are not supported by the subset runtime yet");
         }
         if self.string_literal_has_interpolation() {
-            return self.error(
-                "string interpolation is not supported by the subset runtime yet",
-            );
+            return self.error("string interpolation is not supported by the subset runtime yet");
         }
         let expr = self.parse_primary_inner()?;
         self.skip_whitespace();
         if self.peek_char() == Some('[') {
             return self.error("indexing is not supported by the subset runtime yet");
         }
-        if self.peek_char() == Some('.')
-            && !self.input[self.pos..].starts_with("..")
-        {
-            return self.error(
-                "member access is not supported by the subset runtime yet",
-            );
+        if self.peek_char() == Some('.') && !self.input[self.pos..].starts_with("..") {
+            return self.error("member access is not supported by the subset runtime yet");
         }
         Ok(expr)
     }
@@ -937,9 +931,7 @@ impl<'a> Parser<'a> {
         if self.consume_char(',') {
             index_var = Some(
                 self.next_word()
-                    .ok_or_else(|| {
-                        self.error_here("Expected an index variable after ',' in for")
-                    })?
+                    .ok_or_else(|| self.error_here("Expected an index variable after ',' in for"))?
                     .to_string(),
             );
         }
@@ -1385,24 +1377,38 @@ mod tests {
     fn unsupported_constructs_are_refused_by_name() {
         let array = "app A {\n    on tick {\n        let xs = [1, 2]\n    }\n}\n";
         let error = parse(array).expect_err("array literals must be refused");
-        assert!(error.message.contains("array literals are not supported"), "{error}");
+        assert!(
+            error.message.contains("array literals are not supported"),
+            "{error}"
+        );
 
         let hash = "app A {\n    on tick {\n        let h = {\"a\": 1}\n    }\n}\n";
         let error = parse(hash).expect_err("hash literals must be refused");
-        assert!(error.message.contains("hash literals are not supported"), "{error}");
+        assert!(
+            error.message.contains("hash literals are not supported"),
+            "{error}"
+        );
 
         let member = "app A {\n    on tick {\n        let y = x.field\n    }\n}\n";
         let error = parse(member).expect_err("member access must be refused");
-        assert!(error.message.contains("member access is not supported"), "{error}");
+        assert!(
+            error.message.contains("member access is not supported"),
+            "{error}"
+        );
 
         let indexed = "app A {\n    on tick {\n        let y = xs[0]\n    }\n}\n";
         let error = parse(indexed).expect_err("indexing must be refused");
-        assert!(error.message.contains("indexing is not supported"), "{error}");
+        assert!(
+            error.message.contains("indexing is not supported"),
+            "{error}"
+        );
 
         let interp = "app A {\n    on tick {\n        let s = \"v=\\(x)\"\n    }\n}\n";
         let error = parse(interp).expect_err("interpolation must be refused");
         assert!(
-            error.message.contains("string interpolation is not supported"),
+            error
+                .message
+                .contains("string interpolation is not supported"),
             "{error}"
         );
     }
