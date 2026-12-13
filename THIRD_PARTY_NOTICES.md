@@ -129,22 +129,22 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 
 | Package | Version | License | Workspace | License file | Repository |
 |---|---|---|---|---|---|
-| a11y | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| a11y | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | no | — | https://github.com/oyvindln/adler2 |
 | aead | 0.5.2 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/traits |
-| alap | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| alarmd | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| alap | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| alarmd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | allocator-api2 | 0.2.21 | MIT OR Apache-2.0 | no | — | https://github.com/zakarumych/allocator-api2 |
-| android-host | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| animdemo | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| android-host | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| animdemo | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | appcheck | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | argon2 | 0.5.3 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/password-hashes/tree/master/argon2 |
 | ash | 0.37.3+1.3.251 | MIT OR Apache-2.0 | no | — | https://github.com/MaikKlein/ash |
-| audiod | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| authd | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| audiod | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| authd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | autocfg | 1.5.1 | Apache-2.0 OR MIT | no | — | https://github.com/cuviper/autocfg |
-| backup | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| backupd | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| backup | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| backupd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | base64 | 0.22.1 | MIT OR Apache-2.0 | no | — | https://github.com/marshallpierce/rust-base64 |
 | base64ct | 1.8.3 | Apache-2.0 OR MIT | no | — | https://github.com/RustCrypto/formats |
 | bitflags | 1.3.2 | MIT/Apache-2.0 | no | — | https://github.com/bitflags/bitflags |
@@ -152,19 +152,19 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | blake2 | 0.10.6 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/hashes |
 | block-buffer | 0.10.4 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/utils |
 | block-buffer | 0.12.1 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/utils |
-| bluetooth | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| bridgedemo | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| browser | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| btd | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| bluetooth | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| bridgedemo | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| browser | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| btd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | bumpalo | 3.20.3 | MIT OR Apache-2.0 | no | — | https://github.com/fitzgen/bumpalo |
-| busdemo | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| busdemo | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT | no | — | https://github.com/Lokathor/bytemuck |
 | byteorder | 1.5.0 | Unlicense OR MIT | no | — | https://github.com/BurntSushi/byteorder |
 | bytes | 1.12.1 | MIT | no | — | https://github.com/tokio-rs/bytes |
-| calculator | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| camdemo | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| camera | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| camerad | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| calculator | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| camdemo | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| camera | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| camerad | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | cc | 1.4.4 | MIT OR Apache-2.0 | no | — | https://github.com/rust-lang/cc-rs |
 | cfg-if | 1.0.4 | MIT OR Apache-2.0 | no | — | https://github.com/rust-lang/cfg-if |
 | cfg_aliases | 0.2.2 | MIT | no | — | https://github.com/katharostech/cfg_aliases |
@@ -172,13 +172,13 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | chacha20 | 0.9.1 | Apache-2.0 OR MIT | no | — | https://github.com/RustCrypto/stream-ciphers |
 | chacha20poly1305 | 0.10.1 | Apache-2.0 OR MIT | no | — | https://github.com/RustCrypto/AEADs/tree/master/chacha20poly1305 |
 | cipher | 0.4.4 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/traits |
-| clipd | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| clockwidget | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| clipd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| clockwidget | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | concurrent-queue | 2.5.0 | Apache-2.0 OR MIT | no | — | https://github.com/smol-rs/concurrent-queue |
 | core_maths | 0.1.1 | MIT | no | — | https://github.com/robertbastian/core_maths |
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/utils |
 | cpufeatures | 0.3.1 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/utils |
-| crashd | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| crashd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | crc32fast | 1.5.1 | MIT OR Apache-2.0 | no | — | https://github.com/srijs/rust-crc32fast |
 | crossbeam-utils | 0.8.22 | MIT OR Apache-2.0 | no | — | https://github.com/crossbeam-rs/crossbeam |
 | crypto-common | 0.1.7 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/traits |
@@ -188,10 +188,10 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | deranged | 0.5.8 | MIT OR Apache-2.0 | no | — | https://github.com/jhpratt/deranged |
 | digest | 0.10.7 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/traits |
 | digest | 0.11.3 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/traits |
-| display | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| display | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | displaydoc | 0.2.7 | MIT OR Apache-2.0 | no | — | https://github.com/yaahc/displaydoc |
 | dlib | 0.5.3 | MIT | no | — | https://github.com/elinorbgr/dlib |
-| dnsd | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| dnsd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | downcast-rs | 1.2.1 | MIT/Apache-2.0 | no | — | https://github.com/marcianx/downcast-rs |
 | ed25519 | 3.0.0 | Apache-2.0 OR MIT | no | — | https://github.com/RustCrypto/signatures |
 | ed25519-dalek | 3.0.0 | BSD-3-Clause | no | — | https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek |
@@ -199,7 +199,7 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | errno | 0.3.14 | MIT OR Apache-2.0 | no | — | https://github.com/lambda-fairy/rust-errno |
 | fastrand | 2.5.0 | Apache-2.0 OR MIT | no | — | https://github.com/smol-rs/fastrand |
 | fiat-crypto | 0.3.0 | MIT OR Apache-2.0 OR BSD-1-Clause | no | — | https://github.com/mit-plv/fiat-crypto |
-| files | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| files | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | filetime | 0.2.29 | MIT/Apache-2.0 | no | — | https://github.com/alexcrichton/filetime |
 | find-msvc-tools | 0.1.11 | MIT OR Apache-2.0 | no | — | https://github.com/rust-lang/cc-rs |
 | flate2 | 1.1.10 | MIT OR Apache-2.0 | no | — | https://github.com/rust-lang/flate2-rs |
@@ -221,7 +221,7 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | getrandom | 0.4.3 | MIT OR Apache-2.0 | no | — | https://github.com/rust-random/getrandom |
 | hashbrown | 0.15.5 | MIT OR Apache-2.0 | no | — | https://github.com/rust-lang/hashbrown |
 | hashbrown | 0.17.1 | MIT OR Apache-2.0 | no | — | https://github.com/rust-lang/hashbrown |
-| hello | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| hello | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | hex | 0.4.3 | MIT OR Apache-2.0 | no | — | https://github.com/KokaKiwi/rust-hex |
 | hybrid-array | 0.4.15 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/hybrid-array |
 | icu_collections | 2.3.0 | Unicode-3.0 | no | — | https://github.com/unicode-org/icu4x |
@@ -236,12 +236,12 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | if-addrs | 0.13.4 | MIT OR BSD-3-Clause | no | — | https://github.com/messense/if-addrs |
 | indexmap | 2.14.1 | Apache-2.0 OR MIT | no | — | https://github.com/indexmap-rs/indexmap |
 | inout | 0.1.4 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/utils |
-| inputd | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| inputd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | instant | 0.1.13 | BSD-3-Clause | no | — | https://github.com/sebcrozet/instant |
 | itoa | 1.0.18 | MIT OR Apache-2.0 | no | — | https://github.com/dtolnay/itoa |
 | js-sys | 0.3.104 | MIT OR Apache-2.0 | no | — | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys |
-| language | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| launcher | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| language | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| launcher | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | lazy_static | 1.5.0 | MIT OR Apache-2.0 | no | — | https://github.com/rust-lang-nursery/lazy-static.rs |
 | libc | 0.2.189 | MIT OR Apache-2.0 | no | — | https://github.com/rust-lang/libc |
 | libloading | 0.7.4 | ISC | no | — | https://github.com/nagisa/rust_libloading/ |
@@ -251,92 +251,92 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | linux-raw-sys | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | no | — | https://github.com/sunfishcode/linux-raw-sys |
 | litemap | 0.8.3 | Unicode-3.0 | no | — | https://github.com/unicode-org/icu4x |
 | lock_api | 0.4.14 | MIT OR Apache-2.0 | no | — | https://github.com/Amanieu/parking_lot |
-| lockscreen | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| lockscreen | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | log | 0.4.34 | MIT OR Apache-2.0 | no | — | https://github.com/rust-lang/log |
-| logd | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| logd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | lru-slab | 0.1.2 | MIT OR Apache-2.0 OR Zlib | no | — | https://github.com/Ralith/lru-slab |
 | mdns-sd | 0.11.5 | Apache-2.0 OR MIT | no | — | https://github.com/keepsimple1/mdns-sd |
-| mediad | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| mediad | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | memchr | 2.8.3 | Unlicense OR MIT | no | — | https://github.com/BurntSushi/memchr |
 | memoffset | 0.6.5 | MIT | no | — | https://github.com/Gilnaa/memoffset |
-| messages | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| messages | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | minifb | 0.27.0 | MIT OR Apache-2.0 | no | — | https://github.com/emoon/rust_minifb |
 | miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 | no | — | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | mio | 1.2.2 | MIT | no | — | https://github.com/tokio-rs/mio |
-| music | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| netd | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilagent | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilandroid-client | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilandroidd | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| music | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| netd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilagent | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilandroid-client | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilandroidd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | nilapp-probe | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
-| nilaudio | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilauth | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilbackup | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilbt | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilbus | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilbus-client | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilcam | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilclip | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nild | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nildns | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilhal | 0.2.0 | AGPL-3.0-only | yes | — | — |
-| nilimed | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilinit | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| nilaudio | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilauth | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilbackup | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilbt | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilbus | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilbus-client | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilcam | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilclip | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nild | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nildns | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilhal | 0.2.0 | AGPL-3.0-or-later | yes | — | — |
+| nilimed | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilinit | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | nilipcprobe | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
-| nilkeyd | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nillang | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilmedia | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilmsg | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilnet | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilnotify | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilperf | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilperf-client | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilphone | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilpkg | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilpower | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilprotocol | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilrt | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilsd | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| nilkeyd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nillang | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilmedia | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilmsg | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilnet | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilnotify | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilperf | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilperf-client | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilphone | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilpkg | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilpower | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilprotocol | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilrt | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilsd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | nilselinux | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
-| nilshell | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilsim | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilsr | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilsr-client | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilstore | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilstore-cli | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilstore-client | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| niltrace | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| niltrace-client | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilttsd | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilui | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilui-gpu | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilup | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilupd | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilupdate | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilwdt | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| nilweb | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| nilshell | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilsim | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilsr | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilsr-client | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilstore | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilstore-cli | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilstore-client | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| niltrace | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| niltrace-client | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilttsd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilui | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilui-gpu | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilup | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilupd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilupdate | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilwdt | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| nilweb | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | nix | 0.24.3 | MIT | no | — | https://github.com/nix-rust/nix |
 | nix | 0.27.1 | MIT | no | — | https://github.com/nix-rust/nix |
-| notes | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| notifyd | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| ntpd | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| notes | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| notifyd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| ntpd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | num-conv | 0.2.2 | MIT OR Apache-2.0 | no | — | https://github.com/jhpratt/num-conv |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 | no | — | https://github.com/matklad/once_cell |
-| oobe | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| oobe | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | opaque-debug | 0.3.1 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/utils |
 | orbclient | 0.3.55 | MIT | no | — | https://gitlab.redox-os.org/redox-os/orbclient |
 | parking_lot | 0.12.5 | MIT OR Apache-2.0 | no | — | https://github.com/Amanieu/parking_lot |
 | parking_lot_core | 0.9.12 | MIT OR Apache-2.0 | no | — | https://github.com/Amanieu/parking_lot |
 | password-hash | 0.5.0 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/traits/tree/master/password-hash |
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 | no | — | https://github.com/servo/rust-url/ |
-| phone | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| phone | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | no | — | https://github.com/taiki-e/pin-project-lite |
 | pkg-config | 0.3.34 | MIT OR Apache-2.0 | no | — | https://github.com/rust-lang/pkg-config-rs |
 | plain | 0.2.3 | MIT/Apache-2.0 | no | — | https://github.com/randomites/plain |
 | polling | 2.8.0 | Apache-2.0 OR MIT | no | — | https://github.com/smol-rs/polling |
 | poly1305 | 0.8.0 | Apache-2.0 OR MIT | no | — | https://github.com/RustCrypto/universal-hashes |
 | potential_utf | 0.1.6 | Unicode-3.0 | no | — | https://github.com/unicode-org/icu4x |
-| powerd | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| powerd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | powerfmt | 0.2.0 | MIT OR Apache-2.0 | no | — | https://github.com/jhpratt/powerfmt |
 | ppv-lite86 | 0.2.21 | MIT OR Apache-2.0 | no | — | https://github.com/cryptocorrosion/cryptocorrosion |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 | no | — | https://github.com/dtolnay/proc-macro2 |
@@ -369,14 +369,14 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | scopeguard | 1.2.0 | MIT OR Apache-2.0 | no | — | https://github.com/bluss/scopeguard |
 | sdl2 | 0.38.0 | MIT | no | — | https://github.com/Rust-SDL2/rust-sdl2 |
 | sdl2-sys | 0.38.0 | MIT AND Zlib | no | — | https://github.com/rust-sdl2/rust-sdl2 |
-| security | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| security | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | semver | 1.0.28 | MIT OR Apache-2.0 | no | — | https://github.com/dtolnay/semver |
 | serde | 1.0.230 | MIT OR Apache-2.0 | no | — | https://github.com/serde-rs/serde |
 | serde_core | 1.0.230 | MIT OR Apache-2.0 | no | — | https://github.com/serde-rs/serde |
 | serde_derive | 1.0.230 | MIT OR Apache-2.0 | no | — | https://github.com/serde-rs/serde |
 | serde_json | 1.0.157 | MIT OR Apache-2.0 | no | — | https://github.com/serde-rs/json |
 | serde_spanned | 0.6.9 | MIT OR Apache-2.0 | no | — | https://github.com/toml-rs/toml |
-| settings | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| settings | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/hashes |
 | sha2 | 0.11.3 | MIT OR Apache-2.0 | no | — | https://github.com/RustCrypto/hashes |
 | shlex | 2.0.1 | MIT OR Apache-2.0 | no | — | https://github.com/comex/rust-shlex |
@@ -387,18 +387,18 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | smallvec | 1.15.2 | MIT OR Apache-2.0 | no | — | https://github.com/servo/rust-smallvec |
 | socket2 | 0.5.10 | MIT OR Apache-2.0 | no | — | https://github.com/rust-lang/socket2 |
 | socket2 | 0.6.5 | MIT OR Apache-2.0 | no | — | https://github.com/rust-lang/socket2 |
-| sound | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| sound | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | spin | 0.9.9 | MIT | no | — | https://github.com/mvdnes/spin-rs.git |
 | stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 | no | — | https://github.com/storyyeller/stable_deref_trait |
 | subtle | 2.6.1 | BSD-3-Clause | no | — | https://github.com/dalek-cryptography/subtle |
 | syn | 2.0.119 | MIT OR Apache-2.0 | no | — | https://github.com/dtolnay/syn |
 | syn | 3.0.4 | MIT OR Apache-2.0 | no | — | https://github.com/dtolnay/syn |
 | synstructure | 0.14.0 | MIT | no | — | https://github.com/mystor/synstructure |
-| sysupdate | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| sysupdate | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | tar | 0.4.46 | MIT OR Apache-2.0 | no | — | https://github.com/composefs/tar-rs |
-| telephonyd | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| telephonyd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | tempfile | 3.27.0 | MIT OR Apache-2.0 | no | — | https://github.com/Stebalien/tempfile |
-| thermald | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| thermald | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | thiserror | 1.0.69 | MIT OR Apache-2.0 | no | — | https://github.com/dtolnay/thiserror |
 | thiserror | 2.0.20 | MIT OR Apache-2.0 | no | — | https://github.com/dtolnay/thiserror |
 | thiserror-impl | 1.0.69 | MIT OR Apache-2.0 | no | — | https://github.com/dtolnay/thiserror |
@@ -427,12 +427,12 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | untrusted | 0.9.0 | ISC | no | — | https://github.com/briansmith/untrusted |
 | ureq | 2.12.1 | MIT OR Apache-2.0 | no | — | https://github.com/algesten/ureq |
 | url | 2.5.9 | MIT OR Apache-2.0 | no | — | https://github.com/servo/rust-url |
-| userd | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| userd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | utf8_iter | 1.0.4 | Apache-2.0 OR MIT | no | — | https://github.com/hsivonen/utf8_iter |
 | version-compare | 0.1.1 | MIT | no | — | https://gitlab.com/timvisee/version-compare |
 | version_check | 0.9.5 | MIT/Apache-2.0 | no | — | https://github.com/SergioBenitez/version_check |
-| vpn | 0.1.0 | AGPL-3.0-only | yes | — | — |
-| vpnd | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| vpn | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
+| vpnd | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | wasi | 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | no | — | https://github.com/bytecodealliance/wasi |
 | wasm-bindgen | 0.2.127 | MIT OR Apache-2.0 | no | — | https://github.com/wasm-bindgen/wasm-bindgen |
 | wasm-bindgen-futures | 0.4.77 | MIT OR Apache-2.0 | no | — | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/futures |
@@ -452,7 +452,7 @@ Every workspace member and every transitive dependency resolved in `Cargo.lock`,
 | webview2-com | 0.34.0 | MIT | no | — | https://github.com/wravery/webview2-rs |
 | webview2-com-macros | 0.8.1 | MIT | no | — | https://github.com/wravery/webview2-rs |
 | webview2-com-sys | 0.34.0 | MIT | no | — | https://github.com/wravery/webview2-rs |
-| wifi | 0.1.0 | AGPL-3.0-only | yes | — | — |
+| wifi | 0.1.0 | AGPL-3.0-or-later | yes | — | — |
 | winapi | 0.3.9 | MIT/Apache-2.0 | no | — | https://github.com/retep998/winapi-rs |
 | winapi-i686-pc-windows-gnu | 0.4.0 | MIT/Apache-2.0 | no | — | https://github.com/retep998/winapi-rs |
 | winapi-x86_64-pc-windows-gnu | 0.4.0 | MIT/Apache-2.0 | no | — | https://github.com/retep998/winapi-rs |
