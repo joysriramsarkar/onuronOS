@@ -154,6 +154,14 @@ pub const SERVICE_SOCKETS: &[ServiceSocket] = &[
         service: "dnsd",
         path: "/run/nilos/dns.sock",
     },
+    // Media catalog reads (ADR-0044 amendment 4): read-only query/stats;
+    // rescanning stays a privileged-client operation (it rewrites the
+    // shared catalog index other clients trust).
+    ServiceSocket {
+        permission: "media.read",
+        service: "mediad",
+        path: "/run/nilos/media.sock",
+    },
 ];
 
 /// The broker socket a granted permission unlocks, if any.

@@ -160,3 +160,11 @@ silently acting as the authorization layer, contradicting the C1 design
   (`nilsd::ipc::serve_for`, handler receives `(frame, is_broker_peer)`)
   so future rows no longer copy powerd/netd's hand-rolled accept
   loops; `serve`/`serve_with_policy` delegate to it unchanged.
+
+## Amendment 2026-12-13 (4) — fifth slice: `media.read`, read-only
+
+- **Fifth row:** `media.read` → `mediad` at `/run/nilos/media.sock`
+  (same three layers; SELinux target `mediad_t`, the self-bound
+  daemon domain). Read-only: broker peers may `MediaQuery` /
+  `MediaStats` but `MediaRescan` is refused daemon-side — a rescan
+  rewrites the shared catalog index other clients trust.
