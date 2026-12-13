@@ -96,6 +96,12 @@ pub struct UpdateManifest {
     /// Monotonically increasing security rollback index (prevents downgrade attacks).
     #[serde(default)]
     pub rollback_index: u32,
+    /// Boot content digest of the image's unpacked tree
+    /// (ADR-0046 slice 2b), covered by the signature when present.
+    /// Skipped in canonical bytes when `None` so pre-slice manifests
+    /// keep their exact signed bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_content_digest: Option<String>,
     /// Hex-encoded Ed25519 signature over the canonical manifest (all fields
     /// except the two signature/key fields).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -790,6 +796,16 @@ fn prepare_update(
         ));
     }
 
+    // Boot-digest format (ADR-0046 slice 2b): when the signed
+    // manifest records one, it must be a SHA-256 hex digest.
+    if let Some(digest) = &manifest.boot_content_digest {
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "Manifest boot content digest '{digest}' is not a SHA-256 hex digest"
+            ));
+        }
+    }
+
     // Target device match enforcement
     if !manifest.target_device.is_empty()
         && !running.target_device.is_empty()
@@ -869,6 +885,26 @@ fn commit_prepared(
         ));
     }
 
+    // Boot-digest binding (ADR-0046 slice 2b): when the signed
+    // manifest records a boot digest, the committed image must hash
+    // (boot-manifest algorithm over its unpacked tree) to it. The
+    // verified digest is recorded in slot metadata either way it can
+    // be computed; legacy manifests without one stay unbound.
+    let computed_boot_digest = match &manifest.boot_content_digest {
+        Some(expected) => {
+            let bytes = std::fs::read(&image)
+                .map_err(|e| format!("Could not read committed image for boot digest: {e}"))?;
+            let actual = payload::boot_digest_of_cpio_gz(&bytes)?;
+            if &actual != expected {
+                return Err(format!(
+                    "Image boot content digest mismatch: signed manifest records {expected}, image hashes to {actual}"
+                ));
+            }
+            Some(actual)
+        }
+        None => None,
+    };
+
     let meta = SlotMeta {
         version: manifest.version.clone(),
         image_sha256: manifest.image_sha256.clone(),
@@ -877,7 +913,7 @@ fn commit_prepared(
         format: "image".into(),
         tree: String::new(),
         payload_format_version: 1,
-        boot_content_digest: None,
+        boot_content_digest: computed_boot_digest,
     };
     write_file_atomic(
         &slot_meta_path(install_root, &target),
@@ -1093,6 +1129,19 @@ pub fn rollback(install_root: &std::path::Path) -> Result<(), String> {
             return Err(format!(
                 "Slot {previous} image does not match its recorded hash; refusing to roll back"
             ));
+        }
+        // Boot-digest binding (ADR-0046 slice 2b): a slot recorded
+        // with a boot digest must still hash (over its unpacked
+        // tree) to it before rollback makes it active.
+        if let Some(expected) = &meta.boot_content_digest {
+            let bytes = std::fs::read(&image)
+                .map_err(|e| format!("Slot {previous} image is unreadable: {e}"))?;
+            let actual = payload::boot_digest_of_cpio_gz(&bytes)?;
+            if &actual != expected {
+                return Err(format!(
+                    "Slot {previous} image boot digest does not match its recorded digest; refusing to roll back"
+                ));
+            }
         }
     } else {
         payload::verify_slot_tree(install_root, previous)?;
@@ -1408,6 +1457,7 @@ mod tests {
             rollback_index: 0,
             signature_hex: None,
             public_key_hex: None,
+            boot_content_digest: None,
         };
         sign_update(&mut manifest, signer);
         std::fs::write(
@@ -1576,6 +1626,82 @@ mod tests {
     }
 
     #[test]
+    fn image_boot_digest_is_recorded_and_rollback_reverifies_it() {
+        let fx = fixture("image-bootdigest");
+        let update = fx.root.join("update");
+        let archive = payload::build_test_cpio(&[
+            ("etc", 0o040755, b""),
+            ("etc/os-release", 0o100644, b"abc"),
+        ]);
+        use std::io::Write as _;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&archive).unwrap();
+        let image = enc.finish().unwrap();
+        let expected = payload::boot_digest_of_cpio_gz(&image).unwrap();
+
+        let mut m = signed_update(
+            &update,
+            &fx.signer,
+            "B",
+            &compute_sha256(&fx.initial),
+            &image,
+        );
+        m.boot_content_digest = Some(expected.clone());
+        sign_update(&mut m, &fx.signer);
+        std::fs::write(update.join("update.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+        apply_update(&update, &fx.install, &fx.keys).unwrap();
+        assert_eq!(active(&fx), "B");
+
+        let meta = read_slot_meta(&fx.install, "B").unwrap();
+        assert_eq!(meta.boot_content_digest.as_deref(), Some(expected.as_str()));
+
+        // Roll back to A, diverge B's recorded digest: rollback must
+        // refuse even though the image bytes are intact.
+        rollback(&fx.install).unwrap();
+        assert_eq!(active(&fx), "A");
+        let mut meta = read_slot_meta(&fx.install, "B").unwrap();
+        meta.boot_content_digest = Some("f".repeat(64));
+        write_file_atomic(
+            &slot_meta_path(&fx.install, "B"),
+            &serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+        let err = rollback(&fx.install).unwrap_err();
+        assert!(
+            err.contains("boot digest does not match"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(active(&fx), "A");
+    }
+
+    #[test]
+    fn image_apply_refuses_a_wrong_signed_boot_digest() {
+        let fx = fixture("image-bootdigest-wrong");
+        let update = fx.root.join("update");
+        let archive = payload::build_test_cpio(&[("etc/os-release", 0o100644, b"abc")]);
+        use std::io::Write as _;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&archive).unwrap();
+        let image = enc.finish().unwrap();
+        let mut m = signed_update(
+            &update,
+            &fx.signer,
+            "B",
+            &compute_sha256(&fx.initial),
+            &image,
+        );
+        m.boot_content_digest = Some("0".repeat(64));
+        sign_update(&mut m, &fx.signer);
+        std::fs::write(update.join("update.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+        let err = apply_update(&update, &fx.install, &fx.keys).unwrap_err();
+        assert!(
+            err.contains("boot content digest mismatch"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(active(&fx), "A");
+    }
+
+    #[test]
     fn rollback_restores_previous_slot_and_is_reversible() {
         let fx = fixture("rollback");
         let update = fx.root.join("update");
@@ -1699,6 +1825,7 @@ mod tests {
             rollback_index: 4,
             signature_hex: None,
             public_key_hex: None,
+            boot_content_digest: None,
         };
         sign_update(&mut manifest, &fx.signer);
         std::fs::write(
@@ -1748,6 +1875,7 @@ mod tests {
             rollback_index: 1,
             signature_hex: None,
             public_key_hex: None,
+            boot_content_digest: None,
         };
         sign_update(&mut manifest, &fx.signer);
         std::fs::write(

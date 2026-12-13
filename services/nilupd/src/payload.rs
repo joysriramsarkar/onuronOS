@@ -651,6 +651,137 @@ fn collect_boot_digest(
     Ok(())
 }
 
+/// Test-only newc writer mirroring mkinitramfs's `CpioWriter` byte
+/// layout (070701, 4-byte pads, TRAILER + 512 pad), so reader tests
+/// exercise the producer's exact format.
+#[cfg(test)]
+pub(crate) fn build_test_cpio(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+    fn push_entry(out: &mut Vec<u8>, name: &str, mode: u32, data: &[u8], ino: u32) {
+        let mut name_bytes = name.as_bytes().to_vec();
+        name_bytes.push(0);
+        let header = format!(
+            "070701{ino:08X}{mode:08X}{0:08X}{0:08X}{1:08X}6553F100{:08X}{0:08X}{0:08X}{0:08X}{0:08X}{:08X}{0:08X}",
+            data.len(),
+            name_bytes.len()
+        );
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(&name_bytes);
+        let name_pad = (4 - ((110 + name_bytes.len()) % 4)) % 4;
+        out.extend(std::iter::repeat_n(0, name_pad));
+        out.extend_from_slice(data);
+        let data_pad = (4 - (data.len() % 4)) % 4;
+        out.extend(std::iter::repeat_n(0, data_pad));
+    }
+    let mut out = Vec::new();
+    let mut ino = 1u32;
+    for (name, mode, data) in entries {
+        push_entry(&mut out, name, *mode, data, ino);
+        ino += 1;
+    }
+    push_entry(&mut out, "TRAILER!!!", 0, b"", ino);
+    let pad = (512 - (out.len() % 512)) % 512;
+    out.extend(std::iter::repeat_n(0, pad));
+    out
+}
+
+/// Upper bound on decompressed image size for boot-digest binding.
+/// Real initramfs trees decompress to ~100 MiB; the cap only stops a
+/// zip-bomb-style gzip from exhausting device memory.
+const MAX_DECOMPRESSED_IMAGE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Boot content digest of a gzip'd newc cpio image (the single-image
+/// update format): gunzip (bounded), then digest the archive entries
+/// with the boot-manifest algorithm. Entry names are normalized
+/// (leading `./` stripped); device/socket/fifo entries are skipped,
+/// matching the live-tree walk in `boot_content_digest`.
+pub fn boot_digest_of_cpio_gz(data: &[u8]) -> Result<String, String> {
+    use std::io::Read as _;
+    let mut dec = flate2::read::GzDecoder::new(data);
+    let mut raw = Vec::new();
+    dec.by_ref()
+        .take(MAX_DECOMPRESSED_IMAGE_BYTES)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("gunzip image: {e}"))?;
+    let mut extra = [0u8; 1];
+    if dec
+        .read(&mut extra)
+        .map_err(|e| format!("gunzip image: {e}"))?
+        > 0
+    {
+        return Err(format!(
+            "decompressed image exceeds {MAX_DECOMPRESSED_IMAGE_BYTES} bytes"
+        ));
+    }
+    boot_digest_of_cpio(&raw)
+}
+
+fn boot_digest_of_cpio(raw: &[u8]) -> Result<String, String> {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let header = raw
+            .get(offset..offset + 110)
+            .ok_or("truncated cpio header")?;
+        if &header[..6] != b"070701" {
+            return Err("bad cpio magic (expected 070701 newc)".into());
+        }
+        let field = |i: usize| -> Result<u32, String> {
+            let s = std::str::from_utf8(&header[6 + i * 8..6 + (i + 1) * 8])
+                .map_err(|_| "cpio header is not ascii")?;
+            u32::from_str_radix(s.trim(), 16).map_err(|_| "bad cpio header field".to_string())
+        };
+        let mode = field(1)?;
+        let filesize = field(6)? as usize;
+        let namesize = field(11)? as usize;
+        if namesize == 0 {
+            return Err("cpio entry with empty name".into());
+        }
+        let name_start = offset + 110;
+        let name_end = name_start
+            .checked_add(namesize)
+            .ok_or("cpio name overflow")?;
+        let name_bytes = raw.get(name_start..name_end).ok_or("truncated cpio name")?;
+        let name = String::from_utf8_lossy(name_bytes)
+            .split('\0')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        if name == "TRAILER!!!" {
+            break;
+        }
+        let data_start = name_end + ((4 - ((110 + namesize) % 4)) % 4);
+        let data_end = data_start
+            .checked_add(filesize)
+            .ok_or("cpio data overflow")?;
+        let data = raw.get(data_start..data_end).ok_or("truncated cpio data")?;
+        let rel = name.trim_start_matches("./").to_string();
+        if !rel.is_empty() && rel != "." {
+            let top = rel.split('/').next().unwrap_or("");
+            let excluded = BOOT_DIGEST_EXCLUDED_TOPDIRS.contains(&top)
+                || rel == BOOT_DIGEST_MANIFEST_REL
+                || rel == BOOT_DIGEST_SIG_REL;
+            if !excluded {
+                match mode & 0o170000 {
+                    0o040000 => entries.push((rel.clone(), format!("D {rel}\n"))),
+                    0o100000 => entries.push((
+                        rel.clone(),
+                        format!("F {rel} {filesize} {}\n", compute_sha256(data)),
+                    )),
+                    0o120000 => entries.push((
+                        rel.clone(),
+                        format!("L {rel} {}\n", String::from_utf8_lossy(data)),
+                    )),
+                    _ => {} // devices/sockets/fifos are not measured content
+                }
+            }
+        }
+        offset = data_end + ((4 - (filesize % 4)) % 4);
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let joined: String = entries.into_iter().map(|(_, line)| line).collect();
+    Ok(compute_sha256(joined.as_bytes()))
+}
+
 // ── Digests ─────────────────────────────────────────────────────────────────
 
 #[derive(Serialize)]
@@ -2203,6 +2334,53 @@ mod tests {
         assert_eq!(boot_content_digest(&dir).unwrap(), digest);
         std::fs::write(dir.join("etc/os-release"), b"abd").unwrap();
         assert_ne!(boot_content_digest(&dir).unwrap(), digest);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cpio_boot_digest_matches_the_tree_digest() {
+        // Archive walk and live-tree walk must agree: the digest
+        // nilupd computes from cpio entries is the digest nilinit
+        // computes from the unpacked tree.
+        let dir = std::env::temp_dir().join(format!("nilupd_cpio_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("etc/nilos")).unwrap();
+        std::fs::create_dir_all(dir.join("usr/bin")).unwrap();
+        std::fs::create_dir_all(dir.join("proc")).unwrap();
+        std::fs::write(dir.join("etc/os-release"), b"abc").unwrap();
+        std::fs::write(dir.join("etc/nilos/boot-manifest.json"), b"{}").unwrap();
+        std::fs::write(dir.join("usr/bin/tool"), b"binary").unwrap();
+        std::fs::write(dir.join("proc/junk"), b"ignored").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("tool", dir.join("usr/bin/link")).unwrap();
+        let tree_digest = boot_content_digest(&dir).unwrap();
+
+        let mut entries: Vec<(&str, u32, &[u8])> = vec![
+            ("dev", 0o040755, b""),
+            ("dev/console", 0o020600, b""),
+            ("etc", 0o040755, b""),
+            ("etc/nilos", 0o040755, b""),
+            ("etc/nilos/boot-manifest.json", 0o100644, b"{}"),
+            ("etc/os-release", 0o100644, b"abc"),
+            ("proc", 0o040755, b""),
+            ("proc/junk", 0o100644, b"ignored"),
+            ("usr", 0o040755, b""),
+            ("usr/bin", 0o040755, b""),
+            ("usr/bin/tool", 0o100755, b"binary"),
+        ];
+        #[cfg(unix)]
+        entries.push(("usr/bin/link", 0o120777, b"tool"));
+        let archive = build_test_cpio(&entries);
+        assert_eq!(boot_digest_of_cpio(&archive).unwrap(), tree_digest);
+
+        use std::io::Write as _;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&archive).unwrap();
+        let gz = enc.finish().unwrap();
+        assert_eq!(boot_digest_of_cpio_gz(&gz).unwrap(), tree_digest);
+
+        assert!(boot_digest_of_cpio(b"not a cpio archive").is_err());
+        assert!(boot_digest_of_cpio_gz(b"not gzip").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

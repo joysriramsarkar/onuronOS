@@ -573,6 +573,7 @@ mod tests {
             rollback_index: 1,
             signature_hex: None,
             public_key_hex: None,
+            boot_content_digest: None,
         };
         sign_update(&mut m, sk);
         serde_json::to_vec(&m).unwrap()

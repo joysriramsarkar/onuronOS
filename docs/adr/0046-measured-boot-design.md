@@ -123,3 +123,14 @@ Implemented as designed, with two concrete choices:
   boot (anchor: bootloader-passed digest), and a release-side proof
   wants a verifier command rather than a second crypto stack in
   the checker.
+- **Image-slot binding (slice 2b, 2026-12-13):** `UpdateManifest`
+  carries the same optional signed `boot_content_digest`;
+  `nilup sign` computes it over the image when the image is a
+  gzip'd newc initramfs (and warns loudly when it is not — opaque
+  images stay unbound). `nilupd` verifies it at commit against a
+  bounded in-memory cpio walk (same boot-manifest algorithm,
+  parity-pinned against the live-tree digest in tests), records
+  it in slot metadata, and rollback recomputes and refuses
+  divergence. Legacy manifests without the field are unchanged.
+  Remaining under P1-1.2: only the QEMU downgraded-slot harness
+  case (refusal is unit-proven for both layouts).
