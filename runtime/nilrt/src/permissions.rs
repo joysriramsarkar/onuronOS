@@ -147,6 +147,13 @@ pub const SERVICE_SOCKETS: &[ServiceSocket] = &[
         service: "notifyd",
         path: "/run/nilos/notify.sock",
     },
+    // DNS resolution (ADR-0044 amendment 3): read-only resolve/stats;
+    // cache insertion stays a privileged-client operation (poisoning).
+    ServiceSocket {
+        permission: "dns.resolve",
+        service: "dnsd",
+        path: "/run/nilos/dns.sock",
+    },
 ];
 
 /// The broker socket a granted permission unlocks, if any.

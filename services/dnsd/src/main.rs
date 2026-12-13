@@ -284,6 +284,20 @@ impl DnsService {
 
     /// Answer one framed IPC request. Pure enough to unit-test without a socket.
     pub fn handle_frame(&self, frame: &Frame) -> Frame {
+        self.handle_frame_for(frame, false)
+    }
+
+    /// Broker-aware dispatch (ADR-0044 amendment 3): peers admitted by
+    /// an app-grant file (`dns.resolve`) may resolve and read stats,
+    /// but cache insertion stays privileged — an app must not poison
+    /// the shared resolver cache other clients trust.
+    pub fn handle_frame_for(&self, frame: &Frame, broker_peer: bool) -> Frame {
+        if broker_peer && MessageType::from(frame.message_type) == MessageType::DnsInsertCache {
+            return nilsd::ipc::error_frame(
+                frame.request_id,
+                "broker peers may not insert cache entries",
+            );
+        }
         match MessageType::from(frame.message_type) {
             MessageType::Ping => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
             MessageType::DnsResolve => match frame.parse_json::<DnsResolveRequest>() {
@@ -364,7 +378,9 @@ fn main() {
             .unwrap_or_else(|| DNS_SOCK_PATH.to_string());
         let svc = Arc::clone(&service);
         std::thread::spawn(move || {
-            nilsd::ipc::serve("dnsd", &sock_path, move |frame| svc.handle_frame(frame))
+            nilsd::ipc::serve_for("dnsd", &sock_path, move |frame, broker_peer| {
+                svc.handle_frame_for(frame, broker_peer)
+            })
         });
     }
 
@@ -497,5 +513,39 @@ mod ipc_tests {
             .parse_json()
             .unwrap();
         assert_eq!(result.ip.as_deref(), Some("10.0.0.7"));
+    }
+
+    #[test]
+    fn broker_peer_resolves_but_cannot_insert_cache() {
+        let svc = DnsService::new();
+        let req = DnsResolveRequest {
+            domain: "localhost".to_string(),
+        };
+        let resp = svc.handle_frame_for(
+            &Frame::with_json(MessageType::DnsResolve, 1, &req).unwrap(),
+            true,
+        );
+        assert_eq!(resp.message_type, u16::from(MessageType::DnsResolveResult));
+
+        let insert = DnsInsertRequest {
+            domain: "evil.test".to_string(),
+            ip: "10.9.9.9".to_string(),
+            ttl_secs: 60,
+        };
+        let resp = svc.handle_frame_for(
+            &Frame::with_json(MessageType::DnsInsertCache, 2, &insert).unwrap(),
+            true,
+        );
+        assert_eq!(resp.message_type, u16::from(MessageType::ErrorResponse));
+
+        // And nothing was inserted.
+        let req = DnsResolveRequest {
+            domain: "evil.test".to_string(),
+        };
+        let result: DnsResolveResult = svc
+            .handle_frame(&Frame::with_json(MessageType::DnsResolve, 3, &req).unwrap())
+            .parse_json()
+            .unwrap();
+        assert!(!result.found);
     }
 }

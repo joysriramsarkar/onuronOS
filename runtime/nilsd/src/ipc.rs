@@ -43,6 +43,35 @@ pub fn serve_with_policy<H>(
 ) where
     H: Fn(&Frame) -> Frame + Send + Sync + 'static,
 {
+    serve_for_with_policy(service_name, socket_path, policy, move |frame, _broker| {
+        handler(frame)
+    })
+}
+
+/// Serve with authorization-basis reporting (ADR-0044 broker rows):
+/// the handler receives `(frame, is_broker_peer)`, true when admission
+/// came from an app-grant file rather than the static policy. Broker
+/// peers must be scoped to read-only message sets by the handler
+/// (powerd/netd precedent in their `handle_*_for` functions).
+#[cfg(unix)]
+pub fn serve_for<H>(service_name: &str, socket_path: &str, handler: H)
+where
+    H: Fn(&Frame, bool) -> Frame + Send + Sync + 'static,
+{
+    let policy = crate::auth::load_default_policy();
+    serve_for_with_policy(service_name, socket_path, &policy, handler)
+}
+
+/// Basis-aware serve with an explicit policy (tests use a permissive one).
+#[cfg(unix)]
+pub fn serve_for_with_policy<H>(
+    service_name: &str,
+    socket_path: &str,
+    policy: &crate::auth::IpcPolicy,
+    handler: H,
+) where
+    H: Fn(&Frame, bool) -> Frame + Send + Sync + 'static,
+{
     use std::sync::Arc;
 
     let listener = match crate::first_listener_or_bind(socket_path) {
@@ -57,14 +86,16 @@ pub fn serve_with_policy<H>(
 
     let handler = Arc::new(handler);
     for stream in listener.incoming().flatten() {
-        if !crate::auth::authorize_stream(policy, service_name, &stream) {
+        let Some(basis) = crate::auth::authorize_stream_with_basis(policy, service_name, &stream)
+        else {
             continue;
-        }
+        };
+        let broker_peer = basis == crate::auth::AuthorizationBasis::AppGrant;
         let handler = Arc::clone(&handler);
         std::thread::spawn(move || {
             let mut sock = stream;
             while let Ok(frame) = Frame::read_from(&mut sock) {
-                if handler(&frame).write_to(&mut sock).is_err() {
+                if handler(&frame, broker_peer).write_to(&mut sock).is_err() {
                     break;
                 }
             }
@@ -89,6 +120,26 @@ pub fn serve_with_policy<H>(
     _handler: H,
 ) where
     H: Fn(&Frame) -> Frame + Send + Sync + 'static,
+{
+    println!("[{service_name}] IPC inactive on non-Unix host");
+}
+
+#[cfg(not(unix))]
+pub fn serve_for<H>(service_name: &str, _socket_path: &str, _handler: H)
+where
+    H: Fn(&Frame, bool) -> Frame + Send + Sync + 'static,
+{
+    println!("[{service_name}] IPC inactive on non-Unix host");
+}
+
+#[cfg(not(unix))]
+pub fn serve_for_with_policy<H>(
+    service_name: &str,
+    _socket_path: &str,
+    _policy: &crate::auth::IpcPolicy,
+    _handler: H,
+) where
+    H: Fn(&Frame, bool) -> Frame + Send + Sync + 'static,
 {
     println!("[{service_name}] IPC inactive on non-Unix host");
 }
