@@ -43,6 +43,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 
 TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CHECKSUMS_NAME = "checksums.txt"
@@ -289,6 +290,23 @@ def _read_cpio_newc(data):
     raise ValueError("unterminated newc archive")
 
 
+def _initramfs_entries(release_dir, manifest):
+    """({name: content}, None) from the initramfs artifact, or
+    (None, detail) when it cannot be read as a newc archive."""
+    initrd_meta = manifest.get("initramfs")
+    name = initrd_meta.get("file") if isinstance(initrd_meta, dict) else None
+    relative = safe_relative_path(name) if name else None
+    path = os.path.join(release_dir, relative) if relative else None
+    if not path or not os.path.isfile(path):
+        return None, "initramfs artifact missing; cannot verify embedded boot manifest"
+    try:
+        with gzip.open(path, "rb") as handle:
+            entries = _read_cpio_newc(handle.read())
+    except (OSError, ValueError) as exc:
+        return None, f"initramfs is not a readable newc archive: {exc}"
+    return {n: c for n, _m, c in entries}, None
+
+
 def _check_boot_digest_binding(release_dir, manifest, recorded):
     """ADR-0046 slice 2: the release manifest's recorded boot digest
     must equal the content digest inside the boot manifest embedded
@@ -298,24 +316,10 @@ def _check_boot_digest_binding(release_dir, manifest, recorded):
     title = "boot digest binding"
     if not isinstance(recorded, str) or not recorded:
         return Check("FAIL", title, "recorded boot_content_digest is not a digest string")
-    initrd_meta = manifest.get("initramfs")
-    name = initrd_meta.get("file") if isinstance(initrd_meta, dict) else None
-    relative = safe_relative_path(name) if name else None
-    path = os.path.join(release_dir, relative) if relative else None
-    if not path or not os.path.isfile(path):
-        return Check(
-            "FAIL",
-            title,
-            "initramfs artifact missing; cannot verify embedded boot manifest",
-        )
-    try:
-        with gzip.open(path, "rb") as handle:
-            entries = _read_cpio_newc(handle.read())
-    except (OSError, ValueError) as exc:
-        return Check("FAIL", title, f"initramfs is not a readable newc archive: {exc}")
-    embedded_raw = next(
-        (c for n, _m, c in entries if n == "etc/nilos/boot-manifest.json"), None
-    )
+    entries, detail = _initramfs_entries(release_dir, manifest)
+    if entries is None:
+        return Check("FAIL", title, detail)
+    embedded_raw = entries.get("etc/nilos/boot-manifest.json")
     if embedded_raw is None:
         return Check("FAIL", title, "no embedded boot manifest in initramfs")
     try:
@@ -330,6 +334,48 @@ def _check_boot_digest_binding(release_dir, manifest, recorded):
             f"embedded content_sha256 {str(actual)[:16]}… != recorded {str(recorded)[:16]}…",
         )
     return Check("OK", title, "embedded boot manifest digest matches release manifest")
+
+
+def _check_boot_signature(release_dir, manifest, nilup_path, require_signature):
+    """Verify the embedded boot manifest's Ed25519 signature through
+    `nilup verify-boot` (dalek verify_strict; pubkey from inside the
+    signed manifest — self-consistency proof, anchored at boot by
+    the bootloader-passed digest in nilinit). SKIP without verifier
+    tooling, FAIL under --require-signature, mirroring
+    check_signature's policy."""
+
+    def skipped(detail):
+        return Check(
+            "FAIL" if require_signature else "SKIP",
+            "boot manifest signature" + (" (required)" if require_signature else ""),
+            detail,
+        )
+
+    entries, detail = _initramfs_entries(release_dir, manifest)
+    if entries is None:
+        return Check("FAIL", "boot manifest signature", detail)
+    manifest_bytes = entries.get("etc/nilos/boot-manifest.json")
+    sig_bytes = entries.get("etc/nilos/boot-manifest.sig")
+    if manifest_bytes is None or sig_bytes is None:
+        return Check(
+            "FAIL",
+            "boot manifest signature",
+            "embedded boot manifest or its signature is missing",
+        )
+    nilup, note = _resolve_binary(nilup_path, "nilup")
+    if not nilup:
+        return skipped(f"no verifier tooling: {note}")
+    with tempfile.TemporaryDirectory() as td:
+        mpath = os.path.join(td, "boot-manifest.json")
+        spath = os.path.join(td, "boot-manifest.sig")
+        with open(mpath, "wb") as handle:
+            handle.write(manifest_bytes)
+        with open(spath, "wb") as handle:
+            handle.write(sig_bytes)
+        ok, detail = _run_verifier([nilup, "verify-boot", mpath, spath])
+    if ok:
+        return Check("OK", "boot manifest signature", detail)
+    return Check("FAIL", "boot manifest signature", detail)
 
 
 def verify_release(
@@ -488,6 +534,11 @@ def verify_release(
         else:
             checks.append(
                 _check_boot_digest_binding(release_dir, manifest, recorded_boot_digest)
+            )
+            checks.append(
+                _check_boot_signature(
+                    release_dir, manifest, nilup_path, require_signature
+                )
             )
 
     tracked = set(DEFAULT_REQUIRED) | checksum_names
