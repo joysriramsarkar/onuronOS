@@ -1,0 +1,33 @@
+app FuzzTarget {
+    @State count: string = "0"
+    @State out: string = ""
+    @State status: string = "idle"
+
+    @Native send = "matrix.send" (out) -> status
+
+    func double(n) {
+        return int(n) * 2
+    }
+
+    on tick {
+        let i = 0
+        while i < 3 {
+            i = i + 1
+            if i % 2 == 0 {
+                continue
+            }
+            count = int(count) + 1
+        }
+        out = double(count)
+    }
+
+    on boom {
+        out = 1 / 0
+    }
+
+    build() {
+        Column {
+            Text(out)
+        }
+    }
+}

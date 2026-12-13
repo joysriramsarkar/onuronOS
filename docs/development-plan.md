@@ -698,10 +698,11 @@ release verifies. Effort: M.
 
 - [ ] Fuzz targets: `nilprotocol` frame parser, `nilpkg` archive extraction,
       NilLang parser/VM, `nilupd` manifest, fscrypt policy parser.
-      Partial (`fuzz/` workspace): `nilprotocol_frame` and
-      `nilpkg_package` targets added with bounded CI smokes
-      (`.github/workflows/fuzz-smoke.yml`); NilLang/nilupd/fscrypt
-      targets open.
+      Partial (`fuzz/` workspace): `nilprotocol_frame`, `nilpkg_package`,
+      `nillang_source` (parse -> compile -> bounded VM run) and
+      `nillang_bytecode` (load -> render/dispatch) targets added with
+      bounded CI smokes (`.github/workflows/fuzz-smoke.yml`, weekly);
+      nilupd/fscrypt targets open.
 - [ ] Expand the attack harness: ptrace/user-ns, devices cgroup, network
       namespace bypass, `/proc` mounts.
 - [ ] Per-app UID allocation and lifecycle; SELinux domain per app.

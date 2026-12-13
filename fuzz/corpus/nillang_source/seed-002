@@ -1,0 +1,42 @@
+// apps/nilsend/src/main.nil — NilSend: Matrix-এ বার্তা পাঠানোর নেটিভ NilLang অ্যাপ
+//
+// এই অ্যাপে কোনো সকেট বা HTTP কোড নেই। এটি শুধু ঘোষণা করে যে হোস্টের কাছে
+// `matrix.send` হোস্ট-অপারেশনটি দরকার; হোস্ট অনুমতি (network capability) দিলে
+// এবং নিজের বাইন্ডিং দিলে সেটি চলে (docs/adr/0014-nil-native-capabilities.md)।
+//
+// স্থিতি (maturity): FUNCTIONAL PROTOTYPE — পarser/VM/bytecode পথ বাস্তব,
+// কিন্তু এই অ্যাপটি এখনো স্বাধীন `.nilax` প্যাকেজ হিসেবে সাইন/ইনস্টল হয় না।
+
+import { Column, Row, Text, Input, Button } from "nil/ui"
+
+app NilSend {
+    // UI স্টেট
+    @State title: string = "NilSend · Matrix"
+    @State room: string = "!room:matrix.org"
+    @State text: string = "নমস্কার, OnuronOS থেকে পাঠানো হচ্ছে।"
+    @State status: string = "প্রস্তুত"
+
+    // হোস্ট-অপারেশন ঘোষণা:
+    //   স্থানীয় নাম  : send
+    //   হোস্ট কী     : matrix.send
+    //   আর্গুমেন্ট    : room, text (স্টেট থেকে পড়া হয়)
+    //   ফলাফল         : status (সফল হলে event id, ব্যর্থ হলে কারণ)
+    @Native send = "matrix.send" (room, text) -> status
+
+    // UI বাটন এখন সত্যিই একটি হ্যান্ডলার চালায় (আগে ইভেন্ট ডিসপ্যাচ হার্ডকোডেড ছিল)।
+    on btn_send {
+        native send
+    }
+
+    build() {
+        Column {
+            Text(title)
+            Text(room)
+            Input { value: text, placeholder: "বার্তা লিখুন" }
+            Row {
+                Button("পাঠান") { id: "btn_send" }
+            }
+            Text(status)
+        }
+    }
+}

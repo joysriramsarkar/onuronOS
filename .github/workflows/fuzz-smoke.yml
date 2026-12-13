@@ -44,6 +44,12 @@ jobs:
       - name: Fuzz nilpkg_package (60s)
         run: cargo +nightly fuzz run nilpkg_package -- -max_total_time=60
 
+      - name: Fuzz nillang_source (60s)
+        run: cargo +nightly fuzz run nillang_source -- -max_total_time=60
+
+      - name: Fuzz nillang_bytecode (60s)
+        run: cargo +nightly fuzz run nillang_bytecode -- -max_total_time=60
+
       - name: Upload crash artifacts
         if: failure()
         uses: actions/upload-artifact@v4

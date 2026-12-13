@@ -12,6 +12,7 @@ libfuzzer-sys = "0.4"
 serde_json = "1.0"
 nilprotocol = { path = "../protocol" }
 nilpkg = { path = "../pkg/nilpkg" }
+nillang = { path = "../runtime/nillang" }
 
 [[bin]]
 name = "nilprotocol_frame"
@@ -20,6 +21,14 @@ path = "fuzz_targets/nilprotocol_frame.rs"
 [[bin]]
 name = "nilpkg_package"
 path = "fuzz_targets/nilpkg_package.rs"
+
+[[bin]]
+name = "nillang_source"
+path = "fuzz_targets/nillang_source.rs"
+
+[[bin]]
+name = "nillang_bytecode"
+path = "fuzz_targets/nillang_bytecode.rs"
 
 # Fuzz workspace is deliberately separate from the main workspace
 # (cargo-fuzz convention): it is not built by `cargo build --workspace`

@@ -141,7 +141,9 @@ previously a single 4096-byte read silently truncated larger SETs);
 hash validation; `backupd` containers are AEAD-encrypted at rest.
 Frame parsing for the whole surface is fuzz-targeted
 (`fuzz/fuzz_targets/nilprotocol_frame.rs`, bounded CI smokes);
-`nilpkg` manifest parsing likewise.
+`nilpkg` manifest parsing likewise, as are NilLang source parsing
+and bytecode loading (`nillang_source`/`nillang_bytecode` targets:
+parse -> compile -> bounded VM run, and load -> render/dispatch).
 
 **Android container device exposure (bring-up, degraded mode).**
 `nilandroidd` now creates, inside the container `/dev` tmpfs:
