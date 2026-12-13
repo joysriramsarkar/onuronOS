@@ -28,9 +28,12 @@ application definitions.
   `btn_launch` / `btn` / `set_*` patterns are gone
 - ✅ **Expressions** — integers, strings, booleans, state variables, `+ - * / %`,
   `== != < <= > >=`, `&& || !`, parentheses, and `len/int/str/upper/lower/now`
-- ✅ **Control Flow** — `if` / `else` and `while` (bounded by the statement budget)
-- ✅ **User Functions** — `func name(a, b) { ... }` with parameters, local
-  parameters and `return <expr>`
+- ✅ **Control Flow** — `if` / `else`, `while` (bounded by the statement
+  budget), and `for` over ranges (`0..5`, `3..=1`) and strings, desugared
+  into `while` by the parser. The ternary `cond ? a : b` is an expression;
+  only the taken arm evaluates
+- ✅ **User Functions** — `fn name(a, b) { ... }` (canonical spelling; `func`
+  remains accepted) with parameters, local parameters and `return <expr>`
 - ✅ **Native capability declarations** — Parses `@Native`, carries them in the
   bytecode, and calls them only when the host both registered a binding and
   granted the required capability (ADR-0014)
@@ -129,13 +132,14 @@ without an explicit `id` becomes `btn_increment`). A statement is one of:
 - `native <declared-name>` (runs a `@Native` operation)
 - `if <expr> { … } else { … }`
 - `while <expr> { … }` (bounded by `MAX_HANDLER_STEPS`, 16384)
+- `for <name> in <expr> { … }` over ranges and strings (desugared to `while`)
 - `break` / `continue` (only lexically inside a `while`)
 - `return <expr>` (only meaningful inside a function)
 
 Functions live beside handlers:
 
 ```nil
-func add(a, b) {
+fn add(a, b) {
     return int(a) + int(b)
 }
 
@@ -210,8 +214,12 @@ returned via `last_error`, never as a success.
 - ❌ **Error Handling** — no `Result`/`Option` values or propagation; a failed
   statement aborts the handler and lands in `last_error`
 - ❌ **Traits / Enums / Modules** — not parsed
-- ❌ **Advanced loop control** — no labeled loops, no `break <value>`, no `for`;
-  `break`/`continue` only target the innermost `while` in the same function
+- ❌ **Advanced loop control** — no labeled loops and no `break <value>`;
+  `break`/`continue` only target the innermost loop in the same function.
+  `for` iterates ranges and strings (desugared); iterating an array is
+  refused by name because this runtime has no array values yet — the same
+  named-refusal rule covers array/hash literals, indexing, member access
+  and string interpolation
 - ✅ **Loop control and locals** — `break`, `continue` and block-scoped `let`
   (ADR-0032)
 
@@ -288,11 +296,13 @@ Linux LTS → nilinit → NilHAL → Onuron system services
 
 ## Future Work
 
-- [ ] Expression evaluator for arithmetic and logic
-- [ ] Control flow execution (`if`, `while`, `for`, `match`)
-- [ ] Function call support
+- [x] Expression evaluator for arithmetic and logic
+- [x] Control flow execution (`if`, `while`, `for` over ranges/strings)
+- [ ] `match` execution
+- [x] Function call support (`fn`/`func`, recursion bounded by call depth)
 - [ ] Error handling with `Result` and `Option`
-- [ ] Standard library builtins
+- [x] Standard library builtins (`len`/`int`/`str`/`upper`/`lower`/`now`)
+- [ ] Array/hash values, indexing and member access (refused by name today)
 - [ ] Multi-app package support
 - [ ] Real rendering pipeline (not XML strings)
 - [ ] Generic event dispatch (not hardcoded patterns)

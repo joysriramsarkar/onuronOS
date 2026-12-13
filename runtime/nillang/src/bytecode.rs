@@ -3,7 +3,10 @@ use crate::ast::Program;
 use serde::{Deserialize, Serialize};
 
 pub const BYTECODE_MAGIC: &[u8; 4] = b"NILB";
-pub const BYTECODE_VERSION: u16 = 1;
+/// v2 adds two AST variants (`Expr::Ternary`, `Stmt::Block`). The variants
+/// are additive, so v1 packages still deserialize; v2 is written so an older
+/// runtime refuses a package it cannot represent instead of misreading it.
+pub const BYTECODE_VERSION: u16 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompiledPackage {
@@ -33,7 +36,7 @@ impl CompiledPackage {
         if &pkg.magic != BYTECODE_MAGIC {
             return Err("Invalid bytecode magic header".to_string());
         }
-        if pkg.version != BYTECODE_VERSION {
+        if pkg.version != 1 && pkg.version != BYTECODE_VERSION {
             return Err(format!("Unsupported bytecode version: {}", pkg.version));
         }
         Ok(pkg)

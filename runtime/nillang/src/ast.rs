@@ -137,6 +137,9 @@ pub enum Stmt {
     Continue,
     /// `return <expr>` — leaves the enclosing function with a value.
     Return(Expr),
+    /// A braced statement sequence with its own scope. The parser uses it
+    /// to sequence a `for` loop's setup with its lowered `while`.
+    Block(Vec<Stmt>),
     /// Source position wrapper inserted by the parser. The VM records the span
     /// while executing `stmt`, so a dispatch failure can name line/column.
     /// Hand-built ASTs may omit it; old bytecode has no such wrapper.
@@ -162,6 +165,12 @@ pub enum Expr {
     Call {
         name: String,
         args: Vec<Expr>,
+    },
+    /// `<cond> ? <then> : <else>` — only the selected arm is evaluated.
+    Ternary {
+        cond: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
     },
 }
 
