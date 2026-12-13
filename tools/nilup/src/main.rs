@@ -190,6 +190,23 @@ fn cmd_sign(args: &[String]) -> Result<(), String> {
     );
     let image_sha256 = file_sha256(&dest_image)?;
 
+    // Boot-digest binding (ADR-0046 slice 2b): when the image is a
+    // gzip'd newc initramfs, sign its boot content digest so the
+    // device binds the slot to the tree nilinit will verify.
+    // Opaque (non-cpio) images stay unbound — loudly, not silently.
+    let boot_digest = match std::fs::read(&dest_image)
+        .ok()
+        .and_then(|b| nilupd::payload::boot_digest_of_cpio_gz(&b).ok())
+    {
+        Some(d) => Some(d),
+        None => {
+            eprintln!(
+                "[nilup] WARNING: image is not a readable cpio.gz initramfs; boot digest binding skipped"
+            );
+            None
+        }
+    };
+
     let mut manifest = UpdateManifest {
         name,
         version,
@@ -201,6 +218,7 @@ fn cmd_sign(args: &[String]) -> Result<(), String> {
         rollback_index,
         signature_hex: None,
         public_key_hex: None,
+        boot_content_digest: boot_digest,
     };
 
     sign_update(&mut manifest, &signing_key);
