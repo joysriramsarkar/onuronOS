@@ -98,5 +98,20 @@ fn main() {
         println!("APP DNS: denied non-unix platform");
     }
 
+    // Broker probe, fifth row (ADR-0044 amendment 4): with `--media`,
+    // query the media catalog through mediad's strict client. Broker
+    // peers may query but not rescan (enforced daemon-side); a granted
+    // launch prints `APP MEDIA: ok ...`, an ungranted one
+    // `APP MEDIA: denied ...`.
+    if std::env::args().any(|a| a == "--media") {
+        #[cfg(unix)]
+        match nilmedia::MediaClient::try_query(None, None) {
+            Ok(result) => println!("APP MEDIA: ok items={}", result.items.len()),
+            Err(e) => println!("APP MEDIA: denied {e}"),
+        }
+        #[cfg(not(unix))]
+        println!("APP MEDIA: denied non-unix platform");
+    }
+
     println!("APP: done");
 }

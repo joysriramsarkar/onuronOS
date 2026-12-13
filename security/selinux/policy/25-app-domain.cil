@@ -123,6 +123,10 @@
 ;; its domain type; broker peers are read-only daemon-side (ADR-0044
 ;; amendment 3: resolve/stats only, no cache insertion).
 (allow nilos_app_t dnsd_t (unix_stream_socket (connectto)))
+;; mediad binds its own socket (always-on), so the connectto target is
+;; its domain type; broker peers are read-only daemon-side (ADR-0044
+;; amendment 4: query/stats only, no catalog rescan).
+(allow nilos_app_t mediad_t (unix_stream_socket (connectto)))
 (allow nilos_app_t tmpfs_t (dir (search getattr read)))
 (allow nilos_app_t tmpfs_t (sock_file (write getattr open)))
 (allow nilos_app_t nilos_run_t (dir (search getattr read)))

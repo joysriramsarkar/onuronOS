@@ -135,6 +135,8 @@ audit: type=1400 audit(1.2:3): avc:  denied  { read open } for pid=12 comm="nild
             "[app] APP NOTIFY: denied notifyd is not reachable on /run/nilos/notify.sock: No such file or directory\n"
             "[app] APP DNS: ok found=true ip=Some(\"127.0.0.1\")\n"
             "[app] APP DNS: denied dnsd is not reachable on any known socket\n"
+            "[app] APP MEDIA: ok items=3\n"
+            "[app] APP MEDIA: denied mediad is not reachable on any known socket\n"
             "[NOTIFY BANNER] [org.onuron.appcheck] Broker probe: notify.post broker check\n"
             "APP PROBE: launch-granted=ok\n"
             "APP PROBE: launch-denied=ok\n"
@@ -148,6 +150,8 @@ audit: type=1400 audit(1.2:3): avc:  denied  { read open } for pid=12 comm="nild
         self.assertEqual(parsed["app"]["notify_denied"], "denied")
         self.assertEqual(parsed["app"]["dns_ok"], "ok")
         self.assertEqual(parsed["app"]["dns_denied"], "denied")
+        self.assertEqual(parsed["app"]["media_ok"], "ok")
+        self.assertEqual(parsed["app"]["media_denied"], "denied")
         self.assertEqual(
             parsed["app"]["notify_banners"], ["org.onuron.appcheck"]
         )

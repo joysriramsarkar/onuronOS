@@ -219,6 +219,20 @@ impl MediaService {
 
     /// Answer one framed IPC request. Pure enough to unit-test without a socket.
     pub fn handle_frame(&self, frame: &Frame) -> Frame {
+        self.handle_frame_for(frame, false)
+    }
+
+    /// Broker-aware dispatch (ADR-0044 amendment 4): peers admitted by
+    /// an app-grant file (`media.read`) may query and read stats, but
+    /// rescanning stays privileged — it rewrites the shared catalog
+    /// index other clients trust.
+    pub fn handle_frame_for(&self, frame: &Frame, broker_peer: bool) -> Frame {
+        if broker_peer && MessageType::from(frame.message_type) == MessageType::MediaRescan {
+            return nilsd::ipc::error_frame(
+                frame.request_id,
+                "broker peers may not rescan the media catalog",
+            );
+        }
         match MessageType::from(frame.message_type) {
             MessageType::Ping => Frame::new(MessageType::Pong, frame.request_id, b"pong".to_vec()),
             MessageType::MediaQuery => match frame.parse_json::<MediaQueryRequest>() {
@@ -296,7 +310,9 @@ fn main() {
             .unwrap_or_else(|| MEDIA_SOCK_PATH.to_string());
         let svc = Arc::clone(&service);
         std::thread::spawn(move || {
-            nilsd::ipc::serve("mediad", &sock_path, move |frame| svc.handle_frame(frame))
+            nilsd::ipc::serve_for("mediad", &sock_path, move |frame, broker_peer| {
+                svc.handle_frame_for(frame, broker_peer)
+            })
         });
     }
 
@@ -397,6 +413,49 @@ mod ipc_tests {
         let result: MediaQueryResult = resp.parse_json().unwrap();
         assert_eq!(result.items.len(), 1);
         assert_eq!(result.items[0].file_name, "song.mp3");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn broker_peer_queries_but_cannot_rescan() {
+        let tmp = std::env::temp_dir().join(format!("mediad_broker_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        fs::write(tmp.join("song.mp3"), b"id3").unwrap();
+
+        let svc = MediaService::new(tmp.join("index.json"));
+        // Privileged rescan indexes the file (existing behavior).
+        let rescan = MediaRescanRequest {
+            paths: Some(vec![tmp.to_string_lossy().to_string()]),
+        };
+        let resp =
+            svc.handle_frame(&Frame::with_json(MessageType::MediaRescan, 1, &rescan).unwrap());
+        assert_eq!(resp.message_type, u16::from(MessageType::MediaRescanResult));
+
+        // Broker peer: query goes through, rescan is refused and the
+        // catalog is untouched (a second file stays unindexed).
+        fs::write(tmp.join("late.flac"), b"fLaC").unwrap();
+        let query = MediaQueryRequest {
+            search: None,
+            media_type: None,
+        };
+        let resp = svc.handle_frame_for(
+            &Frame::with_json(MessageType::MediaQuery, 2, &query).unwrap(),
+            true,
+        );
+        assert_eq!(resp.message_type, u16::from(MessageType::MediaQueryResult));
+        let resp = svc.handle_frame_for(
+            &Frame::with_json(MessageType::MediaRescan, 3, &rescan).unwrap(),
+            true,
+        );
+        assert_eq!(resp.message_type, u16::from(MessageType::ErrorResponse));
+        let resp = svc.handle_frame(&Frame::with_json(MessageType::MediaQuery, 4, &query).unwrap());
+        let result: MediaQueryResult = resp.parse_json().unwrap();
+        assert_eq!(
+            result.items.len(),
+            1,
+            "broker rescan must not index new files"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
