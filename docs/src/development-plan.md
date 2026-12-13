@@ -710,10 +710,12 @@ release verifies. Effort: M.
       `nillang_bytecode` (load -> render/dispatch), `nilupd_payload`
       (signed-manifest parse/validate/canonicalize) and
       `nilkeyd_records` (derivation-free KeyRecord/KDF-params
-      validation + fscrypt policy parsing) targets added with
-      bounded CI smokes (`.github/workflows/fuzz-smoke.yml`, weekly);
-      the shell PIN-record parser (`shell/src/pin.rs`) target remains
-      open.
+      validation + fscrypt policy parsing) and `shell_pin`
+      (PIN-record parse/check, derivation only after bounds pass)
+      targets added with bounded CI smokes
+      (`.github/workflows/fuzz-smoke.yml`, weekly): all five
+      wishlist surfaces now have coverage-guided smokes —
+      crash-regression runs only, not continuous campaigns.
 - [ ] Expand the attack harness: ptrace/user-ns, devices cgroup, network
       namespace bypass, `/proc` mounts.
 - [ ] Per-app UID allocation and lifecycle; SELinux domain per app.

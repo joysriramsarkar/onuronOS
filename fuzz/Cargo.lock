@@ -572,6 +572,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "nilandroid-client"
+version = "0.1.0"
+dependencies = [
+ "nilprotocol",
+ "serde_json",
+]
+
+[[package]]
+name = "nilaudio"
+version = "0.1.0"
+dependencies = [
+ "nilprotocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nilbus-client"
+version = "0.1.0"
+dependencies = [
+ "nilprotocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nilcam"
+version = "0.1.0"
+dependencies = [
+ "nilprotocol",
+]
+
+[[package]]
 name = "nilkeyd"
 version = "0.1.0"
 dependencies = [
@@ -596,6 +629,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nilnet"
+version = "0.1.0"
+dependencies = [
+ "nilprotocol",
+]
+
+[[package]]
+name = "nilnotify"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nilpkg"
 version = "0.1.0"
 dependencies = [
@@ -615,6 +663,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nilpower"
+version = "0.1.0"
+dependencies = [
+ "nilprotocol",
+]
+
+[[package]]
 name = "nilprotocol"
 version = "0.1.0"
 dependencies = [
@@ -631,6 +686,38 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+]
+
+[[package]]
+name = "nilshell"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "nilandroid-client",
+ "nilaudio",
+ "nilbus-client",
+ "nilcam",
+ "nilnet",
+ "nilnotify",
+ "nilpkg",
+ "nilpower",
+ "nilprotocol",
+ "nilsd",
+ "nilsr-client",
+ "nilweb",
+ "rand",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "nilsr-client"
+version = "0.1.0"
+dependencies = [
+ "nilprotocol",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -660,6 +747,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nilweb"
+version = "0.1.0"
+dependencies = [
+ "ureq",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -674,6 +768,7 @@ dependencies = [
  "nillang",
  "nilpkg",
  "nilprotocol",
+ "nilshell",
  "nilupd",
  "serde_json",
 ]
