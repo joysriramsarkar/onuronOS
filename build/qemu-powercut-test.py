@@ -8,6 +8,11 @@ halts at a named boundary, and then the host SIGKILLs QEMU (disk `cache=none`,
 so unsynced writes are genuinely lost). A second boot verifies that the active
 slot is still a complete system (old or new, never a mix).
 
+The same guest binary also runs the ADR-0046 downgraded-slot
+scenario (pc_phase=downgrade): apply a signed payload, roll back,
+tamper the recorded boot digest in slot metadata, and assert the
+next rollback is refused with the previous slot still active.
+
 Usage:
     python3 build/qemu-powercut-test.py [--points Point1,Point2] [--keep]
 
@@ -18,6 +23,7 @@ Exit 77 = environment missing (qemu, kernel, musl-gcc, release binaries).
 import argparse
 import gzip
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -279,10 +285,37 @@ def main(argv=None):
             else:
                 print(f"[OK] {point}: active slot {active} is complete {checks}")
 
+        # Downgraded-slot case (ADR-0046 slice 2 / P1-1.5): one boot
+        # applies the payload, rolls back, tampers slot B's recorded
+        # boot digest, and asserts the next rollback is refused.
+        disk = os.path.join(work, "disk-downgrade.img")
+        shutil.copyfile(pristine, disk)
+        dg_log = boot(disk, initrd, "downgrade", cache="writeback")
+        if dg_log is None:
+            return 77
+        m = re.search(r"DOWNGRADE_ROLLBACK2_RC=(\d+)", dg_log)
+        dg_ok = (
+            "DOWNGRADE_APPLY_RC=0" in dg_log
+            and "DOWNGRADE_ROLLBACK1_RC=0" in dg_log
+            and "DOWNGRADE_TAMPER=1" in dg_log
+            and m is not None
+            and int(m.group(1)) != 0
+            and "boot digest does not match" in dg_log
+            and "ACTIVE=A" in dg_log
+        )
+        if not dg_ok:
+            failures.append("downgrade: tampered boot digest was not refused in-guest")
+            print(f"[FAIL] downgrade scenario\n{(dg_log or '')[-3000:]}")
+        else:
+            print("[OK] downgrade: tampered boot digest refused, slot A still active")
+
         if failures:
-            print(f"[FAIL] {len(failures)} boundary/boundaries did not recover")
+            print(f"[FAIL] {len(failures)} check(s) failed")
             return 1
-        print(f"[PASS] all {len(points)} power-cut boundaries recovered to a complete active slot")
+        print(
+            f"[PASS] all {len(points)} power-cut boundaries recovered "
+            "+ downgrade scenario refused a tampered slot"
+        )
         return 0
     finally:
         if not args.keep:

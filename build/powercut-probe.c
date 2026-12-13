@@ -8,6 +8,9 @@
 //                                        (halts at the point; the host SIGKILLs
 //                                         QEMU so the page cache is lost)
 //   pc_phase=verify                   -> nilupd check-slot A / B, print ACTIVE
+//   pc_phase=downgrade                -> apply payload, roll back, tamper
+//                                        slot B's recorded boot digest,
+//                                        roll back again (must be refused)
 //
 // The harness asserts that after every crash the active slot is complete.
 // Alpine's ext4/virtio_blk support is modular, so the initramfs carries the
@@ -116,6 +119,51 @@ static int run(char *const argv[], const char *crash) {
     return 128 + WTERMSIG(status);
 }
 
+// Rewrite the boot_content_digest value in a slot's meta.json
+// (same-length in-place hex flip) and fsync. The digest stays
+// 64-hex-shaped, so only nilupd's recorded-digest comparison can
+// catch it — that refusal is the downgrade scenario under test.
+static int tamper_boot_digest(const char *slot) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/slots/%s/meta.json", INSTALL_ROOT, slot);
+    int fd = open(path, O_RDWR);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) < 0 || st.st_size <= 0 || st.st_size > 65536) {
+        close(fd);
+        return 0;
+    }
+    char *buf = malloc(st.st_size);
+    if (!buf) {
+        close(fd);
+        return 0;
+    }
+    if (read(fd, buf, st.st_size) != st.st_size) {
+        free(buf);
+        close(fd);
+        return 0;
+    }
+    char *key = strstr(buf, "\"boot_content_digest\"");
+    char *val = key ? strchr(key, ':') : NULL;
+    val = val ? strchr(val, '"') : NULL;
+    if (!val) {
+        free(buf);
+        close(fd);
+        return 0;
+    }
+    val++;
+    if (val + 64 > buf + st.st_size || memchr(val, '"', 64) != NULL) {
+        free(buf);
+        close(fd);
+        return 0;
+    }
+    memset(val, val[0] == 'f' ? '0' : 'f', 64);
+    int ok = (pwrite(fd, buf, st.st_size, 0) == st.st_size) && (fsync(fd) == 0);
+    free(buf);
+    close(fd);
+    return ok ? 1 : 0;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     mkdir("/proc", 0755);
@@ -143,6 +191,30 @@ int main(void) {
         int rc = run(argv, crash);
         say("APPLY_RC=%d\n", rc);
         finish(rc == 0 ? 0 : 1);
+    }
+
+    if (strcmp(phase, "downgrade") == 0) {
+        char *apply_argv[] = {"/bin/nilupd", "apply-payload", (char *)PAYLOAD_DIR, NULL};
+        int rc = run(apply_argv, NULL);
+        say("DOWNGRADE_APPLY_RC=%d\n", rc);
+        char *rollback_argv[] = {"/bin/nilupd", "rollback", NULL};
+        rc = run(rollback_argv, NULL);
+        say("DOWNGRADE_ROLLBACK1_RC=%d\n", rc);
+        int tampered = tamper_boot_digest("B");
+        say("DOWNGRADE_TAMPER=%d\n", tampered);
+        rc = run(rollback_argv, NULL);
+        say("DOWNGRADE_ROLLBACK2_RC=%d\n", rc);
+        char active[16] = {0};
+        char path[256];
+        snprintf(path, sizeof(path), "%s/active", INSTALL_ROOT);
+        int fd = open(path, O_RDONLY);
+        if (fd >= 0) {
+            ssize_t n = read(fd, active, sizeof(active) - 1);
+            close(fd);
+            if (n > 0) active[n] = 0;
+        }
+        say("ACTIVE=%s\n", active[0] ? active : "?");
+        finish(0);
     }
 
     // verify phase

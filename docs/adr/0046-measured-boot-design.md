@@ -134,3 +134,11 @@ Implemented as designed, with two concrete choices:
   divergence. Legacy manifests without the field are unchanged.
   Remaining under P1-1.2: only the QEMU downgraded-slot harness
   case (refusal is unit-proven for both layouts).
+- **Downgraded-slot QEMU case (2026-12-13, P1-1.2/P1-1.5 complete):**
+  `qemu-powercut-test.py` gained a `downgrade` guest scenario: the
+  real guest `nilupd` applies a signed payload (boot digest
+  recorded in slot metadata), rolls back, the probe tampers slot
+  B's recorded digest in `meta.json`, and the next rollback is
+  refused in-guest with the previous slot still active. P1-1.2 is
+  complete at the software-root level; the TPM/hardware slices
+  remain PLANNED.
