@@ -593,7 +593,8 @@ Tasks:
       sampled 2026-12-12: n=5, 1017–1162 ms — see the budgets evidence;
       soak growth bounds already gate CI); tightening the readiness
       window to the budget needs CI-runner variance samples first
-      (local samples recorded, deliberately not substituted).
+      (local samples recorded, deliberately not substituted;
+      qemu-smoke now prints boot_ms so CI samples accumulate).
 - [ ] P1-6.4 Extend `nilperf` with a real client and a frame-pacing budget.
 - [ ] P1-6.5 **Hardware-presenter performance budget** (*Task ID: DSP-1,
       Priority P1, depends on P1-4.3 display rung*). ADR-0042 records the
@@ -658,8 +659,10 @@ deferred. Effort: XL.
 - [x] NilLang fuzz smoke: deterministic parser/program/bytecode generators
       (no panics, typed errors, budget holds) found two real bugs — i64 overflow
       and unbounded string growth — both now typed errors.
-- [ ] Coverage-guided fuzzing (`cargo-fuzz`/libFuzzer target, corpus, Miri);
-      the current test is a smoke test, not a proof.
+- [ ] Coverage-guided fuzzing beyond the bounded smokes (`cargo-fuzz`
+      targets + weekly CI smokes landed for every parser surface);
+      a continuous campaign (corpus service) and Miri remain open;
+      the deterministic NilLang smoke is still not a proof.
 - [ ] `.nilax` release signing: HSM/offline key, not the dev key; verify on
       install and before launch.
 - [x] Alap lifecycle, state and layer boundaries documented with tests
@@ -707,9 +710,9 @@ release verifies. Effort: M.
 
 ### P2-4. Security testing and hardening
 
-- [ ] Fuzz targets: `nilprotocol` frame parser, `nilpkg` archive extraction,
+- [x] Fuzz targets: `nilprotocol` frame parser, `nilpkg` archive extraction,
       NilLang parser/VM, `nilupd` manifest, fscrypt policy parser.
-      Partial (`fuzz/` workspace): `nilprotocol_frame`, `nilpkg_package`,
+      Done (`fuzz/` workspace): `nilprotocol_frame`, `nilpkg_package`,
       `nillang_source` (parse -> compile -> bounded VM run),
       `nillang_bytecode` (load -> render/dispatch), `nilupd_payload`
       (signed-manifest parse/validate/canonicalize) and
