@@ -113,3 +113,13 @@ Implemented as designed, with two concrete choices:
   divergence, not a hardware root — slot metadata itself is
   unsigned; binding a slot to the *running* verified digest needs
   the TPM/hardware slice.
+- **Release cross-check (slice 2b, 2026-12-13):** `check-release.py`
+  verifies the recorded `boot_content_digest` against the
+  `content_sha256` inside the boot manifest embedded in the
+  initramfs artifact (stdlib newc reader; mismatched or stale
+  assembly fails the release check; absent field is a SKIP for
+  pre-slice builds). Verifying the embedded manifest's *signature*
+  in check-release remains future work — nilinit verifies it at
+  boot (anchor: bootloader-passed digest), and a release-side proof
+  wants a verifier command rather than a second crypto stack in
+  the checker.

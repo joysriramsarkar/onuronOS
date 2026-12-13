@@ -37,6 +37,7 @@ Usage:
 """
 import argparse
 import hashlib
+import gzip
 import json
 import os
 import shutil
@@ -252,6 +253,85 @@ def check_signature(
     return Check("FAIL", "signed update verification", detail)
 
 
+def _read_cpio_newc(data):
+    """Parse an SVR4 newc (070701) archive into [(name, mode, content)].
+
+    The mkinitramfs writer emits no hardlinks and pads name/data to
+    4-byte boundaries. Raises ValueError on malformed input instead
+    of guessing offsets.
+    """
+    entries = []
+    offset = 0
+    while offset + 110 <= len(data):
+        header = data[offset:offset + 110]
+        if header[:6] != b"070701":
+            raise ValueError("bad newc magic")
+        fields = [int(header[i:i + 8], 16) for i in range(6, 110, 8)]
+        _ino, mode, _uid, _gid, _nlink, _mtime, filesize = fields[:7]
+        namesize = fields[11]
+        name_start = offset + 110
+        name_end = name_start + namesize
+        if namesize == 0 or name_end > len(data):
+            raise ValueError("truncated newc name")
+        name = data[name_start:name_end].split(b"\x00")[0].decode(
+            "utf-8", "surrogateescape"
+        )
+        data_start = name_end + ((4 - ((110 + namesize) % 4)) % 4)
+        content_end = data_start + filesize
+        if content_end > len(data):
+            raise ValueError("truncated newc data")
+        if name == "TRAILER!!!":
+            return entries
+        entries.append((name, mode, data[data_start:content_end]))
+        offset = content_end + ((4 - (filesize % 4)) % 4)
+        if len(entries) > 1_000_000:
+            raise ValueError("implausible newc entry count")
+    raise ValueError("unterminated newc archive")
+
+
+def _check_boot_digest_binding(release_dir, manifest, recorded):
+    """ADR-0046 slice 2: the release manifest's recorded boot digest
+    must equal the content digest inside the boot manifest embedded
+    in the initramfs artifact. Catches mismatched/stale artifact
+    assembly; the embedded manifest's signature is verified at boot
+    by nilinit (anchor = bootloader-passed digest)."""
+    title = "boot digest binding"
+    if not isinstance(recorded, str) or not recorded:
+        return Check("FAIL", title, "recorded boot_content_digest is not a digest string")
+    initrd_meta = manifest.get("initramfs")
+    name = initrd_meta.get("file") if isinstance(initrd_meta, dict) else None
+    relative = safe_relative_path(name) if name else None
+    path = os.path.join(release_dir, relative) if relative else None
+    if not path or not os.path.isfile(path):
+        return Check(
+            "FAIL",
+            title,
+            "initramfs artifact missing; cannot verify embedded boot manifest",
+        )
+    try:
+        with gzip.open(path, "rb") as handle:
+            entries = _read_cpio_newc(handle.read())
+    except (OSError, ValueError) as exc:
+        return Check("FAIL", title, f"initramfs is not a readable newc archive: {exc}")
+    embedded_raw = next(
+        (c for n, _m, c in entries if n == "etc/nilos/boot-manifest.json"), None
+    )
+    if embedded_raw is None:
+        return Check("FAIL", title, "no embedded boot manifest in initramfs")
+    try:
+        embedded = json.loads(embedded_raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        return Check("FAIL", title, f"embedded boot manifest is unreadable: {exc}")
+    actual = embedded.get("content_sha256") if isinstance(embedded, dict) else None
+    if actual != recorded:
+        return Check(
+            "FAIL",
+            title,
+            f"embedded content_sha256 {str(actual)[:16]}… != recorded {str(recorded)[:16]}…",
+        )
+    return Check("OK", title, "embedded boot manifest digest matches release manifest")
+
+
 def verify_release(
     release_dir,
     required=(),
@@ -395,6 +475,20 @@ def verify_release(
                         f"manifest {label} is not covered by {CHECKSUMS_NAME}: {name}",
                     )
                 )
+
+        recorded_boot_digest = manifest.get("boot_content_digest")
+        if recorded_boot_digest is None:
+            checks.append(
+                Check(
+                    "SKIP",
+                    "boot digest binding",
+                    "no boot_content_digest recorded (pre-slice build)",
+                )
+            )
+        else:
+            checks.append(
+                _check_boot_digest_binding(release_dir, manifest, recorded_boot_digest)
+            )
 
     tracked = set(DEFAULT_REQUIRED) | checksum_names
     if manifest is not None:

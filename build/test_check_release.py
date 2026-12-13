@@ -37,6 +37,7 @@ def write_release(
     manifest_size_override=None,
     non_release=False,
     extra_checksum=None,
+    boot_content_digest=None,
 ):
     os.makedirs(root, exist_ok=True)
     with open(os.path.join(root, KERNEL_NAME), "wb") as handle:
@@ -67,6 +68,8 @@ def write_release(
         },
         "verified": True,
     }
+    if boot_content_digest is not None:
+        manifest["boot_content_digest"] = boot_content_digest
     with open(os.path.join(root, "manifest.json"), "w", encoding="utf-8") as handle:
         json.dump(manifest, handle, indent=2)
 
@@ -88,6 +91,25 @@ def run_main(argv):
     return code, stdout.getvalue()
 
 
+def cpio_with_boot_manifest(content_sha256):
+    mk = _load("mkinitramfs_for_boot_binding", "mkinitramfs.py")
+    with tempfile.TemporaryDirectory() as td:
+        etc = os.path.join(td, "etc", "nilos")
+        os.makedirs(etc)
+        with open(os.path.join(etc, "boot-manifest.json"), "w", encoding="utf-8") as fh:
+            json.dump({"format": 1, "content_sha256": content_sha256}, fh)
+        return mk.serialize_initramfs(td)
+
+
+def cpio_without_boot_manifest():
+    mk = _load("mkinitramfs_for_boot_binding", "mkinitramfs.py")
+    with tempfile.TemporaryDirectory() as td:
+        os.makedirs(os.path.join(td, "usr", "bin"))
+        with open(os.path.join(td, "usr", "bin", "hello"), "wb") as fh:
+            fh.write(b"hello\n")
+        return mk.serialize_initramfs(td)
+
+
 class ReleaseVerificationTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -104,6 +126,50 @@ class ReleaseVerificationTests(unittest.TestCase):
         code, stdout = self.verify()
         self.assertEqual(code, 0, stdout)
         self.assertIn("RESULT: PASS", stdout)
+
+    def test_boot_digest_binding_match_passes(self):
+        digest = "a" * 64
+        write_release(
+            self.root,
+            initramfs=cpio_with_boot_manifest(digest),
+            boot_content_digest=digest,
+        )
+        code, stdout = self.verify()
+        self.assertEqual(code, 0, stdout)
+        self.assertIn("boot digest binding", stdout)
+
+    def test_boot_digest_binding_mismatch_fails(self):
+        write_release(
+            self.root,
+            initramfs=cpio_with_boot_manifest("b" * 64),
+            boot_content_digest="a" * 64,
+        )
+        code, stdout = self.verify()
+        self.assertNotEqual(code, 0, stdout)
+        self.assertIn("boot digest binding", stdout)
+
+    def test_boot_digest_binding_unreadable_initramfs_fails(self):
+        # Recorded digest but the initramfs is not a cpio archive at all.
+        write_release(self.root, boot_content_digest="a" * 64)
+        code, stdout = self.verify()
+        self.assertNotEqual(code, 0, stdout)
+        self.assertIn("boot digest binding", stdout)
+
+    def test_boot_digest_binding_missing_embedded_manifest_fails(self):
+        write_release(
+            self.root,
+            initramfs=cpio_without_boot_manifest(),
+            boot_content_digest="a" * 64,
+        )
+        code, stdout = self.verify()
+        self.assertNotEqual(code, 0, stdout)
+        self.assertIn("boot digest binding", stdout)
+
+    def test_boot_digest_binding_absent_is_skipped_not_failed(self):
+        write_release(self.root)
+        code, stdout = self.verify()
+        self.assertEqual(code, 0, stdout)
+        self.assertIn("boot digest binding", stdout)
 
     def test_tampered_file_fails(self):
         write_release(self.root)

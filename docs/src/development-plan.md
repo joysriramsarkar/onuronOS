@@ -371,9 +371,10 @@ Tasks:
       staged tree against it and records the computed digest in slot
       metadata; payload rollback re-verifies it and refuses
       divergence. `mkinitramfs` records the digest in the release
-      `manifest.json` when a boot manifest is embedded. Remaining:
-      check-release cross-verification, image-slot binding, and the
-      QEMU downgraded-slot case.*
+      `manifest.json` when a boot manifest is embedded; check-release
+      cross-verifies it against the embedded boot manifest (slice
+      2b). Remaining: image-slot binding verification and the QEMU
+      downgraded-slot case.*
 - [x] P1-1.3 Measured-boot ADR written (ADR-0046: software-root slice first, TPM PCR 8/9 design, 6T ABL reality). Implementation slices P1-1.1/1.2/1.5 remain open below. Write the measured-boot ADR: TPM event log, PCR usage, attestation
       flow, and what is still unproven without hardware.
 - [ ] P1-1.4 On the OnePlus 6T, integrate with the bootloader/ABL verification
