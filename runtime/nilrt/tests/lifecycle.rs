@@ -31,7 +31,12 @@ fn lifecycle_app_probe() {
 }
 
 fn temp_root(tag: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
+    let base = if cfg!(unix) {
+        PathBuf::from("/var/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    base.join(format!(
         "nilrt-e2e-{}-{}-{tag}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -106,7 +111,13 @@ fn run_app(app_id: &str, data_dir: &Path, value: &str) {
     ];
     std::env::set_var("NILRT_LIFECYCLE_VALUE", value);
     let spec = spec(app_id, data_dir);
-    lifecycle::launch(&spec, &probe.to_string_lossy(), &args).expect("sandbox launch");
+    let probe = probe.to_string_lossy().into_owned();
+    // The low-level sandbox entry unshares the caller's namespaces. Run it on
+    // a dedicated thread so the test harness keeps its host mounts afterward.
+    std::thread::spawn(move || lifecycle::launch(&spec, &probe, &args))
+        .join()
+        .expect("sandbox launcher thread must not panic")
+        .expect("sandbox launch");
 }
 
 fn read_state(data_dir: &Path) -> String {
@@ -153,6 +164,12 @@ fn install_launch_persist_relaunch_and_uninstall() {
 
     let data_dir = lifecycle::app_data_dir(&data_root, APP_ID);
     fs::create_dir_all(&data_dir).unwrap();
+    // The sandboxed probe runs under UID 1000 and writes into this fixture.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o777)).unwrap();
+    }
 
     // First launch writes app state.
     run_app(APP_ID, &data_dir, "first");

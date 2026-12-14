@@ -14,9 +14,11 @@ struct SettingsItem {
 app HelloNative {
     @State app_title: string = "Onuron Native NilLang"
     @State status: string = "Active"
+    @State launch_count: string = "0"
 
     on btn_launch {
         status = "Launched"
+        launch_count = int(launch_count) + 1
     }
 
     build() {
@@ -32,7 +34,27 @@ app HelloNative {
 
 #[test]
 fn test_end_to_end_native_app_pipeline() {
-    let tmp = tempdir().expect("tempdir");
+    // The Linux sandbox replaces /tmp with a private tmpfs. Keep the fixture
+    // on /var/tmp so the installed package remains visible after namespace
+    // setup; non-Linux hosts use their normal temporary directory.
+    let tmp = if cfg!(target_os = "linux") {
+        tempfile::Builder::new()
+            .prefix("nilrt-native-app-")
+            .tempdir_in("/var/tmp")
+    } else {
+        tempdir()
+    }
+    .expect("tempdir");
+    // The app is launched as its own uid (10042) in the sandbox. tempfile
+    // creates a 0700 parent, which prevents that uid from traversing to the
+    // installed package even though nilpkg correctly makes the package tree
+    // readable. Permit path traversal without allowing directory listing.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o711))
+            .expect("sandbox app uid must traverse the test root");
+    }
 
     // 1. Compile NilLang source (.nil -> bytecode)
     let bytecode =
@@ -65,7 +87,11 @@ fn test_end_to_end_native_app_pipeline() {
         "HelloNative",
         "1.0.0",
         "Sample Native NilLang App",
-        vec!["network".to_string()],
+        vec![
+            "network".to_string(),
+            "storage.read".to_string(),
+            "storage.write".to_string(),
+        ],
         &nib_path,
         &pkg_out,
         &signing_key,
@@ -123,7 +149,7 @@ fn test_end_to_end_native_app_pipeline() {
         data_dir: app_data_dir.to_string_lossy().into_owned(),
         uid: 10042,
         gid: 10042,
-        permissions: vec!["network".to_string()],
+        permissions: manifest.permissions.clone(),
         strict_permissions: true,
         mediate_paths: false,
         read_only_paths: Vec::new(),
@@ -136,11 +162,20 @@ fn test_end_to_end_native_app_pipeline() {
     std::env::set_var("NILC_PATH", nilc_bin);
 
     // Launch installed application through nilrt lifecycle (staging guard, data dir, cgroups, sandbox runner)
-    let launch_res = nilrt::lifecycle::launch_installed(
-        &app_root,
-        &spec,
-        &["--tap".to_string(), "btn_launch".to_string()],
-    );
+    // The low-level sandbox launcher unshares namespaces in its calling
+    // thread. Keep the test harness on the host namespace so the subsequent
+    // integrity/revocation checks can still write their fixtures.
+    let launch_app_root = app_root.clone();
+    let launch_spec = spec.clone();
+    let launch_res = std::thread::spawn(move || {
+        nilrt::lifecycle::launch_installed(
+            &launch_app_root,
+            &launch_spec,
+            &["--tap".to_string(), "btn_launch".to_string()],
+        )
+    })
+    .join()
+    .expect("sandbox launch thread must not panic");
     // Namespace creation needs privileges some environments (containers,
     // restricted CI) do not grant. The sandbox refuses unconfined execution
     // there by design, so this test skips instead of failing — the refusal
@@ -161,6 +196,49 @@ fn test_end_to_end_native_app_pipeline() {
         app_data_dir.is_dir(),
         "Private app data directory must be created"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::metadata(&app_data_dir).expect("app data metadata");
+        assert_eq!(metadata.uid(), 10042, "app data belongs to the app uid");
+        assert_eq!(metadata.mode() & 0o777, 0o700, "app data is private");
+    }
+
+    // A second signed launch must reload state through the runtime's granted
+    // storage capabilities and execute the real app handler again.
+    let saved_state = app_data_dir.join("nillang-state.json");
+    assert!(
+        saved_state.is_file(),
+        "granted storage.write saves app state"
+    );
+    let mut persisted_vm = nillang::load_package(&fs::read(&installed_bin).unwrap())
+        .unwrap()
+        .with_capabilities(manifest.permissions.clone());
+    persisted_vm
+        .load_persistent_state(&saved_state)
+        .expect("load state from the signed app's data directory");
+    assert_eq!(persisted_vm.get_state("launch_count"), Some("1"));
+    assert_eq!(persisted_vm.get_state("status"), Some("Launched"));
+
+    let second_root = app_root.clone();
+    let second_spec = spec.clone();
+    std::thread::spawn(move || {
+        nilrt::lifecycle::launch_installed(
+            &second_root,
+            &second_spec,
+            &["--tap".to_string(), "btn_launch".to_string()],
+        )
+    })
+    .join()
+    .expect("second sandbox launch thread must not panic")
+    .expect("second signed launch runs the app handler");
+    persisted_vm = nillang::load_package(&fs::read(&installed_bin).unwrap())
+        .unwrap()
+        .with_capabilities(manifest.permissions.clone());
+    persisted_vm
+        .load_persistent_state(&saved_state)
+        .expect("load state after the second launch");
+    assert_eq!(persisted_vm.get_state("launch_count"), Some("2"));
 
     // 8. Verify true touch-event hit testing -> reactive VM state update -> recomposition -> rendering
     let installed_bytes = fs::read(&installed_bin).expect("read installed bytecode");
@@ -261,7 +339,7 @@ fn test_end_to_end_native_app_pipeline() {
     );
     assert!(
         !policy.has_permission("storage.write"),
-        "Storage write must be denied when ungranted"
+        "The separate policy probe must deny storage.write when ungranted"
     );
 
     // Private app data access allowed, other app data denied

@@ -80,7 +80,13 @@ fn reduced_memory_limit_is_reported_not_fatal() {
         memory_limit_bytes: Some(256 * 1024 * 1024),
         selinux_context: None,
     };
-    lifecycle::launch(&spec, &probe.to_string_lossy(), &args).expect("launch with memory limit");
+    let probe = probe.to_string_lossy().into_owned();
+    // Namespace entry is per-thread; leave the test harness in its original
+    // mount namespace so it can read the app's verdict after launch.
+    std::thread::spawn(move || lifecycle::launch(&spec, &probe, &args))
+        .join()
+        .expect("sandbox launcher thread must not panic")
+        .expect("launch with memory limit");
 
     let verdict = fs::read_to_string(data_dir.join("memory_probe.txt"))
         .expect("the app did not report the allocation result");

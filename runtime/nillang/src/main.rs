@@ -129,13 +129,35 @@ fn main() {
                 read_file(path)
             };
 
-            let mut vm = match nillang::load_package(&bytes) {
+            let vm = match nillang::load_package(&bytes) {
                 Ok(vm) => vm,
                 Err(e) => {
                     eprintln!("[nilc] Bytecode Error: {e}");
                     std::process::exit(1);
                 }
             };
+            let permissions: Vec<String> = match env::var("NIL_APP_PERMISSIONS") {
+                Ok(raw) => match serde_json::from_str(&raw) {
+                    Ok(caps) => caps,
+                    Err(err) => {
+                        eprintln!("[nilc] invalid NIL_APP_PERMISSIONS: {err}");
+                        std::process::exit(1);
+                    }
+                },
+                Err(_) => Vec::new(),
+            };
+            let mut vm = vm.with_capabilities(permissions);
+            let state_path = env::var_os("NIL_DATA_DIR")
+                .filter(|path| !path.is_empty())
+                .map(|path| Path::new(&path).join("nillang-state.json"));
+            if vm.has_capability(nillang::capabilities::STORAGE_READ) {
+                if let Some(path) = &state_path {
+                    if let Err(err) = vm.load_persistent_state(path) {
+                        eprintln!("[nilc] cannot load app state: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
             println!(
                 "[nilc] Executing native NilLang app: {}",
                 vm.package.app_name
@@ -158,19 +180,34 @@ fn main() {
                 Err(e) => eprintln!("[nilc] Alap Component Warning: {e}"),
             }
 
-            // Interactive event or state update simulation
+            // Dispatch the requested app handler through the same VM used by
+            // the native runtime. Never synthesize state for an unknown event.
             let mut i = 3;
             while i < args.len() {
                 if args[i] == "--tap" && i + 1 < args.len() {
                     let tap_key = &args[i + 1];
-                    vm.update_state("status", "Launched");
-                    vm.update_state(tap_key, "Tapped");
+                    if !vm.dispatch_event(tap_key, "tap") {
+                        eprintln!(
+                            "[nilc] app handler '{}' failed: {}",
+                            tap_key,
+                            vm.last_error.as_deref().unwrap_or("handler not found")
+                        );
+                        std::process::exit(1);
+                    }
                     if let Ok(updated_scene) = vm.render_scene() {
                         println!("[nilc] Post-Event Scene:\n{updated_scene}");
                     }
                     i += 1;
                 }
                 i += 1;
+            }
+            if vm.has_capability(nillang::capabilities::STORAGE_WRITE) {
+                if let Some(path) = &state_path {
+                    if let Err(err) = vm.save_persistent_state(path) {
+                        eprintln!("[nilc] cannot save app state: {err}");
+                        std::process::exit(1);
+                    }
+                }
             }
         }
         _ => {

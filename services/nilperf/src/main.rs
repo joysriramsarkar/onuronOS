@@ -299,10 +299,9 @@ mod tests {
             launch_type: "cold".to_string(),
             latency_ms: 120,
         };
-        let resp = handle_frame_for(
+        let resp = handle_frame(
             &profiler,
             &Frame::with_json(MessageType::PerfRecordLaunch, 1, &req).unwrap(),
-            false,
         );
         assert_eq!(resp.message_type, u16::from(MessageType::PerfLaunchResult));
 
@@ -321,10 +320,9 @@ mod tests {
         assert!(!snap.is_simulated);
 
         // Privileged snapshot retains the history.
-        let resp = handle_frame_for(
+        let resp = handle_frame(
             &profiler,
             &Frame::new(MessageType::PerfStatus, 3, Vec::new()),
-            false,
         );
         let snap: SystemPerfSnapshot = resp.parse_json().unwrap();
         assert_eq!(snap.recent_launches.len(), 1);
