@@ -572,3 +572,49 @@ The present path no longer errors, but SF's binder pool still starves
 for tens of seconds inside the vendor image's capability path. The DMS
 deadlock is **improved, not fixed**; `sys.boot_completed` remains
 unreached and no Android UI is claimed. Tracked in issue #105.
+
+### Runs 44–50 (2026-12-13/14): DMS root cause fixed via GLES backend; wall moved to PMS/OMS/HAL
+
+The launcher's dumper now records kernel stacks (`/proc/<tid>/stack`) and,
+when ≥3 SF/HWC threads park in `binder_ioctl`, bounded `debuggerd -b` native
+backtraces (max 3 per boot; it does not signal-kill the target). Findings,
+one bottleneck at a time:
+
+- **Run 44 (root cause):** SF main thread in `composeSurfaces` futex-waits
+  on the RenderEngine future while the render thread is inside
+  `libgallium_dri.so` → `libLLVM22.so` MCJIT (`SelectionDAGISel`,
+  `MCJIT::emitObject`): Skia shader compilation under TCG takes minutes.
+  Binder starvation (139 s in this run) is a *downstream symptom*.
+- **Run 45 (`GALLIUM_DRIVER=softpipe` on SF/HWC rc):** rejected — SF
+  aborts (signal 6) in `chooseEglConfig`, restart loop, no DMS progress.
+- **Run 46 (`debug.renderengine.backend=gles`, injected via the display
+  bridge props):** `RenderEngine with GLES Backend`; DMS phase now
+  completes in 1.5–3 s instead of tens of seconds. Next stack: SF main in
+  `eglClientWaitSync` (`gallium dri_client_wait_sync`) with frame 2 taking
+  37 s; watchdog still killed system_server 3×.
+- **Run 47 (all APK dirs trimmed as a bisect):** watchdog kills 0, but PMS
+  aborts with `There must be exactly one installer; found []` — the trim
+  overshot. Proves the package scan load *is* what trips the 60 s watchdog
+  (main thread stays runnable for minutes, it is not deadlocked).
+- **Run 48 (apps restored + `ro.hw_timeout_multiplier=10`, AOSP's own
+  slow-hardware knob, bridge props):** watchdog deadline scaled (~600 s,
+  kills dropped to 2 over 1800 s) but the main thread then spent 10 min in
+  `IIdmap2.createIdmap` (OverlayManagerService switching user, 50 overlay
+  APKs in `product/overlay`); later instances reuse the idmap cache and
+  progressed to `SecondaryZygotePreload` (17.4 s).
+- **Run 49/50 (overlays moved out, 50 entries, reversible):** a single
+  system_server instance, no watchdog kills, OMS passed; at 300 s it was
+  in `startOtherServices` (`InstallSystemProviders`), at 480 s it was
+  retrying a missing vendor HAL: `android.hardware.sensors@1.0::ISensors/
+  default` ("Waited one second for ...", repeated). `sys.boot_completed`
+  remains 0.
+
+Committed from this work (nilandroidd, display-bridge only): the GLES
+backend and watchdog-multiplier props, and the launcher diagnostics.
+The overlay trim and the rc-file experiments are image-side bisect
+steps (outside the repo, reversible), not product decisions.
+
+Honest status: the DMS deadlock's *cause* was found and removed (GLES
+backend), and the next walls (PMS scan, OMS idmap, a missing sensors HAL)
+are each isolated with logs. The boot still does not complete; no Android
+UI is claimed.

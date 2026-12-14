@@ -18,6 +18,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+extern char **environ;
+
 static void probe(const char *path) {
     struct stat st;
     if (stat(path, &st) == 0) {
@@ -26,6 +28,35 @@ static void probe(const char *path) {
         printf("PROBE %s MISSING errno=%d (%s)\n", path, errno, strerror(errno));
     }
     fflush(stdout);
+}
+
+// Run debuggerd -b against a pid with a hard timeout (20s): native
+// backtraces for every thread. Output inherits stdout (the serial
+// console). A wedged target must not wedge the dumper loop.
+static int run_debuggerd(int pid, const char *label) {
+    printf("SFDEBUG %s pid=%d via debuggerd\n", label, pid);
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) {
+        char pidbuf[32];
+        snprintf(pidbuf, sizeof(pidbuf), "%d", pid);
+        char *argv[] = {"/system/bin/debuggerd", "-b", pidbuf, NULL};
+        execve("/system/bin/debuggerd", argv, environ);
+        fprintf(stderr, "SFDEBUG exec debuggerd failed errno=%d\n", errno);
+        _exit(127);
+    }
+    if (c < 0) return -1;
+    for (int i = 0; i < 200; i++) {
+        int st;
+        pid_t w = waitpid(c, &st, WNOHANG);
+        if (w == c) return WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+        usleep(100000);
+    }
+    kill(c, SIGKILL);
+    waitpid(c, NULL, 0);
+    printf("SFDEBUG %s pid=%d debuggerd timed out (killed)\n", label, pid);
+    fflush(stdout);
+    return -1;
 }
 
 int main(void) {
@@ -304,6 +335,7 @@ int main(void) {
     {
         pid_t dpid = fork();
         if (dpid == 0) {
+            int dumps_done = 0;
             for (int round = 0; round < 12; round++) {
                 pid_t ss = -1;
                 DIR *pd = opendir("/proc");
@@ -345,9 +377,10 @@ int main(void) {
                             close(fd);
                             if (n <= 0) continue;
                             cb[n] = 0;
-                            if (!strstr(cb, "surfaceflinger") &&
-                                !strstr(cb, "composer@2.1-service")) continue;
+                            int is_hwc = strstr(cb, "composer") != NULL;
+                            if (!strstr(cb, "surfaceflinger") && !is_hwc) continue;
                             int sf = atoi(e->d_name);
+                            int binder_waits = 0;
                             char tp[300];
                             snprintf(tp, sizeof(tp), "/proc/%d/task", sf);
                             DIR *td = opendir(tp);
@@ -365,8 +398,9 @@ int main(void) {
                                     if (nf >= 0) close(nf);
                                     if (wn > 0) wb[wn] = 0; else wb[0] = 0;
                                     if (nn > 0) nb[nn] = 0; else nb[0] = 0;
+                                    if (strstr(wb, "binder_ioctl") != NULL) binder_waits++;
                                     printf("SFWCHAN pid=%d(%s) tid=%s comm=%s wchan=%s\n",
-                                           sf, strstr(cb, "composer@2.1-service") ? "hwc" : "sf",
+                                           sf, is_hwc ? "hwc" : "sf",
                                            te->d_name, nb, wb);
                                     // Userspace stack via
                                     // /proc/<tid>/stack is kernel-only;
@@ -388,8 +422,46 @@ int main(void) {
                                             if (sb2[sn-1] != '\n') printf("\n");
                                         }
                                     }
+                                    // Kernel stack for the main thread
+                                    // and binder threads: the wait chain
+                                    // (futex/epoll/binder) with sleep
+                                    // depths userspace cannot show.
+                                    if (sf == atoi(te->d_name) ||
+                                        strstr(wb, "binder") != NULL) {
+                                        char kp[300];
+                                        snprintf(kp, sizeof(kp), "/proc/%d/task/%s/stack",
+                                                 sf, te->d_name);
+                                        int kfd = open(kp, O_RDONLY);
+                                        if (kfd >= 0) {
+                                            char kb[2048];
+                                            ssize_t kn = read(kfd, kb, sizeof(kb) - 1);
+                                            close(kfd);
+                                            if (kn > 0) {
+                                                kb[kn] = 0;
+                                                int shown2 = 0;
+                                                char *kl = kb;
+                                                while (kl && *kl && shown2 < 6) {
+                                                    char *keol = strchr(kl, '\n');
+                                                    if (keol) *keol = 0;
+                                                    printf("SFSTACK pid=%d tid=%s %s\n",
+                                                           sf, te->d_name, kl);
+                                                    shown2++;
+                                                    kl = keol ? keol + 1 : NULL;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 closedir(td);
+                                // Starvation signature: several threads
+                                // parked in binder_ioctl at once. Capture
+                                // userspace stacks (bounded: 3 dumps/boot)
+                                // — debuggerd stops threads briefly; it
+                                // does not signal-kill the target.
+                                if (binder_waits >= 3 && dumps_done < 3) {
+                                    dumps_done++;
+                                    run_debuggerd(sf, is_hwc ? "hwc" : "sf");
+                                }
                             }
                             // No break: both SF and hwcomposer are
                             // sampled on every round (the first match
@@ -431,23 +503,25 @@ int main(void) {
                             // Print only thread headers, state, held
                             // locks and display-related frames.
                             char *line = tb;
+                            int in_interest = 0;
                             while (line && *line) {
                                 char *eol = strchr(line, '\n');
                                 if (eol) *eol = 0;
-                                if (strstr(line, "\"") ||
-                                    strstr(line, "held by") ||
-                                    strstr(line, "waiting to lock") ||
-                                    strstr(line, "DisplayManager") ||
-                                    strstr(line, "SyncRoot") ||
-                                    strstr(line, "com.android.server.display") ||
-                                    strstr(line, "surfaceflinger") ||
-                                    strstr(line, "getBootDisplayMode") ||
-                                    strstr(line, "libbinder") ||
-                                    strstr(line, "libgui") ||
-                                    strstr(line, "bc ") ||
-                                    strstr(line, "#0") ||
-                                    strstr(line, "#1") ||
-                                    strstr(line, "#2")) {
+                                // Thread headers start with a quote:
+                                // print the full sections for main and
+                                // the DMS SyncRoot holder thread, plus
+                                // lock lines anywhere.
+                                if (line[0] == '"') {
+                                    in_interest =
+                                        strstr(line, "\"android.display\"") != NULL ||
+                                        strstr(line, "\"main\"") != NULL ||
+                                        strstr(line, "DisplayManager") != NULL;
+                                }
+                                if (in_interest ||
+                                    strstr(line, "held by") != NULL ||
+                                    strstr(line, "waiting to lock") != NULL ||
+                                    strstr(line, "SyncRoot") != NULL ||
+                                    strstr(line, "getBootDisplayMode") != NULL) {
                                     printf("SSDUMP| %s\n", line);
                                 }
                                 line = eol ? eol + 1 : NULL;

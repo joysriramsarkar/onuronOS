@@ -720,6 +720,26 @@ fn spawn_container(
             // other bridge props; zygote already logs "Using memfd
             // for future sealing" so the kernel supports it.
             "sys.use_memfd=1",
+            // Legacy GLES RenderEngine instead of SkiaGL (measured
+            // 2026-12-13 via debuggerd stacks): SF's render thread
+            // spends minutes in Mesa LLVM JIT (MCJIT emitObject)
+            // compiling Skia shaders under TCG; SF main futex-waits
+            // on the RenderEngine future, DMS's
+            // getBootDisplayModeSupport never returns inside the
+            // watchdog window, and system_server dies in a loop.
+            // The GLES backend corpus is tiny by comparison.
+            // (GALLIUM_DRIVER=softpipe instead aborts SF in
+            // chooseEglConfig — signal 6 restart loop, measured.)
+            "debug.renderengine.backend=gles",
+            // AOSP's own multiplier for slow (emulated) hardware:
+            // Watchdog and other framework timeouts read it. Measured
+            // 2026-12-13 under TCG: system_server's main thread stays
+            // runnable in the PackageManagerService scan for minutes,
+            // misses the 60 s watchdog check, and gets killed with
+            // "Blocked in handler on main thread" (4 kills/900 s; 0
+            // when the scan load was removed in a bisect run). This
+            // scales timeouts, it does not disable the watchdog.
+            "ro.hw_timeout_multiplier=10",
         ];
         inject_props(&rootfs.join("default.prop"), bridge_props);
         inject_props(&layout.vendor_dir.join("default.prop"), bridge_props);
