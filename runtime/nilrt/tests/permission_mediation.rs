@@ -41,6 +41,52 @@ fn chmod(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
+/// A rootfs launch needs the probe's ELF interpreter and shared libraries.
+/// The normal cases execute on the host root, but the pivot case deliberately
+/// removes that view, so stage the resolved runtime dependencies beside it.
+fn copy_runtime_deps(binary: &Path, rootfs: &Path) {
+    let output = Command::new("ldd")
+        .arg(binary)
+        .output()
+        .expect("run ldd to stage probe runtime dependencies");
+    assert!(
+        output.status.success(),
+        "ldd failed for {}: {}",
+        binary.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let listing = String::from_utf8_lossy(&output.stdout);
+    for line in listing.lines() {
+        let path = if let Some((_, resolved)) = line.split_once("=>") {
+            let resolved = resolved.trim();
+            if resolved.starts_with("not found") {
+                panic!("missing probe runtime dependency: {line}");
+            }
+            resolved.split_whitespace().next().unwrap_or("")
+        } else {
+            let first = line.split_whitespace().next().unwrap_or("");
+            if first.starts_with('/') {
+                first
+            } else {
+                continue;
+            }
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let source = Path::new(path);
+        let target = rootfs.join(path.trim_start_matches('/'));
+        fs::create_dir_all(target.parent().expect("runtime dependency parent")).unwrap();
+        fs::copy(source, &target).unwrap_or_else(|e| {
+            panic!(
+                "stage runtime dependency {} into {}: {e}",
+                source.display(),
+                target.display()
+            )
+        });
+    }
+}
+
 fn device_path() -> PathBuf {
     PathBuf::from(format!("/dev/video-nilrt-mediation-{}", std::process::id()))
 }
@@ -121,6 +167,7 @@ fn run_case(case: &str) {
         let p = rootfs.join("probe");
         fs::copy(&probe_src, &p).unwrap();
         chmod(&p, 0o755);
+        copy_runtime_deps(&probe_src, &rootfs);
         PathBuf::from("/probe")
     } else {
         let p = scratch.join("nilrt-permission-probe");

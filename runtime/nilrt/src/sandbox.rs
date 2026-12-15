@@ -609,6 +609,12 @@ where
     use nix::sys::prctl;
     use std::os::unix::process::CommandExt;
 
+    // Remember whether this is a pivot launch before entering the private
+    // namespaces. Some hosts change path visibility across unshare(), while
+    // the child still successfully pivots using the inherited mount tree.
+    let pivot_rootfs = (!config.rootfs.is_empty() && std::path::Path::new(&config.rootfs).is_dir())
+        .then(|| std::path::PathBuf::from(&config.rootfs));
+
     // ── 1. Drop privilege-escalation paths BEFORE namespace entry ────────────
     // PR_SET_NO_NEW_PRIVS prevents execve() from gaining privileges via
     // setuid/setgid bits or file capabilities inside the sandbox.
@@ -777,6 +783,10 @@ where
         .env_clear()
         .env("NIL_APP_ID", &config.app_id)
         .env("NIL_DATA_DIR", &config.data_dir)
+        .env(
+            "NIL_APP_PERMISSIONS",
+            serde_json::to_string(&config.permissions).unwrap_or_else(|_| "[]".to_string()),
+        )
         .env("PATH", "/usr/bin:/bin");
 
     if let Ok(val) = std::env::var("NILRT_LIFECYCLE_VALUE") {
@@ -839,9 +849,6 @@ where
         let policy =
             crate::permissions::AppPolicy::new(config.data_dir.clone(), config.permissions.clone())
                 .with_read_only_paths(read_paths);
-        let pivot_rootfs = (!config.rootfs.is_empty()
-            && std::path::Path::new(&config.rootfs).is_dir())
-        .then(|| std::path::PathBuf::from(&config.rootfs));
         if let Err(e) = supervisor.arm(crate::notify::Start {
             listener,
             app_pid: child.id(),
@@ -980,6 +987,10 @@ where
         .stderr(std::process::Stdio::inherit())
         .env("NIL_APP_ID", &config.app_id)
         .env("NIL_DATA_DIR", &config.data_dir)
+        .env(
+            "NIL_APP_PERMISSIONS",
+            serde_json::to_string(&config.permissions).unwrap_or_else(|_| "[]".to_string()),
+        )
         // Keep the same process-group and memory-limit contract as the real
         // sandbox so lifecycle tests exercise the same controls.
         .process_group(0);
@@ -1494,7 +1505,11 @@ where
     child
         .args(args)
         .env("NIL_APP_ID", &config.app_id)
-        .env("NIL_DATA_DIR", &config.data_dir);
+        .env("NIL_DATA_DIR", &config.data_dir)
+        .env(
+            "NIL_APP_PERMISSIONS",
+            serde_json::to_string(&config.permissions).unwrap_or_else(|_| "[]".to_string()),
+        );
     if let Ok(val) = std::env::var("NILRT_LIFECYCLE_VALUE") {
         child.env("NILRT_LIFECYCLE_VALUE", val);
     }

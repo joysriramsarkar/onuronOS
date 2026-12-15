@@ -295,6 +295,12 @@ mod imp {
         // short-lived client can commit and destroy its surface before the loop
         // ever drains, which looks like a dropped frame.
         println!("[   OK   ] event loop ready");
+        // Tests poll the log file for this line; stdout to a file may
+        // sit in a buffer, so flush the readiness line explicitly.
+        {
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+        }
 
         let mut last_generation = u64::MAX;
         let mut compositor = Compositor::default();
@@ -380,14 +386,23 @@ mod imp {
                             })
                         });
                     match burst {
-                        Ok(()) => println!(
-                            "[  INFO  ] input demo: injected pointer and key events into client {} surface {}",
-                            target.client, target.object
-                        ),
-                        // A dead client must not take the compositor down.
+                        Ok(()) => {
+                            println!(
+                                "[  INFO  ] input demo: injected pointer and key events into client {} surface {}",
+                                target.client, target.object
+                            );
+                            // Tests poll the log for this line after
+                            // receiving the burst; flush so the line is
+                            // not still sitting in a stdout buffer.
+                            use std::io::Write as _;
+                            let _ = std::io::stdout().flush();
+                            demo_done = true;
+                        }
+                        // A dead client must not take the compositor down,
+                        // and a transient delivery failure must not
+                        // permanently disable the demo: retry next frame.
                         Err(e) => eprintln!("[  WARN  ] input demo could not deliver: {e}"),
                     }
-                    demo_done = true;
                 }
             }
 

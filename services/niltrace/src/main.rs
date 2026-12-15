@@ -569,7 +569,17 @@ mod ipc_tests {
 
     #[test]
     fn status_and_mark_are_answered_without_ftrace() {
-        let svc = NilTraceService::new();
+        // Do not inspect or write the host's ftrace mount from a unit test.
+        // Rooted CI/dev hosts may have one, which would make this test's
+        // "without ftrace" expectation depend on the machine running it.
+        let svc = NilTraceService {
+            state: Arc::new(Mutex::new(TraceSessionState {
+                active: false,
+                ftrace_path: None,
+                recorded_events_count: 0,
+                last_exported_file: None,
+            })),
+        };
         let status: TraceStatusResponse = svc
             .handle_frame(&Frame::new(TRACE_STATUS, 1, Vec::new()))
             .parse_json()

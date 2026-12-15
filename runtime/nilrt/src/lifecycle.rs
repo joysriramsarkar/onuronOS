@@ -315,6 +315,8 @@ pub fn launch_installed(
     let data_dir = std::path::Path::new(&spec.data_dir);
     std::fs::create_dir_all(data_dir)
         .map_err(|e| format!("could not create data dir {}: {e}", data_dir.display()))?;
+    prepare_private_data_dir(data_dir, spec.uid, spec.gid)
+        .map_err(|e| format!("could not secure app data dir {}: {e}", data_dir.display()))?;
     let guard = LaunchGuard::begin(app_root, &spec.app_id).map_err(|e| e.to_string())?;
 
     let is_nib = exe.extension().and_then(|s| s.to_str()) == Some("nib")
@@ -367,6 +369,38 @@ pub fn launch_installed(
 
     guard.commit();
     result
+}
+
+/// Keep app data outside the replaceable package and make it private to the
+/// app's stable uid. Rootless development runs retain their current owner; the
+/// sandbox itself still refuses to drop to another uid without privilege.
+#[cfg(unix)]
+fn prepare_private_data_dir(path: &std::path::Path, uid: u32, gid: u32) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "app data path is not a real directory",
+        ));
+    }
+    if unsafe { libc::geteuid() } == 0 {
+        let path_c = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in data path")
+        })?;
+        if unsafe { libc::chown(path_c.as_ptr(), uid, gid) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn prepare_private_data_dir(_path: &std::path::Path, _uid: u32, _gid: u32) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Uninstall: remove the app directory *and* its data, as documented.

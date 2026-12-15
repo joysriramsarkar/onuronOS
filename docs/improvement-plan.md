@@ -62,12 +62,20 @@ The code that exists must be correct before more is built on top of it.
 
 ### A1. Linux-target CI must actually run
 
+> **Status note (2026-12-14):** The rationale and acceptance list below are the
+> original gate definition. The later baseline in `docs/development-plan.md`
+> (§2, recorded 2026-12-09/10) and the immediate-action note in §10 below report
+> x86_64 + aarch64 QEMU CI green, so the statement that the workflow "has not
+> been observed passing" is historical and superseded. This workspace review
+> did not rerun CI. The specific negative-control check (a deliberately failing
+> test must make CI red) is not separately evidenced in the current status docs;
+> confirm it before treating that sub-check as closed.
+
 - **Goal:** Every push builds for `x86_64-unknown-linux-musl`, runs the full
   test suite, packages the initramfs, and boots it under QEMU.
-- **Why now:** All verification so far has been on Windows. Linux-only code
-  (`unshare`, `flock`, `chroot`, sysfs parsing, musl linking) has never
-  executed. The new `.github/workflows/linux-qemu.yml` exists but has not
-  been observed passing.
+- **Original rationale:** All verification at the time was on Windows. Linux-only code
+  (`unshare`, `flock`, `chroot`, sysfs parsing, musl linking) had not yet
+  executed. This rationale is superseded by the later QEMU CI evidence above.
 - **Done when:**
   - The workflow is green on a clean runner.
   - `cargo test --workspace --all-targets` passes under the musl target.
