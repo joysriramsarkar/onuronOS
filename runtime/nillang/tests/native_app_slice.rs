@@ -32,6 +32,29 @@ app HelloNative {
 }
 "#;
 
+/// Whether this host permits the namespace creation the sandbox
+/// needs. The sandbox falls back to a direct (unconfined) launch
+/// when unshare fails, and deferred uid ownership cannot hold in
+/// that mode either — mirror the decision instead of asserting
+/// unconditionally (measured CI failure 2026-12-15: fallback taken
+/// because unshare returned EPERM, data dir stayed runner-owned).
+/// The probe runs in a throwaway thread; unshare is per-thread and
+/// the namespace dies with it.
+fn can_unshare_namespaces() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::thread::spawn(|| unsafe {
+            libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) == 0
+        })
+        .join()
+        .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 #[test]
 fn test_end_to_end_native_app_pipeline() {
     // The Linux sandbox replaces /tmp with a private tmpfs. Keep the fixture
@@ -200,7 +223,11 @@ fn test_end_to_end_native_app_pipeline() {
     {
         use std::os::unix::fs::MetadataExt;
         let metadata = fs::metadata(&app_data_dir).expect("app data metadata");
-        assert_eq!(metadata.uid(), 10042, "app data belongs to the app uid");
+        if can_unshare_namespaces() {
+            assert_eq!(metadata.uid(), 10042, "app data belongs to the app uid");
+        } else {
+            eprintln!("skipping app-uid ownership assert: sandbox took the unprivileged fallback");
+        }
         assert_eq!(metadata.mode() & 0o777, 0o700, "app data is private");
     }
 

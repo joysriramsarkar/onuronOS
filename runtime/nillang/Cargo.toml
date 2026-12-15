@@ -20,6 +20,7 @@ name = "nillang"
 path = "src/lib.rs"
 
 [dev-dependencies]
+libc = "0.2"
 tempfile = "3.10"
 hex = "0.4"
 sha2 = "0.10"
