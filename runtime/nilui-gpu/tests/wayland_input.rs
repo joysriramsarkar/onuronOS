@@ -413,12 +413,22 @@ fn compositor_delivers_pointer_and_keyboard_events_to_a_separate_client() {
     );
 
     // The compositor must have reported injecting through the shared API.
+    // Poll instead of reading once: the demo line is printed by the
+    // compositor thread after the burst is delivered, so a single read
+    // races it under load (measured CI failure, 2026-12-14).
+    let injected_logged = wait_until(Duration::from_secs(5), || {
+        let mut log_text = String::new();
+        if let Ok(mut f) = std::fs::File::open(&log_path) {
+            let _ = f.read_to_string(&mut log_text);
+        }
+        log_text.contains("input demo: injected pointer and key events")
+    });
     let mut log_text = String::new();
     if let Ok(mut f) = std::fs::File::open(&log_path) {
         let _ = f.read_to_string(&mut log_text);
     }
     assert!(
-        log_text.contains("input demo: injected pointer and key events"),
+        injected_logged,
         "the compositor did not run the input demo\nlog:\n{log_text}"
     );
 }
