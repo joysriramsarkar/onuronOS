@@ -3,8 +3,10 @@
 // quinn/rustls/ring require gcc/MinGW to build their C extensions.
 #![cfg(unix)]
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use quinn::{ClientConfig, Connection, Endpoint, ServerConfig};
@@ -51,6 +53,60 @@ pub fn make_server_endpoint(
 
 // ── TOFU certificate verifier ─────────────────────────────────────────────────
 
+/// Where the first-seen certificate fingerprint of each peer is remembered.
+/// Override with NILBUS_KNOWN_PEERS (used by tests).
+fn known_peers_path() -> PathBuf {
+    if let Ok(path) = std::env::var("NILBUS_KNOWN_PEERS") {
+        return PathBuf::from(path);
+    }
+    let base = match std::env::var("XDG_STATE_HOME") {
+        Ok(dir) => PathBuf::from(dir),
+        Err(_) => {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/var/lib".to_string());
+            PathBuf::from(home).join(".local/state")
+        }
+    };
+    base.join("nilbus").join("known_peers.json")
+}
+
+fn load_pins() -> HashMap<String, String> {
+    std::fs::read(known_peers_path())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn persist_pins(pins: &HashMap<String, String>) {
+    let path = known_peers_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match serde_json::to_vec_pretty(pins) {
+        Ok(bytes) => {
+            if let Err(e) = std::fs::write(&path, bytes) {
+                eprintln!("[nilbus:quic] could not persist known peers to {}: {e}", path.display());
+            }
+        }
+        Err(e) => eprintln!("[nilbus:quic] could not serialize known peers: {e}"),
+    }
+}
+
+fn pins() -> &'static Mutex<HashMap<String, String>> {
+    static PINS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    PINS.get_or_init(|| Mutex::new(load_pins()))
+}
+
+fn cert_fingerprint(der: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(der);
+    hex::encode(hasher.finalize())
+}
+
+fn supported_algorithms() -> rustls::crypto::WebPkiSupportedAlgorithms {
+    rustls::crypto::ring::default_provider().signature_verification_algorithms
+}
+
 #[derive(Debug)]
 struct ToFUVerifier {
     expected_id: String,
@@ -65,34 +121,59 @@ impl rustls::client::danger::ServerCertVerifier for ToFUVerifier {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let _ = (end_entity, server_name, &self.expected_id);
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
+        let expected_name = format!("{}.nilbus.local", self.expected_id);
+        let name_matches = match server_name {
+            rustls::pki_types::ServerName::DnsName(name) => {
+                let name = name.as_ref();
+                name == expected_name || name == self.expected_id
+            }
+            _ => false,
+        };
+        if !name_matches {
+            return Err(rustls::Error::General(format!(
+                "nilbus: certificate presented for {server_name:?}, expected {expected_name}"
+            )));
+        }
+
+        // Trust on first use: remember the certificate seen for this peer and
+        // refuse any other certificate later. Without the pin every peer is
+        // trivially impersonatable on the LAN.
+        let presented = cert_fingerprint(end_entity.as_ref());
+        let mut known = pins().lock().unwrap_or_else(|e| e.into_inner());
+        match known.get(&self.expected_id) {
+            Some(pinned) if pinned != &presented => Err(rustls::Error::General(format!(
+                "nilbus: certificate for {} does not match the pinned certificate",
+                self.expected_id
+            ))),
+            Some(_) => Ok(rustls::client::danger::ServerCertVerified::assertion()),
+            None => {
+                known.insert(self.expected_id.clone(), presented);
+                persist_pins(&known);
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+        }
     }
 
     fn verify_tls12_signature(
         &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &supported_algorithms())
     }
 
     fn verify_tls13_signature(
         &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &supported_algorithms())
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![
-            rustls::SignatureScheme::ED25519,
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::RSA_PSS_SHA256,
-        ]
+        supported_algorithms().supported_schemes()
     }
 }
 

@@ -52,24 +52,53 @@ impl SoftBusControl {
             let ctrl = self.clone();
 
             tokio::spawn(async move {
-                let mut buf = [0u8; 2048];
-                if let Ok(n) = stream.read(&mut buf).await {
-                    if n >= 4 && buf[..4] == nilprotocol::PROTOCOL_MAGIC {
-                        let mut cursor = std::io::Cursor::new(&buf[..n]);
-                        if let Ok(frame) = nilprotocol::Frame::read_from(&mut cursor) {
-                            let reply = ctrl.handle_frame(&frame).await;
-                            let mut out = Vec::new();
-                            if reply.write_to(&mut out).is_ok() {
-                                let _ = stream.write_all(&out).await;
-                                return;
-                            }
+                // Read until a complete nilprotocol frame is buffered (or the
+                // peer goes away): a single 2048-byte read truncated larger
+                // handoff payloads and mangled them.
+                const MAX_CTRL_MSG: usize = 1 << 20;
+                let magic = nilprotocol::PROTOCOL_MAGIC;
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = match stream.read(&mut chunk).await {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(_) => break,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > MAX_CTRL_MSG {
+                        break;
+                    }
+                    if buf.len() < magic.len() {
+                        if !magic.starts_with(&buf) {
+                            break; // plain-text command, not a frame
+                        }
+                        continue;
+                    }
+                    if buf[..magic.len()] != magic {
+                        break; // plain-text command
+                    }
+                    let mut cursor = std::io::Cursor::new(&buf);
+                    if nilprotocol::Frame::read_from(&mut cursor).is_ok() {
+                        break; // complete frame
+                    }
+                }
+
+                if buf.len() >= magic.len() && buf[..magic.len()] == magic {
+                    let mut cursor = std::io::Cursor::new(&buf);
+                    if let Ok(frame) = nilprotocol::Frame::read_from(&mut cursor) {
+                        let reply = ctrl.handle_frame(&frame).await;
+                        let mut out = Vec::new();
+                        if reply.write_to(&mut out).is_ok() {
+                            let _ = stream.write_all(&out).await;
+                            return;
                         }
                     }
-                    if n > 0 {
-                        let cmd = String::from_utf8_lossy(&buf[..n]);
-                        let response = ctrl.handle_command(cmd.trim()).await;
-                        let _ = stream.write_all(response.as_bytes()).await;
-                    }
+                }
+                if !buf.is_empty() {
+                    let cmd = String::from_utf8_lossy(&buf);
+                    let response = ctrl.handle_command(cmd.trim()).await;
+                    let _ = stream.write_all(response.as_bytes()).await;
                 }
             });
         }

@@ -19,5 +19,6 @@ quinn        = { version = "0.11", default-features = false, features = ["rustls
 rustls       = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 rcgen        = { version = "0.13", default-features = false, features = ["ring"] }
 mdns-sd      = "0.11"
+sha2         = "0.10"
 
 

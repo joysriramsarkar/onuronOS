@@ -385,6 +385,12 @@ pub fn parse_iso8601_to_unix_secs(input: &str) -> Result<u64, String> {
     if s.len() < 20 {
         return Err(format!("ISO-8601 timestamp too short: '{}'", input));
     }
+    // Every field below is sliced at fixed byte offsets. Reject non-ASCII up
+    // front: otherwise a multi-byte character straddling one of those offsets
+    // makes the slice panic instead of returning an error.
+    if !s.is_ascii() {
+        return Err(format!("ISO-8601 timestamp must be ASCII: '{}'", input));
+    }
 
     let bytes = s.as_bytes();
     if bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b't') {
@@ -1410,6 +1416,14 @@ mod tests {
 
         assert!(parse_iso8601_to_unix_secs("2026-02-29T00:00:00Z").is_err());
         assert!(parse_iso8601_to_unix_secs("not-a-timestamp").is_err());
+    }
+
+    #[test]
+    fn rejects_non_ascii_timestamps_without_panicking() {
+        // A multi-byte char at a fixed slice offset used to panic.
+        assert!(parse_iso8601_to_unix_secs("2026-12-02T12:00:0é").is_err());
+        assert!(parse_iso8601_to_unix_secs("2026-12-02T12:00:00+05:é").is_err());
+        assert!(parse_iso8601_to_unix_secs("2026-12-02T12:00:00Zé").is_err());
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub struct Peer {
     pub device_id: String,
     pub addr: IpAddr,
     pub quic_port: u16,
+    pub fullname: String,
 }
 
 pub type PeerMap = Arc<Mutex<HashMap<String, Peer>>>;
@@ -77,14 +78,17 @@ pub async fn start_discovery(
                                 device_id: remote_id,
                                 addr,
                                 quic_port: port,
+                                fullname: info.get_fullname().to_string(),
                             },
                         );
                     }
                 }
                 ServiceEvent::ServiceRemoved(_, fullname) => {
                     println!("[nilbus:mdns] Peer left: {fullname}");
+                    // Match the exact service name: a substring match removed
+                    // unrelated peers whose id was contained in the fullname.
                     let mut map = peers_clone.lock().unwrap();
-                    map.retain(|id, _| !fullname.contains(id.as_str()));
+                    map.retain(|_, peer| peer.fullname != fullname);
                 }
                 _ => {}
             }
